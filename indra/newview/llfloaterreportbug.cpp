@@ -1079,17 +1079,17 @@ namespace
 #endif
         char stamp[32];
         strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
-        return std::string("Slipstream-crash-") + stamp + ".log";
+        return std::string("Mochi-crash-") + stamp + ".log";
     }
 
     // The kept log (keepCrashLog) of the session BEFORE the one in `old_log`: the newest
-    // Slipstream-crash-*.log older than old_log's own copy. Empty when none was kept.
+    // Mochi-crash-*.log older than old_log's own copy. Empty when none was kept.
     std::string predecessor_crash_log(const std::string& old_log)
     {
         const std::string own = crash_log_name_for(old_log);
         if (own.empty()) return std::string();
         std::vector<std::string> kept;
-        LLDirIterator iter(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, ""), "Slipstream-crash-*.log");
+        LLDirIterator iter(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, ""), "Mochi-crash-*.log");
         std::string found;
         while (iter.next(found))
         {
@@ -1102,7 +1102,7 @@ namespace
         auto when = [](const std::string& name) -> time_t
         {
             int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
-            if (std::sscanf(name.c_str(), "Slipstream-crash-%4d%2d%2d-%2d%2d%2d", &Y, &M, &D, &h, &m, &sec) != 6) return 0;
+            if (std::sscanf(name.c_str(), "Mochi-crash-%4d%2d%2d-%2d%2d%2d", &Y, &M, &D, &h, &m, &sec) != 6) return 0;
             struct tm tmv{};
             tmv.tm_year = Y - 1900; tmv.tm_mon = M - 1; tmv.tm_mday = D;
             tmv.tm_hour = h; tmv.tm_min = m; tmv.tm_sec = sec; tmv.tm_isdst = -1;

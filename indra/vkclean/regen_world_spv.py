@@ -723,8 +723,8 @@ SHADERS += [
     # and as the MBOIT shade pass (MBOIT's set at 2, the module's at 3); stage B, the front surface (decode only);
     # stage A, the volume (plain + ray-query; RT set 3); stage C, the front layer's light (plain + ray-query); the
     # volume slice view.
-    ("clean_draw.frag",      "frag", "kWorldFragBsBlendSpv",   ["-DCLEAN_BLEND_TOL", "-DCLEAN_BASIC", "-DCLEAN_BLEND_SPLIT", "-DBS_SET=2"]),
-    ("clean_draw.frag",      "frag", "kWorldFragBsBlendMbSpv", ["-DCLEAN_BLEND_TOL", "-DCLEAN_MB_SHADE", "-DCLEAN_MB_TIER_FULL", "-DCLEAN_BASIC", "-DCLEAN_BLEND_SPLIT", "-DMB_SET=2", "-DBS_SET=3"]),
+    ("clean_draw.frag",      "frag", "kWorldFragBsBlendSpv",   ["-DCLEAN_BLEND_TOL", "-DCLEAN_BASIC", "-DCLEAN_BLEND_SPLIT", "-DCLEAN_NO_WEATHER", "-DBS_SET=2"]),
+    ("clean_draw.frag",      "frag", "kWorldFragBsBlendMbSpv", ["-DCLEAN_BLEND_TOL", "-DCLEAN_MB_SHADE", "-DCLEAN_MB_TIER_FULL", "-DCLEAN_BASIC", "-DCLEAN_BLEND_SPLIT", "-DCLEAN_NO_WEATHER", "-DMB_SET=2", "-DBS_SET=3"]),
     ("clean_draw.frag",      "frag", "kWorldFragBsFrontSpv",   ["-DCLEAN_BLEND_TOL", "-DCLEAN_BS_FRONT", "-DBS_SET=2"]),
     ("clean_bs_volume.frag", "frag", "kWorldBsVolumeSpv",      ["-DBS_SET=2"]),
     ("clean_bs_volume.frag", "frag", "kWorldBsVolumeRtSpv",    ["-DBS_SET=2", "-DCLEAN_PROJ_SHADOW_RAYQUERY", "-DRT_SET=3"]),
@@ -874,6 +874,12 @@ SHADERS += [
 SHADERS += [
     ("clean_deferred_light.comp", "comp", "kWorldDeferAuxBaseSpv",  ["-DCLEAN_DEFER_PASS=18"]),
     ("clean_deferred_light.comp", "comp", "kWorldDeferAuxLocalSpv", ["-DCLEAN_DEFER_PASS=19"]),
+]
+
+# MBOIT moments-pass conservative early-Z depth prepass and slim rigged moments VS (appended LAST to preserve RT_DIAG_K).
+SHADERS += [
+    ("clean_mb_mom_depth.frag",   "frag", "kWorldMbMomDepthFragSpv"),
+    ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertMbMomentsSpv", ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_DEPTH_MASK", "-DCLEAN_VS_MB_MOMENTS"]),
 ]
 
 # AMD FidelityFX Super Resolution 3.1 upscaler (RenderVKUpscaler 1-6): the SDK's

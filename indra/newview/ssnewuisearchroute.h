@@ -52,7 +52,7 @@ inline const char* const kSep = " \xe2\x80\xba "; // " > "
 // The areas whose own view stands where their rows would (ssnewuiprefs.cpp `dedicated`).
 inline bool dedicatedArea(const char* area)
 {
-    return std::strcmp(area, "Performance") == 0 || std::strcmp(area, "About Slipstream") == 0 ||
+    return std::strcmp(area, "Performance") == 0 || std::strcmp(area, "About Mochi") == 0 ||
            std::strcmp(area, "Debug settings") == 0;
 }
 

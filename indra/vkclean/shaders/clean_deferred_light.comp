@@ -1671,7 +1671,8 @@ vec4 vqFolP();
 #define RT_ANIM_TIME vqAnimTime()
 #define RT_FIX_P vqFixP()
 #define RT_FOL_P vqFolP()
-#define RT_WALK_OFIRST true
+#define RT_WALK_OFIRST false
+#define RT_NO_SELF_PROBE
 #endif
 
 #if defined(CLEAN_SHADOW_CORE) || defined(CLEAN_RT_LIST)
@@ -1712,6 +1713,10 @@ layout(set = 3, binding = 32, r32ui) uniform writeonly uimage2DArray uSssTmp;
 bool g_sss_want = false;       // this pixel exports (main: skin, a scattering frame)
 vec3 g_sss_d    = vec3(0.0);   // lightSurface's diffuse light before its HDR clamp (x k1 there)
 vec3 g_sss_tail = vec3(0.0);   // the diffuse light it adds with the local sum (x k2 there)
+#endif
+#if CLEAN_DEFER_PASS == 8
+#define CLEAN_LOCAL_DIFF_OUT
+vec3 g_local_diff = vec3(0.0); // legacy diffuse share accumulated during the single localLights walk
 #endif
 
 #include "clean_draw_common.glsl"
@@ -3541,10 +3546,10 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
     {
         vec3 nside;
         const bool lside = rtHitLightSide(sNg, L, rtBackfaceSelfShadow(), nside);
-        if (isGi && !lside)
+        if (!lside && (isGi || (liftH == 0.0 && rtBackfaceSelfShadow())))
         {
-            // GI diffuse bounce (VQ_F_GI_SLIM): DeferVisWalk skips terminator escape and immediately returns 0
-            // when !rtHitLightSide(Ng, L). Resolve the constant here and skip queuing a dead VQ_SEL_SUN ray.
+            // Back-facing hit with no terminator lift: DeferVisWalk immediately returns 0.
+            // Resolve the constant here and skip queuing a dead VQ_SEL_SUN request.
             sunRay = false;
             sunConst = vec3(0.0);
         }
@@ -3561,9 +3566,12 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
     m.w[eb + VQ_E_W0] = floatBitsToUint(rt_cone_width0);
     m.w[eb + VQ_E_SPREAD] = floatBitsToUint(rt_cone_spread);
     m.w[eb + VQ_E_ANISO] = floatBitsToUint(rt_cone_aniso);
+    // RT reflection hits skip VQ_F_FOLIAGE (3rd NoOpaque backlit leaf transmission pass) to avoid
+    // tail-latency stalls on small reflection walk dispatches while keeping opaque, alpha-mask,
+    // and translucent colored sun shadows intact.
     uint ef = (narrow ? VQ_EF_NARROW : 0u) | (water ? VQ_EF_WATER : 0u)
             | (isGi ? VQ_F_GI_SLIM
-                    : (VQ_F_FOLIAGE | (rtSplitOn() ? VQ_F_SPLIT : 0u)
+                    : ((rtSplitOn() ? VQ_F_SPLIT : 0u)
                        | ((rtBlendOpts() & 1u) != 0u ? VQ_F_PARITY : 0u)
                        | (specTransOn() ? VQ_F_RGB : 0u)))
             | (rtHitSunCoarse() ? VQ_F_COARSE : 0u);
@@ -3769,9 +3777,9 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
-        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 10 * hsz.y), 0), 0);
+        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 10 * hsz.y), int(DEFER_LAYER)), 0);
         if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
-        const float z = abs(texelFetch(uRtFwdX, ivec3(t, 0), 0).a);
+        const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
         if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
         const float wk = max((o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y), 1e-3);
         c += wk * r;
@@ -3783,9 +3791,9 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
         const ivec2 o = ivec2(k & 3, k >> 2) - 1;
         if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
-        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 10 * hsz.y), 0), 0);
+        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 10 * hsz.y), int(DEFER_LAYER)), 0);
         if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
-        const float z = abs(texelFetch(uRtFwdX, ivec3(t, 0), 0).a);
+        const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
         if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
         c += r;
         w += 1.0;
@@ -3822,7 +3830,7 @@ vec4 deferXluRtFwd()
     for (int k = 0; k < 4; ++k)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
-        const vec4 v = texelFetch(uRtFwdX, ivec3(clamp(b + o, ivec2(0), hsz - 1), 0), 0);
+        const vec4 v = texelFetch(uRtFwdX, ivec3(clamp(b + o, ivec2(0), hsz - 1), int(DEFER_LAYER)), 0);
         if (!(v.a > 0.0) || any(isnan(v.rgb)) || any(isinf(v.rgb))) continue;
         if (abs(vz - v.a) > 0.02 * vz + 0.05) continue;   // (another layer / surface there)
         const float wk = max((o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y), 1e-3);
@@ -3860,9 +3868,9 @@ bool deferXluGiIn(vec3 P, out vec3 E, out float wf)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
-        const float z = abs(texelFetch(uRtFwdX, ivec3(t, 0), 0).a);
+        const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
         if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;   // (no layer / another layer there)
-        const vec4 g = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 5 * hsz.y), 0), 0);
+        const vec4 g = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 5 * hsz.y), int(DEFER_LAYER)), 0);
         if (!(g.a >= 0.0) || any(isnan(g)) || any(isinf(g))) continue;   // (a < 0: no GI read there)
         const float wk = max((o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y), 1e-3);
         c += wk * max(g, vec4(0.0));
@@ -3875,9 +3883,9 @@ bool deferXluGiIn(vec3 P, out vec3 E, out float wf)
             const ivec2 o = ivec2(k & 3, k >> 2) - 1;
             if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
             const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
-            const float z = abs(texelFetch(uRtFwdX, ivec3(t, 0), 0).a);
+            const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
             if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
-            const vec4 g = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 5 * hsz.y), 0), 0);
+            const vec4 g = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 5 * hsz.y), int(DEFER_LAYER)), 0);
             if (!(g.a >= 0.0) || any(isnan(g)) || any(isinf(g))) continue;
             c += max(g, vec4(0.0));
             w += 1.0;
@@ -4077,6 +4085,31 @@ vec2 rtrNormalSpread(ivec2 px, vec3 P, vec3 N, vec3 Ng, float camd)
         cnt[k >> 1] += 1.0;
     }
     return vec2(geo, (cnt.x > 0.0 ? var.x / cnt.x : 0.0) + (cnt.y > 0.0 ? var.y / cnt.y : 0.0));
+}
+// Shading normal variance only (Pass 13): skips the geometric-angle acos() calls.
+float rtrNormalSpreadY(ivec2 px, vec3 P, vec3 N, vec3 Ng, float camd)
+{
+    const ivec2 ext = ivec2(g_draw_push.width, g_draw_push.height);
+    const float tol = 0.02 * camd + 0.02;
+    vec2 var = vec2(0.0), cnt = vec2(0.0);
+    [[unroll]] for (int k = 0; k < 4; ++k)
+    {
+        const ivec2 q = px + (k == 0 ? ivec2(1, 0) : k == 1 ? ivec2(-1, 0) : k == 2 ? ivec2(0, 1) : ivec2(0, -1));
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ext))) continue;
+        const float d = defTexel(uDepthG, q).r;
+        const vec2 ndc = (vec2(q) + 0.5) / vec2(ext) * 2.0 - 1.0;
+        const vec4 h = deferInvVP * vec4(ndc, d, 1.0);
+        const vec3 Pq = pc.u_cam_time.xyz + h.xyz / h.w;
+        if (!(abs(dot(Ng, Pq - P)) < tol)) continue;
+        const vec4 g1 = defTexel(uG1, q);
+        if (!(abs(dot(gbOctDecode(g1.zw), Ng)) >= 0.25)) continue;
+        vec3 nq = gbOctDecode(g1.xy);
+        if (dot(nq, N) < 0.0) nq = -nq;
+        const vec3 dn = nq - N;
+        var[k >> 1] += dot(dn, dn);
+        cnt[k >> 1] += 1.0;
+    }
+    return (cnt.x > 0.0 ? var.x / cnt.x : 0.0) + (cnt.y > 0.0 ? var.y / cnt.y : 0.0);
 }
 // CURVATURE DENSITY (RenderVKRTReflectionsCurvatureDensity, rtt_curv): the ray density a receiver
 // whose geometric normal turns geo rad per pixel needs so that its ray lattice (spacing
@@ -4874,6 +4907,47 @@ vec3 deferGiFetch(vec3 P, vec3 N, out bool ok, out float skyVis)
 // RenderVKGICacheSpecBase 1, the first build) flickered where few rays of a cell's receivers reach the bright source
 // (a wall far from the window: a handful of samples a frame, most dark, a rare window hit) -- its 32-frame mean
 // carries that variance; the pixel's denoised GI is the diffuse lighting the owner already sees stable. fOut: f.
+bool deferCacheSpecSample(vec3 P, vec3 N, int level, float edge, uint axis, uint bucket, uint dirBase,
+                          out vec3 Eout, out vec3 vout)
+{
+    const vec3 gq = P / edge - 0.5;
+    ivec3 b = ivec3(floor(gq));
+    vec3 fq = gq - vec3(b);
+    b[axis] = int(floor(P[axis] / edge));
+    fq[axis] = 0.0;
+    const uint ax1 = (axis + 1u) % 3u;
+    const uint ax2 = (axis + 2u) % 3u;
+    const float f1 = fq[ax1], f2 = fq[ax2];
+    vec3 Es = vec3(0.0), vs = vec3(0.0);
+    float ws = 0.0;
+    [[dont_unroll]] for (int i = 0; i < 4; ++i)
+    {
+        const int o1 = i & 1;
+        const int o2 = i >> 1;
+        const float wi = (o1 != 0 ? f1 : 1.0 - f1) * (o2 != 0 ? f2 : 1.0 - f2);
+        if (wi < 1e-3) continue;
+        ivec3 q = b;
+        q[ax1] += o1;
+        q[ax2] += o2;
+        const uint slot = giCacheFind(giCellKeyQ(q, level, bucket));
+        vec3 Ec;
+        bool sp;
+        if (!giCacheReadCell(slot, false, Ec, sp)) continue;
+        const uint dw = gi_data[dirBase + slot].w;
+        Es += wi * Ec;
+        vs += wi * ((dw & (1u << 30)) != 0u ? giUnpackDir(dw) : (2.0 / 3.0) * N);
+        ws += wi;
+    }
+    if (!(ws > 0.0))
+    {
+        Eout = vec3(0.0);
+        vout = (2.0 / 3.0) * N;
+        return false;
+    }
+    Eout = Es / ws;
+    vout = vs / ws;
+    return true;
+}
 vec3 deferCacheSpec(SurfaceLit s, vec3 P, vec3 Epix, out bool ok, out float fOut)
 {
     ok = false;
@@ -4881,9 +4955,9 @@ vec3 deferCacheSpec(SurfaceLit s, vec3 P, vec3 Epix, out bool ok, out float fOut
     const float rough = clamp(dsSpecRough(s), 0.0, 1.0);
     const bool cellBase = (gi.xcfg.x & GIX_SPEC_CELLBASE) != 0u;
     const float specScale = max(uintBitsToFloat(gi.xcfg.z), 0.0);
-    // Matte fast path: on rough surfaces (> 0.85) with Epix base (default) and no debug view,
-    // specular reflectance is tiny and diffuse-like; skip the 4-tap radiance-cache hash lookup.
-    if (!cellBase && gi.cfg.w == 0u && rough > 0.85)
+    // Matte fast path: on rough surfaces (>= 0.85) with Epix base (default) and no debug view,
+    // specular reflectance is diffuse-like; skip radiance-cache hash lookups.
+    if (!cellBase && gi.cfg.w == 0u && rough >= 0.85)
     {
         const vec3 L = Epix * specScale;
         if (any(isnan(L)) || any(isinf(L))) return vec3(0.0);
@@ -4891,63 +4965,58 @@ vec3 deferCacheSpec(SurfaceLit s, vec3 P, vec3 Epix, out bool ok, out float fOut
         return atmosClassic() ? atmosLinearToSrgb(L) : L;
     }
     const vec3 cam = pc.u_cam_time.xyz;
+    const vec3 cellCam = deferGiSnapRead() ? gi.prm7.yzw : cam;
     const vec3 V = linfo.cam_fwd.w > 0.5 ? -linfo.cam_fwd.xyz : normalize(cam - P);
     const vec3 N = dot(s.N, V) < 0.0 ? -s.N : s.N;   // (the fill's normal: giReuseFinish's N)
-    // THE FACE-PLANE FILTER (giCacheForward's mode 1): the 4 cells around P in its face's plane, bilinear -- one
-    // nearest cell showed the 0.25 m grid as blocks on a wall. For semi-rough surfaces (> 0.55) with Epix base,
-    // a single nearest-cell lookup supplies the directional vector at 1/4 the hash-table probes.
+    // Face-plane bilinear filter across the 4 cells around P, with a smooth 25% cross-level
+    // transition band before each giCellLevel octave boundary (8 m, 16 m, ...) and coarse-level
+    // fallback so cache misses never pop to open-sky probe specular.
     float edge;
-    const int level = giCellLevel(P, deferGiSnapRead() ? gi.prm7.yzw : cam, edge);
+    const int level = giCellLevel(P, cellCam, edge);
     const uint axis = giCellAxis(N);
     const uint bucket = giCellBucket(N, axis);
     const uint dirBase = GI_DIR_BASE(giCacheSlots());
-    vec3 Es = vec3(0.0), vs = vec3(0.0);
-    float ws = 0.0;
-    if (!cellBase && gi.cfg.w == 0u && rough > 0.55)
+    vec3 E = vec3(0.0), v = (2.0 / 3.0) * N;
+    bool hit = false;
+    const float dCam = length(P - cellCam);
+    const float dHi = max(gi.prm3.y, 1.0) * float(1u << uint(level));
+    const float blendT = level < 7 ? smoothstep(0.75 * dHi, dHi, dCam) : 0.0;
+    [[dont_unroll]] for (int li = 0; li < 2; ++li)
     {
-        const uint slot = giCacheFind(giCellKeyQ(ivec3(floor(P / edge)), level, bucket));
-        vec3 Ec;
-        bool sp;
-        if (giCacheReadCell(slot, false, Ec, sp))
+        if (li == 1 && (level >= 7 || (hit && blendT <= 0.0))) break;
+        vec3 Ec, vc;
+        if (deferCacheSpecSample(P, N, level + li, li == 0 ? edge : edge * 2.0, axis, bucket, dirBase, Ec, vc))
         {
-            const uint dw = gi_data[dirBase + slot].w;
-            Es = Ec;
-            vs = (dw & (1u << 30)) != 0u ? giUnpackDir(dw) : (2.0 / 3.0) * N;
-            ws = 1.0;
+            if (li == 0 || !hit)
+            {
+                E = Ec;
+                v = vc;
+                hit = true;
+            }
+            else
+            {
+                E = mix(E, Ec, blendT);
+                v = mix(v, vc, blendT);
+            }
         }
     }
-    else
+    if (!hit)
     {
-        const vec3 gq = P / edge - 0.5;
-        ivec3 b = ivec3(floor(gq));
-        vec3 fq = gq - vec3(b);
-        b[axis] = int(floor(P[axis] / edge));
-        fq[axis] = 0.0;
-        for (int i = 0; i < 8; ++i)
-        {
-            const ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
-            const vec3 t = mix(1.0 - fq, fq, vec3(o));
-            const float wi = t.x * t.y * t.z;
-            if (wi < 1e-3) continue;   // (the far layer's corners: weight 0, no find)
-            const uint slot = giCacheFind(giCellKeyQ(b + o, level, bucket));
-            vec3 Ec;
-            bool sp;
-            if (!giCacheReadCell(slot, false, Ec, sp)) continue;
-            const uint dw = gi_data[dirBase + slot].w;
-            Es += wi * Ec;
-            vs += wi * ((dw & (1u << 30)) != 0u ? giUnpackDir(dw) : (2.0 / 3.0) * N);
-            ws += wi;
-        }
+        if (cellBase) return vec3(0.0);
+        const vec3 L = Epix * specScale;
+        if (any(isnan(L)) || any(isinf(L))) return vec3(0.0);
+        ok = true;
+        return atmosClassic() ? atmosLinearToSrgb(L) : L;
     }
-    if (!(ws > 0.0)) return vec3(0.0);
-    const vec3 E = Es / ws;
-    const vec3 v = vs / ws;
     const vec3 e = v - (2.0 / 3.0) * N;
     const float en = dot(e, N);
     const vec3 et = e - en * N;
     const vec3 R = reflect(-V, N);
-    const float g = 1.0 - rough * rough * (1.0 / 3.0);
-    const float f = clamp(1.0 + g * (4.0 * dot(et, R) + 2.0 * en * dot(R, N)), 0.0, 3.0);
+    // Taper L1 directional gain smoothly to 0 at rough = 0.85 to match the matte fast path
+    // and avoid amplifying per-cell direction noise on grazing rough pavement.
+    const float dirFade = 1.0 - smoothstep(0.45, 0.85, rough);
+    const float g = (1.0 - rough * rough * (1.0 / 3.0)) * dirFade;
+    const float f = clamp(1.0 + g * (4.0 * dot(et, R) + 2.0 * en * dot(R, N)), 0.25, 2.5);
     fOut = f;
     const vec3 base = cellBase ? max(E, vec3(0.0)) * max(gi.prm.x, 0.0) : Epix;
     vec3 L = base * (f * specScale);
@@ -6819,7 +6888,14 @@ RtHit giTraceRay(vec3 o, vec3 d, float tmax)
         rfl = ((uint(ssr.foliage_rt.x + 0.5) & 4u) != 0u) ? gl_RayFlagsCullFrontFacingTrianglesEXT
                                                           : gl_RayFlagsCullBackFacingTrianglesEXT;
     g_rc_back_stop = backStop;
-    const RtHit h = rtrClosest(o, d, 0.0, tmax, RT_MASK_ALL & ~RT_MASK_BLEND, RT_BLEND_CUTOFF, rfl);
+    RtClosestRules rules;
+    rules.mask = RT_MASK_ALL & ~RT_MASK_BLEND;
+    rules.rflags = rfl;
+    rules.blendMin = RT_BLEND_CUTOFF;
+    rules.blendGt = false;
+    rules.noAvatars = false;
+    // Wide diffuse GI cones (0.5 rad spread) drop tiny static clutter (< 0.5 m, RT_MASK_SMALL) past 6 m.
+    const RtHit h = rtrWalkSegments(o, d, 0.0, tmax, rules, min(tmax, 6.0));
     g_rc_back_stop = false;
     g_gi_back = g_rc_back;
     rt_mask_width0 = -1.0; rt_mask_lod_bias = 0.0; rt_mask_lod_max = 64.0; rt_mask_cov_k = 0.0;
@@ -7051,11 +7127,11 @@ void DEFER_MAIN()
                     const float vl = length(vf);
                     if (!(vl <= 1.0)) vf = vl > 1.0 ? vf / vl : vec3(0.0);   // (NaN: none)
                     const bool had = !fresh && (dw.w & (1u << 30)) != 0u;
-                    // (gi-glass-2) a frame of FEW samples moves the direction less (acc.w / (acc.w + GI_DIR_K)): a far
-                    // wall's cell sees the window in a handful of its rays -- one lucky hit swung v, and the
-                    // reflection's L1 term (x 4) flickered with it. Many samples: the irradiance's own rate.
-                    const float aV = aE * cnt / (cnt + GI_DIR_K);
-                    gi_data[da] = uvec4(0u, 0u, 0u, giPackDir(had ? mix(giUnpackDir(dw.w), vf, aV) : vf));
+                    // Damp direction updates by cnt / (cnt + GI_DIR_K) on fresh cells too, anchoring
+                    // uninitialized cells at the isotropic cosine mean (2/3) * Ncell instead of a raw 1-ray spike.
+                    const vec3 v0 = had ? giUnpackDir(dw.w) : (2.0 / 3.0) * giBucketNormal((c0.y >> 16u) & 7u);
+                    const float aV = (had ? aE : 1.0) * cnt / (cnt + GI_DIR_K);
+                    gi_data[da] = uvec4(0u, 0u, 0u, giPackDir(mix(v0, vf, aV)));
                 }
                 // its terms into its region's bin (next frame's verdict and ratio). A CHANGED cell (hold) adds its
                 // means (the ratio the region's unmeasured cells follow) but NO departure: its stored mean is the
@@ -7098,8 +7174,8 @@ void DEFER_MAIN()
             }
             else
             {
-                // Low word is only the reader's valid marker; clocks live in float32 ms.
-                gi_data[2u * s].y = n > 0.0 ? 1u : 0u;
+                // Low 16 bits hold the valid marker; upper 16 bits preserve the cell's face bucket.
+                gi_data[2u * s].y = (c0.y & 0xFFFF0000u) | (n > 0.0 ? 1u : 0u);
                 gi_data[3u * cap + s] = uvec4(floatBitsToUint(vec2(n, age) * HT_REF_MS), floatBitsToUint(vs),
                                               hst | (hold << 8u));
                 c1.y = packHalf2x16(E.rg);
@@ -7994,9 +8070,10 @@ void giLayerFinish(ivec2 D)
     ivec2 hp;
     giLayerSrc(e, D, P, N, Ng, hp);
     float edge;
+    const uint bucket = giCellBucket(N, giCellAxis(N));
     const uint key = giCellKey(P, N, GI_CACHE_CAM, edge);
     bool ins;
-    const uint slot = giCacheFindOrInsert(key, giCellCentre(P, edge), edge, ins);
+    const uint slot = giCacheFindOrInsert(key, giCellCentre(P, edge), edge, bucket, ins);
     if (slot != 0xFFFFFFFFu) giCacheAddWave(slot, S, uintBitsToFloat(q0.xyz));
 }
 void DEFER_MAIN()
@@ -8180,8 +8257,9 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
     if ((gf & GI_F_CACHE_FILL) != 0u && giCacheSlots() != 0u)
     {
         float edge;
+        const uint bucket = giCellBucket(N, giCellAxis(N));
         const uint key = giCellKey(P, N, cam, edge);
-        slot = freshOk ? giCacheFindOrInsert(key, giCellCentre(P, edge), edge, ins) : giCacheFind(key);
+        slot = freshOk ? giCacheFindOrInsert(key, giCellCentre(P, edge), edge, bucket, ins) : giCacheFind(key);
         cellChg = slot != 0xFFFFFFFFu && !ins && ((gi_data[3u * giCacheSlots() + slot].w >> 8u) & 0xFFu) != 0u;
     }
     // a CHANGED cell's receivers: the GI denoiser takes the light-change history cap (MOT w below:
@@ -8589,9 +8667,10 @@ void giStereoFinish(vec3 P, vec3 N, bool traced, bool hit, float hdist, vec3 S, 
     if ((gf & GI_F_CACHE_FILL) != 0u && giCacheSlots() != 0u && !noInfo)
     {
         float edge;
+        const uint bucket = giCellBucket(N, giCellAxis(N));
         const uint key = giCellKey(P, N, GI_CACHE_CAM, edge);
         bool ins;
-        const uint slot = giCacheFindOrInsert(key, giCellCentre(P, edge), edge, ins);
+        const uint slot = giCacheFindOrInsert(key, giCellCentre(P, edge), edge, bucket, ins);
         if (slot != 0xFFFFFFFFu)
         {
             giCacheAddWave(slot, S, d);
@@ -9265,8 +9344,8 @@ void DEFER_MAIN()
         rt_fix_on = kind == VQ_K_LIGHT && (ef & (VQ_EF_FIX0 << (sel - VQ_SEL_K0))) != 0u;
         rt_fix_max = gi.prm5.z;
         rt_block_t = 1e30;   // (the occlusion ray: its blocker distance)
-        uint wkind = kind == VQ_K_OCC ? RT_WALK_GREY : ((giSlim || kind == VQ_K_REUSE) ? RT_WALK_VIS : RT_WALK_RGB);
-        uint wmask = kind == VQ_K_OCC ? RT_MASK_WORLD_BLOCK
+        uint wkind = (kind == VQ_K_OCC || giSlim || kind == VQ_K_REUSE) ? RT_WALK_VIS : RT_WALK_RGB;
+        uint wmask = kind == VQ_K_OCC ? (RT_MASK_WORLD_BLOCK & ~RT_MASK_BLEND)
                    : (kind == VQ_K_REUSE ? (RT_MASK_SHADOW & ~RT_MASK_BLEND)
                                          : (giSlim ? (RTR_PROJ_MASK & ~RT_MASK_BLEND) : RTR_PROJ_MASK));
         rt_walk_why = 0u;
@@ -10291,10 +10370,13 @@ void DEFER_MAIN()
             else if (lid < 20u) { sx = lid - 10u; sy = 9u; }
             else if (lid < 28u) { sx = 0u;        sy = lid - 19u; }
             else                { sx = 9u;        sy = lid - 27u; }
-            const ivec2 q = (px - ivec2(gl_LocalInvocationID.xy)) + ivec2(int(sx) - 1, int(sy) - 1);
             vec4 v = vec4(0.0, 0.0, 0.0, -1.0);
-            if (q.x >= 0 && q.y >= 0 && q.x < sz.x && q.y < sz.y && rtrTileListed(q))
-                v = imageLoad(uRtTrace, DS_TEXEL(q));
+            if (!((rtt_param3.x & 4u) != 0u && rtrDense()))
+            {
+                const ivec2 q = (px - ivec2(gl_LocalInvocationID.xy)) + ivec2(int(sx) - 1, int(sy) - 1);
+                if (q.x >= 0 && q.y >= 0 && q.x < sz.x && q.y < sz.y && rtrTileListed(q))
+                    v = imageLoad(uRtTrace, DS_TEXEL(q));
+            }
             s_rtr_trace[sy][sx] = v;
         }
         barrier();
@@ -10330,13 +10412,19 @@ void DEFER_MAIN()
     const vec3 Ng = dot(s.Ng, V) < 0.0 ? -s.Ng : s.Ng;
     const float vz = max(dot(P - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), 1e-3);
     const float camd = length(P - cam);
+    const float ownA = s_rtr_trace[gl_LocalInvocationID.y + 1u][gl_LocalInvocationID.x + 1u].a;
+    const bool ownOk = ownA >= 0.0;
+    // #870 RAW ROUTING of an own ray (rtt_param3.x bit 2; see below): the spliced sample is exactly that ray, so the
+    // gathers below are skipped (their sums would be discarded; the dense mode's every candidate pixel takes this)
+    // (dense requested -- bit 3 -- but over its cap this frame: the whole frame keeps our filtered resolve)
+    const bool rawOwn = (rtt_param3.x & 4u) != 0u && ownOk && ((rtt_param3.x & 8u) == 0u || rtrDense());
     // LOBE FILTER (rtrLobeOn: a header word, uniform): the specular-AA spread of this receiver
-    // (rtrNormalSpread's shading normal variance) and the direction weight's lobe.
+    // (rtrNormalSpreadY shading normal variance) and the direction weight's lobe.
     float aa = 0.0;
     const bool lobe = rtrLobeOn();
-    if (lobe)
+    if (lobe && !rawOwn)
     {
-        aa = rtrAlphaAA(rtrNormalSpread(px, P, s.N, s.Ng, camd).y);
+        aa = rtrAlphaAA(rtrNormalSpreadY(px, P, s.N, s.Ng, camd));
         g_rtr_R = reflect(-V, dot(s.N, V) < 0.0 ? -s.N : s.N);
     }
     // DENSITY GRADIENT: this pixel's ray lattice (its own density after this frame's budget scale,
@@ -10355,16 +10443,10 @@ void DEFER_MAIN()
     const bool specSharp = s.model == SURF_LEGACY && halfRefl && s.env > 0.0;
     const float rough = s.model == SURF_PBR ? s.rough : (specSharp ? 0.0 : 1.0 - s.gloss);
     // (LOBE FILTER: every tap below -- the hit distance's too -- weighs by the direction)
-    if (lobe) g_rtr_dirK = 1.0 / (4.0 * (rough * rough * rough * rough + aa) + 0.0027);
+    if (lobe && !rawOwn) g_rtr_dirK = 1.0 / (4.0 * (rough * rough * rough * rough + aa) + 0.0027);
 
     // The glossy lobe's footprint in pixels: GGX alpha (roughness^2) x the hit distance, seen at the
     // reflected image's distance (camera -> receiver -> hit).
-    const float ownA = s_rtr_trace[gl_LocalInvocationID.y + 1u][gl_LocalInvocationID.x + 1u].a;
-    const bool ownOk = ownA >= 0.0;
-    // #870 RAW ROUTING of an own ray (rtt_param3.x bit 2; see below): the spliced sample is exactly that ray, so the
-    // gathers below are skipped (their sums would be discarded; the dense mode's every candidate pixel takes this)
-    // (dense requested -- bit 3 -- but over its cap this frame: the whole frame keeps our filtered resolve)
-    const bool rawOwn = (rtt_param3.x & 4u) != 0u && ownOk && ((rtt_param3.x & 8u) == 0u || rtrDense());
     float tS = 0.0, tW = 0.0;
     if (ownOk && ownA > 0.0) { tS = ownA; tW = 1.0; }
     else if (!rawOwn)
@@ -10444,15 +10526,17 @@ void DEFER_MAIN()
     // gather radius thus grows as 1 / sqrt(rho); the lobe disc below adds its footprint.
     if (L >= 4 && !rawOwn)
     {
+        const float maxD2 = 6.0 * sB * sB;
         for (int j = -1; j <= 2; ++j)
             for (int i = -1; i <= 2; ++i)
             {
                 const ivec2 q = lbase + ivec2(i, j) * L;
                 const ivec2 o = q - px;
                 if (abs(o.x) <= 1 && abs(o.y) <= 1) continue;   // (the 3 x 3 has it)
+                const float d2 = float(o.x * o.x + o.y * o.y);
+                if (d2 > maxD2) continue;   // (< 5% Gaussian tail weight: skip global rtrTap)
                 vec4 rt; float g;
                 if (!rtrTap(q, px, P, Ng, vz, rt, g)) continue;
-                const float d2 = float(o.x * o.x + o.y * o.y);
                 const bool hit = rt.a > 0.0;
                 const float wb = g * exp(-d2 / (2.0 * sB * sB)) * rtrHitDistW(rt.a, tMeanW);
                 if (hit) { hB += wb * rt.rgb; qB += wb * rt.rgb * rt.rgb; tG += wb * rt.a; tGW += wb; } else mB += wb;
@@ -10466,18 +10550,14 @@ void DEFER_MAIN()
                 }
             }
     }
-    if (rB > 1.5 && !rawOwn)
+    // Off-lattice disc taps only pay off on dense lattices (L <= 2); at L >= 4 the 4x4 lattice loop
+    // already visits all cast rays over 3L x 3L while 94-98% of off-lattice probes hit empty texels.
+    if (rB > 1.5 && !rawOwn && L <= 2)
     {
         for (int i = 0; i < 12; ++i)
         {
             const ivec2 o = ivec2(round(kRtrDisc[i] * rB));
             if (abs(o.x) <= 1 && abs(o.y) <= 1) continue;   // (the 3 x 3 has it)
-            if (L >= 4)
-            {   // (a lattice pixel the lattice taps above already took)
-                const ivec2 c = px + o - lbase;
-                // ((c + 64) % L: c >= -26 here, L divides 64 -- no negative operand to %)
-                if ((c.x + 64) % L == 0 && (c.y + 64) % L == 0 && c.x >= -L && c.x <= 2 * L && c.y >= -L && c.y <= 2 * L) continue;
-            }
             vec4 rt; float g;
             if (!rtrTap(px + o, px, P, Ng, vz, rt, g)) continue;
             const float wb = g * exp(-float(o.x * o.x + o.y * o.y) / (2.0 * sB * sB)) * rtrHitDistW(rt.a, tMeanW);
@@ -11168,8 +11248,9 @@ float pdnGrad(ivec2 rp, ivec2 o, float vz)
 // anyLight (#869 ReSTIR DI): li comes from the grid's population 1, already in pass 15's light set
 // (clean_regir.glsl rsEligible: + record-less projectors and point lights) -- no record test; a
 // POINT light's target is the same minus the frustum (its terms: projDirectTerms' point branch).
-float pdnTargetL(uint li, vec3 P, vec3 N, bool anyLight)
+float pdnTargetLEx(uint li, vec3 P, vec3 N, bool anyLight, out vec2 outPtc)
 {
+    outPtc = vec2(0.0);
     const uvec4 tx = lights[li].tex;
     if (!anyLight)
     {
@@ -11191,12 +11272,12 @@ float pdnTargetL(uint li, vec3 P, vec3 N, bool anyLight)
         if (nlp <= 0.0) return 0.0;
         return atten * max(pdnLum(cf.rgb), 1e-4) * (0.25 + nlp);
     }
-    vec2 ptc;
-    if (!lightProjFrustum(lights[li].proj_mat, P, ptc)) return 0.0;
+    if (!lightProjFrustum(lights[li].proj_mat, P, outPtc)) return 0.0;
     const float nl = dot(N, normalize(lights[li].proj_origin.xyz - P));
     if (nl <= 0.0) return 0.0;
     return atten * max(pdnLum(cf.rgb), 1e-4) * (0.25 + nl);   // (a floor on N.L: glints at grazing light)
 }
+float pdnTargetL(uint li, vec3 P, vec3 N, bool anyLight) { vec2 ptc; return pdnTargetLEx(li, P, N, anyLight, ptc); }
 float pdnTarget(uint li, vec3 P, vec3 N) { return pdnTargetL(li, P, N, false); }
 // THE PICK TARGET WITH THE GOBO: pdnTarget x the luminance of the projector's texel at P (its
 // gobo x the frustum edge fade -- projDiffuse's factor, one fetch). With K picks among more
@@ -11217,18 +11298,17 @@ float pdnTargetGoboL(uint li, vec3 P, vec3 N, bool anyLight, out float p0)
     // a candidate, a reused reservoir of it drops (rsTap) -- the lit kernels leave it out too
     // (deferLightTaken), so the candidate set stays the lighting set
     if (rsFrameOn() && emTaken(li)) { p0 = 0.0; return 0.0; }
-    p0 = pdnTargetL(li, P, N, anyLight);
+    vec2 ptc;
+    p0 = pdnTargetLEx(li, P, N, anyLight, ptc);
     if (!(p0 > 0.0)) return 0.0;
     if (lights[li].proj_origin.w < 0.5) return p0;   // (a point light: no gobo)
     const uvec4 tx = lights[li].tex;
-    vec4 ptc = lights[li].proj_mat * vec4(P, 1.0);
-    ptc.xy /= ptc.w;
     const vec4 pp = lights[li].proj_params;
     const float l_dist = -dot(lights[li].pos_radius.xyz - P, lights[li].proj_axis.xyz);
     const float lod = clamp((l_dist - pp.x) / pp.y, 0.0, 1.0) * pp.z;
     vec4 t = vec4(1.0);
-    if (tx.y != 0u) t = textureLod(uTextures[nonuniformEXT(tx.x)], ptc.xy, lod);
-    const vec2 ed = vec2(0.5) - abs(ptc.xy - vec2(0.5));
+    if (tx.y != 0u) t = textureLod(uTextures[nonuniformEXT(tx.x)], ptc, lod);
+    const vec2 ed = vec2(0.5) - abs(ptc - vec2(0.5));
     const float det = min(lod / max(pp.z * 0.5, 1e-4), 1.0);
     const float edge = 0.25 * det;
     float g = pdnLum(t.rgb * t.a) * (edge > 0.0 ? clamp(min(ed.x, ed.y) / edge, 0.0, 1.0) : 1.0);
@@ -11240,8 +11320,8 @@ float pdnTargetGoboL(uint li, vec3 P, vec3 N, bool anyLight, out float p0)
     if (pp.w > 0.0 && projAmbShadowed())
     {
         vec4 a = vec4(1.0);
-        if (tx.y != 0u) a = textureLod(uTextures[nonuniformEXT(tx.x)], ptc.xy, pp.z);
-        const vec2 dd = ptc.xy - vec2(0.5);
+        if (tx.y != 0u) a = textureLod(uTextures[nonuniformEXT(tx.x)], ptc, pp.z);
+        const vec2 dd = ptc - vec2(0.5);
         g += 3.0 * pp.w * pdnLum(a.rgb * a.a) * clamp((0.25 - dot(dd, dd)) / 0.25, 0.0, 1.0);
     }
     return (g > 0.0 && !isnan(g)) ? p0 * g : 0.0;
@@ -12039,6 +12119,18 @@ void emBlockAlloc()
     // (a uniform branch: header words)
     const uint nTake = (rg.rs_em_cfg.z & EM_F_TAKE) != 0u ? min(min(rg.rs_em_take_cfg.x, REGIR_EM_TAKE_N), nEnt) : 0u;
     if (nTake != 0u) emTakeVerdict(lid, nTake);
+    // Write indirect dispatch commands for mode 2 (c_rs_em_records) and modes 3/6 (c_rs_em_count / fill)
+    // sized to the actual live triangle count instead of dispatching 16384 empty workgroups.
+    memoryBarrierBuffer();
+    barrier();
+    if (lid == 0u)
+    {
+        const uint nRec = min(rg.rs_em.x, REGIR_EM_CAP);
+        rg_cells[emCcHdr(24u)] = uvec2((nRec + 63u) / 64u, 1u);
+        rg_cells[emCcHdr(25u)] = uvec2(1u, 0u);
+        rg_cells[emCcHdr(26u)] = uvec2(nRec, 1u);
+        rg_cells[emCcHdr(27u)] = uvec2(1u, 0u);
+    }
 
 }
 // Inactive compatibility helper: bounded host never sets EM_F_TAKE without a footprint certificate.
@@ -12414,7 +12506,7 @@ void emPairWalk(bool fill)
     uint totalAttempts=0u;
     for(uint level=0u;level<regirLevels();++level)totalAttempts+=s_pairCount[level];
     if(totalAttempts>EM_BUDGET_REACH)return; // shared uniform fail-closed verdict
-    if(!fill&&lane==0u)atomicAdd(rg_cells[emCcHdr(55u)].x,totalAttempts);
+    if(!fill&&lane==0u&&(rg.rs_em_cfg.z&EM_F_DIAG)!=0u)atomicAdd(rg_cells[emCcHdr(55u)].x,totalAttempts);
     uint start=0u;
     for(uint level=0u;level<regirLevels();++level)
     {
@@ -12458,10 +12550,15 @@ void emPairScan()
     const uint lid=gl_LocalInvocationIndex,block=gl_WorkGroupID.x;
     if(block>=REGIR_EM_NBLK_ALL)return;
     const uint cell=block*64u+lid,cw=emLCellWord(cell),n=rg_cells[cw].x&0xFFFFu;
-    s_emScan[lid]=n;barrier();
-    for(uint d=1u;d<64u;d<<=1u){const uint v=lid>=d?s_emScan[lid-d]:0u;barrier();s_emScan[lid]+=v;barrier();}
-    rg_cells[cw].y=s_emScan[lid]-n;
-    if(lid==63u)rg_cells[emLBlkWord(block)].x=s_emScan[63];
+    const uint sInc=subgroupInclusiveAdd(n);
+    const uint sgId=gl_SubgroupID;
+    if(gl_SubgroupInvocationID==gl_SubgroupSize-1u)s_emScan[sgId]=sInc;
+    barrier();
+    uint sgOff=0u;
+    for(uint s=0u;s<sgId;++s)sgOff+=s_emScan[s];
+    const uint inc=sgOff+sInc;
+    rg_cells[cw].y=inc-n;
+    if(lid==63u)rg_cells[emLBlkWord(block)].x=inc;
     if(n>EM_LONG_LIST)emLongPut(atomicAdd(rg_cells[REGIR_EM_LONG_BASE].x,1u),cell);
     const uint longest=subgroupMax(n);
     if(subgroupElect()&&longest!=0u)atomicMax(rg_cells[REGIR_EM_LONG_BASE].y,longest);
@@ -12472,13 +12569,18 @@ void emPairSums()
     const uint lid=gl_LocalInvocationIndex,per=(REGIR_EM_NBLK_ALL+63u)/64u;
     uint sum=0u;
     for(uint j=0u;j<per;++j){const uint b=lid*per+j;if(b<REGIR_EM_NBLK_ALL)sum+=rg_cells[emLBlkWord(b)].x;}
-    s_emScan[lid]=sum;barrier();
-    for(uint d=1u;d<64u;d<<=1u){const uint v=lid>=d?s_emScan[lid-d]:0u;barrier();s_emScan[lid]+=v;barrier();}
-    uint run=s_emScan[lid]-sum;
+    const uint sInc=subgroupInclusiveAdd(sum);
+    const uint sgId=gl_SubgroupID;
+    if(gl_SubgroupInvocationID==gl_SubgroupSize-1u)s_emScan[sgId]=sInc;
+    barrier();
+    uint sgOff=0u;
+    for(uint s=0u;s<sgId;++s)sgOff+=s_emScan[s];
+    const uint inc=sgOff+sInc;
+    uint run=inc-sum;
     for(uint j=0u;j<per;++j){const uint b=lid*per+j;if(b>=REGIR_EM_NBLK_ALL)break;rg_cells[emLBlkWord(b)].y=run;run+=rg_cells[emLBlkWord(b)].x;}
     if(lid==63u)
     {
-        const uint total=s_emScan[63];rg.rs_em_cache.z=total;
+        const uint total=inc;rg.rs_em_cache.z=total;
         // No overflow route exists. The count invariant is T*64 <= pair capacity.
         rg.rs_em_cache.w|=4u;
         rg_cells[emCcHdr(18u)]=uvec2(min(rg_cells[REGIR_EM_LONG_BASE].x,REGIR_EM_PAIR_CAP/(EM_LONG_LIST+1u)),1u);
@@ -16647,29 +16749,69 @@ void DEFER_MAIN()
         inc2[j] = run2;
     }
     barrier();
-    // 4. The scan across threads (Hillis-Steele over the per-thread totals), then each thread's
-    // entries as prefix sums at index entry + 1 (index 0: zero).
-    s_sssQ[lx] = run1;
-    s_sssQ2[lx] = run2;
-    barrier();
-    for (int d = 1; d < SSS_SEG; d <<= 1)
-    {
-        const ivec4 a1 = lx >= d ? s_sssQ[lx - d] : ivec4(0);
+    // 4. Subgroup prefix scan across the 256 threads (2 barriers instead of 18 in Hillis-Steele),
+    // then write each thread's entries at index entry + 1 (index 0: zero).
+    const ivec4 ex1 = subgroupExclusiveAdd(run1);
+    const ivec4 sg1 = subgroupAdd(run1);
 #ifdef CLEAN_SSS_VERTICAL
-        const ivec4 a2 = lx >= d ? s_sssQ2[lx - d] : ivec4(0);
+    const ivec4 ex2 = subgroupExclusiveAdd(run2);
+    const ivec4 sg2 = subgroupAdd(run2);
 #else
-        const int a2 = lx >= d ? s_sssQ2[lx - d] : 0;
+    const int ex2 = subgroupExclusiveAdd(run2);
+    const int sg2 = subgroupAdd(run2);
 #endif
-        barrier();
-        s_sssQ[lx] += a1;
-        s_sssQ2[lx] += a2;
-        barrier();
+    if (subgroupElect())
+    {
+        s_sssQ[gl_SubgroupID] = sg1;
+        s_sssQ2[gl_SubgroupID] = sg2;
     }
-    const ivec4 off1 = lx > 0 ? s_sssQ[lx - 1] : ivec4(0);
+    barrier();
+    const uint nSg = gl_NumSubgroups;
+    if (nSg <= gl_SubgroupSize)
+    {
+        if (gl_SubgroupID == 0u)
+        {
+            const uint lane = gl_SubgroupInvocationID;
+            const ivec4 v1 = lane < nSg ? s_sssQ[lane] : ivec4(0);
+            const ivec4 p1 = subgroupExclusiveAdd(v1);
 #ifdef CLEAN_SSS_VERTICAL
-    const ivec4 off2 = lx > 0 ? s_sssQ2[lx - 1] : ivec4(0);
+            const ivec4 v2 = lane < nSg ? s_sssQ2[lane] : ivec4(0);
+            const ivec4 p2 = subgroupExclusiveAdd(v2);
 #else
-    const int off2 = lx > 0 ? s_sssQ2[lx - 1] : 0;
+            const int v2 = lane < nSg ? s_sssQ2[lane] : 0;
+            const int p2 = subgroupExclusiveAdd(v2);
+#endif
+            if (lane < nSg)
+            {
+                s_sssQ[lane] = p1;
+                s_sssQ2[lane] = p2;
+            }
+        }
+    }
+    else if (lx == 0)
+    {
+        ivec4 acc1 = ivec4(0);
+#ifdef CLEAN_SSS_VERTICAL
+        ivec4 acc2 = ivec4(0);
+#else
+        int acc2 = 0;
+#endif
+        for (uint s = 0u; s < nSg; ++s)
+        {
+            const ivec4 t1 = s_sssQ[s]; s_sssQ[s] = acc1; acc1 += t1;
+#ifdef CLEAN_SSS_VERTICAL
+            const ivec4 t2 = s_sssQ2[s]; s_sssQ2[s] = acc2; acc2 += t2;
+#else
+            const int t2 = s_sssQ2[s]; s_sssQ2[s] = acc2; acc2 += t2;
+#endif
+        }
+    }
+    barrier();
+    const ivec4 off1 = ex1 + s_sssQ[gl_SubgroupID];
+#ifdef CLEAN_SSS_VERTICAL
+    const ivec4 off2 = ex2 + s_sssQ2[gl_SubgroupID];
+#else
+    const int off2 = ex2 + s_sssQ2[gl_SubgroupID];
 #endif
     barrier();
     for (int j = 0; j < SSS_K_MAX; ++j)
@@ -17031,6 +17173,7 @@ void DEFER_MAIN()
     if (pbr) { metal = s.metal; rough = s.rough; }
     else { ls.spec = s.spec; ls.gloss = s.gloss; ls.env = s.env; }
     float glare;
+    g_local_diff = vec3(0.0);
     const vec3 local = localLights(P, s.N, V, pbr, s.albedo, metal, rough, ls, glare);   // (marks LOCAL / FROXEL)
     CLK_MARK(LOCAL);
     // No light reached this pixel: BASE's output is already this pixel's (an exact + 0).
@@ -17043,26 +17186,11 @@ void DEFER_MAIN()
     if (gain == 0.0) return;   // (BASE's output stands: base + local x 0 -- a debug view's pixel, BASE above)
     const vec3 base = imageLoad(uHdrOut, ivec3(px, DEFER_LAYER)).rgb;
     writeLitOutput(px, base + local * (gain * keep), glow, false);
-    // (SKIN SUBSURFACE SCATTERING) BASE stored this skin pixel's diffuse irradiance; the local sum's
-    // DIFFUSE SHARE joins it on every legacy skin pixel (#1715). It used to join only where the face
-    // had no glossiness and no env -- but a legacy material's glossiness is the material's exponent,
-    // not the specular map's texel, so ANY specular map (all black included) dropped the face's local
-    // light from the irradiance while its unmapped neighbours kept it: the scattering then pulled a
-    // step across their seam and left the mapped face's local light unscattered. The share is exact:
-    // with no visible specular colour and no env the walk's sum is all diffuse (its specular terms
-    // are x the specular colour, its image reflection x env); otherwise the walk again without the
-    // legacy specular (legacySpecNone: the same lights, visibility and diffuse terms) -- only on the
-    // shiny skin texels. (PBR skin: no local light in the irradiance -- the walk is not split.)
+    // (SKIN SUBSURFACE SCATTERING) Diffuse share was accumulated inline during the single localLights walk above.
     if (s.skin && !pbr && sssFrameOn())
     {
-        vec3 diffuse = local;
-        if (ls.env > 0.0 || (ls.gloss > 0.0 && max(max(ls.spec.r, ls.spec.g), ls.spec.b) > 0.0))
-        {
-            float glareD;
-            diffuse = localLights(P, s.N, V, false, s.albedo, 0.0, 1.0, legacySpecNone(), glareD);
-        }
         const vec3 e = dsUnpackRGB9E5(imageLoad(uSssDiff, DS_TEXEL(px)).x);
-        imageStore(uSssDiff, DS_TEXEL(px), uvec4(packRGB9E5(e + sssDemod(diffuse * (gain * keep), s))));
+        imageStore(uSssDiff, DS_TEXEL(px), uvec4(packRGB9E5(e + sssDemod(g_local_diff * (gain * keep), s))));
     }
     CLK_MARK(STORE);
 }

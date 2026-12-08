@@ -9,8 +9,8 @@
 
 %%INST_VARS%%
 
-#define MyAppPublisher "Bluefast Studios"
-#define MyAppURL "https://git.slipstreamviewer.org/sky_line/Slipstream"
+#define MyAppPublisher "ReiWorks"
+#define MyAppURL ""
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.

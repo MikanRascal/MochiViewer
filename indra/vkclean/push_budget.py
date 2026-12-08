@@ -4,7 +4,7 @@
 # that). Used by regen_world_spv.py and llrendervk/regen_ui_spv.py: each shader variant
 # is preprocessed by glslc -E (resolves #include) and reflected by glslangValidator -q;
 # a push block over the budget fails the build. glslangValidator is required.
-import json, os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import spvbuild
@@ -26,10 +26,11 @@ def push_blocks(path, stage, defines=(), cache_dir=None):
                 return [tuple(x) for x in json.load(f)]
     with tempfile.TemporaryDirectory() as td:
         pre = os.path.join(td, "pre." + stage)
-        with open(pre, "w") as f:
+        with open(pre, "w", encoding="utf-8") as f:
             f.write(text)
         r = subprocess.run([spvbuild.tool("glslangValidator"), "-V", "--target-env", "vulkan1.3", "-q", "-S", stage,
-                            pre, "-o", os.path.join(td, "o.spv")], capture_output=True, text=True)
+                            pre, "-o", os.path.join(td, "o.spv")],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         raise RuntimeError(f"{path} ({stage} {' '.join(defines)}): glslangValidator failed:\n{r.stdout}{r.stderr}")
     out, blk = [], False
@@ -42,9 +43,10 @@ def push_blocks(path, stage, defines=(), cache_dir=None):
         if m and m.group(3) == "-1":   # push constants carry no binding
             out.append((m.group(1), int(m.group(2))))
     if hit:
-        with open(hit + f".{os.getpid()}.tmp", "w") as f:
+        tmp = hit + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(out, f)
-        os.replace(hit + f".{os.getpid()}.tmp", hit)
+        os.replace(tmp, hit)
     return out
 
 def check(entries, cache_dir=None):

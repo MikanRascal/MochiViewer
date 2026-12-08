@@ -523,12 +523,6 @@ LLVKTexturePrep::QueueResult LLVKTexturePrepService::submit(
     try { work = std::make_shared<Impl::Work>(); }
     catch (...) { return QueueResult::Deferred; }
     work->domain = domain;
-    std::unique_ptr<uint8_t[]> scratch;
-    if (workspace.scratchBytes)
-    {
-        scratch.reset(new uint8_t[workspace.scratchBytes]);
-        if (!scratch) return QueueResult::Deferred;
-    }
     GpuBuffer stage;
     const int cachedStageIndex = mImpl->findCachedStage(workspace.outputBytes, stageLimit);
     GpuBuffer* stageBuffer = cachedStageIndex >= 0
@@ -634,14 +628,13 @@ LLVKTexturePrep::QueueResult LLVKTexturePrepService::submit(
     const Recipe workerRecipe = recipe;
     const auto workSignal = work;
     uint8_t* const destination = static_cast<uint8_t*>(stageBuffer->mapped);
-    uint8_t* const scratchData = scratch.get();
     const uint64_t outBytes = workspace.outputBytes, tempBytes = workspace.scratchBytes;
     work->queuedNs = texturePrepMonotonicNs();
     LL::WorkQueue::Work worker;
     try
     {
         worker = [workerSource = std::move(workerSource), workerRecipe, workSignal,
-                  destination, outBytes, scratchData, tempBytes]() mutable
+                  destination, outBytes, tempBytes]() mutable
         {
             workSignal->startedNs = texturePrepMonotonicNs();
             workSignal->workerCpuStartValid = texturePrepThreadCpuNs(workSignal->workerCpuStartNs);
@@ -652,8 +645,23 @@ LLVKTexturePrep::QueueResult LLVKTexturePrepService::submit(
             {
                 try
                 {
+                    // Worker-local reusable scratch buffer keeps multi-MB heap allocations off mImpl->mutex
+                    // and avoids per-texture OS page faults during teleport bursts.
+                    thread_local std::vector<uint8_t> s_workerScratch;
+                    constexpr size_t kRetainMax = 16ull << 20;
+                    uint8_t* scratchData = nullptr;
+                    if (tempBytes > 0)
+                    {
+                        if (s_workerScratch.size() < tempBytes)
+                            s_workerScratch.resize(size_t(tempBytes));
+                        scratchData = s_workerScratch.data();
+                    }
                     const bool prepared = prepareTextureInput(workerSource, workerRecipe, destination, outBytes,
                         scratchData, tempBytes, workSignal->output);
+                    if (s_workerScratch.capacity() > kRetainMax)
+                    {
+                        std::vector<uint8_t>().swap(s_workerScratch);
+                    }
                     if (prepared && preparedTextureOutputMatches(workerRecipe, workSignal->output,
                         workerRecipe.targetWidth ? workerRecipe.targetWidth : workerSource.width,
                         workerRecipe.targetHeight ? workerRecipe.targetHeight : workerSource.height, outBytes))
@@ -722,7 +730,7 @@ LLVKTexturePrep::QueueResult LLVKTexturePrepService::submit(
         stage = GpuBuffer{};
         mImpl->stageUsed += slot.stageBytes;
     }
-    slot.scratch = std::move(scratch);
+    slot.scratch.reset();
     mImpl->inputUsed += slot.inputBytes;
     mImpl->activeStageUsed += slot.stageBytes;
     mImpl->scratchUsed += slot.scratchBytes;

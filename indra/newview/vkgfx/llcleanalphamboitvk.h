@@ -104,7 +104,7 @@ public:
     bool ensureTargets(VkDeviceContext* ctx, uint32_t mode, uint32_t rw, uint32_t rh, bool half);
     // (#1678: no lit shade of its own -- pass 3 is the split transparency's D under MBOIT, LLCleanBlendSplitVK
     //  blendMbPipe / blendMbRigPipe; the lit tiers -- full, cheap, ray-query, 0.71-0.95M SPIR-V words each -- are gone)
-    enum Pipe : uint32_t { P_MOMENTS = 0, P_MOMENTS_RIG, P_TILE_SCAN, P_CUTOFF, P_CUTOFF_HALF, P_RESOLVE, P_COUNT };
+    enum Pipe : uint32_t { P_MOMENTS = 0, P_MOMENTS_RIG, P_MOM_DEPTH, P_TILE_SCAN, P_CUTOFF, P_CUTOFF_HALF, P_RESOLVE, P_COUNT };
     VkPipeline momentsPipe() const { return mReady ? mLive[P_MOMENTS] : VK_NULL_HANDLE; }
     // the rigged lists' moments (null: not built -- the rigged lists stay sorted on the split's D)
     VkPipeline momentsRigPipe() const { return mReady ? mLive[P_MOMENTS_RIG] : VK_NULL_HANDLE; }
@@ -120,6 +120,7 @@ public:
     // already in the driver): the renderer parks the module until pipelinesPending() is false.
     // Binds the module's set (set 2 of its layout).
     void bindSet(VkCommandBuffer cmd) const;
+    void recordMomentsDepth(VkCommandBuffer cmd);   // conservative opaque depth bound at moment resolution
     void beginMoments(VkCommandBuffer cmd);   // sets viewport / scissor to the moment size
     void endMoments(VkCommandBuffer cmd);
     void recordCutoff(VkCommandBuffer cmd);   // the draw sets 0 / 1 and the main view push are the caller's
@@ -169,6 +170,7 @@ private:
     // resolution), [6] precomputed near fraction Fn (render resolution, written by P_CUTOFF), [7] precomputed
     // half-res cutoff depth (moment resolution when mHalf, 1x1 placeholder otherwise); mDepth the cutoff depth.
     GpuImage   mTarget[kTargets];
+    GpuImage   mMomDepth;
     GpuImage   mDepth;
     VkFormat   mDepthFormat = VK_FORMAT_UNDEFINED;
     VkFormat   mNearFnFormat = kNearFnFormat;

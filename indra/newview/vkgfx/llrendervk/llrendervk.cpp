@@ -1177,11 +1177,13 @@ VkBuffer LLRenderVK::uploadFrameVerts(uint32_t slot) {
     VkDeviceSize needed = mVerts.size() * sizeof(Vertex);
     if (needed == 0) needed = sizeof(Vertex);
     if (needed > cap) {
-        // Growth is rare (settles after the first frames). Wait device-idle before
-        // freeing so no in-flight frame still references the old allocation.
         if (vbo.buffer) {
-            vkDeviceWaitIdle(mCtx->device());
-            mCtx->destroyBuffer(vbo);
+            // Defer destruction via mDeferred so UI vertex growth never drains the GPU with vkDeviceWaitIdle.
+            DeferredFree df{};
+            df.frame = mFrameCounter;
+            df.staging = vbo;
+            mDeferred.push_back(std::move(df));
+            vbo = GpuBuffer{};
         }
         VkDeviceSize alloc = needed + needed / 2;  // headroom
         VkMemScope memcat(VKMEM_UI);   // #407
@@ -1229,6 +1231,7 @@ void LLRenderVK::recordDraws(VkCommandBuffer cmd, uint32_t w, uint32_t h,
 
     const VkPipelineLayout drawLayout = guide ? mFgGuideLayout : mLayout;
     VkPipeline lastPipe = VK_NULL_HANDLE;
+    VkDescriptorSet lastDset = VK_NULL_HANDLE;
     VkRect2D lastSc{{0xFFFFFFF, 0}, {0, 0}};
     float lastLW = -1.0f;
     for (size_t i = begin; i < end; ++i) {
@@ -1290,8 +1293,11 @@ void LLRenderVK::recordDraws(VkCommandBuffer cmd, uint32_t w, uint32_t h,
             vkCmdSetLineWidth(cmd, lw);
             lastLW = pd.lineWidth;
         }
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                drawLayout, 0, 1, &pd.dset, 0, nullptr);
+        if (pd.dset != lastDset) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    drawLayout, 0, 1, &pd.dset, 0, nullptr);
+            lastDset = pd.dset;
+        }
         VK_PUSH_BUDGET_CHECK(glm::mat4);
         if (guide) {
             // BT_REPLACE owns its whole fragment, even if the texture's alpha is

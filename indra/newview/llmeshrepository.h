@@ -824,6 +824,7 @@ public:
 
     void notifyLoadedMeshes();
     S32 getActualMeshLOD(const LLVolumeParams& mesh_params, S32 lod);
+    S32 getRenderMeshLOD(const LLVolumeParams& mesh_params, S32 lod);
 
     void loadMeshSkinInfo(const LLUUID& mesh_id);
     void loadMeshDecomposition(const LLUUID& mesh_id);
@@ -1124,6 +1125,8 @@ public:
 
     S32 getActualMeshLOD(const LLVolumeParams& mesh_params, S32 lod);
     static S32 getActualMeshLOD(LLMeshHeader& header, S32 lod);
+    S32 getRenderMeshLOD(const LLVolumeParams& mesh_params, S32 lod);
+    static S32 getRenderMeshLOD(LLMeshHeader& header, S32 lod);
     const LLMeshSkinInfo* getSkinInfo(const LLUUID& mesh_id, LLVOVolume* requesting_obj = nullptr);
     LLModel::Decomposition* getDecomposition(const LLUUID& mesh_id);
     void fetchPhysicsShape(const LLUUID& mesh_id);

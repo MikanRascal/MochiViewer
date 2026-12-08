@@ -1318,6 +1318,9 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
         float nl = dot(N, l);
         if (nl <= 0.0) return vec3(0.0);
         vec3 col = cf.rgb * celLocal(nl * atten) * base * pvd;
+#ifdef CLEAN_LOCAL_DIFF_OUT
+        g_local_diff += lgFinite(col, LG_LOCAL);
+#endif
         // Legacy Blinn-Phong specular (#470): lit = min(nl * 6, 1) * dist_atten,
         // col += lit * scol * light colour * specular colour.
         if (ls.gloss > 0.0)
@@ -1436,8 +1439,12 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
     else
     {
         float lit = nl * atten;
-        sum += dlit * celLocal(lit) * base;
-        if (amb) sum += base * projAmbianceT(L, amb_da, atten, lit, nl, ptc.xy, gtex, glod) * max(dot(-l, N), 0.0) * ambVis;
+        vec3 dpart = dlit * celLocal(lit) * base;
+        if (amb) dpart += base * projAmbianceT(L, amb_da, atten, lit, nl, ptc.xy, gtex, glod) * max(dot(-l, N), 0.0) * ambVis;
+#ifdef CLEAN_LOCAL_DIFF_OUT
+        g_local_diff += lgFinite(dpart, LG_LOCAL);
+#endif
+        sum += dpart;
         // Legacy Blinn-Phong specular (#470, spotLightF): dlit (projected colour x
         // visibility) * min(nl * 6, 1) * dist_atten * scol * specular colour, clamped.
         if (legacySpec)

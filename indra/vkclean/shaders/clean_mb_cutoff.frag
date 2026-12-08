@@ -107,7 +107,7 @@ void main()
     const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
     const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
     const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
-    if (min(min(c0, c1), min(c2, c3)) >= 2.5)
+    if (min(min(c0, c1), min(c2, c3)) >= 2.25)
     {
         outMbNearFn = 0.0;
         gl_FragDepth = zOut;
@@ -121,10 +121,10 @@ void main()
     const float w1 = f.x * (1.0 - f.y);
     const float w2 = (1.0 - f.x) * f.y;
     const float w3 = f.x * f.y;
-    if (c0 < 2.5) { A += w0 * texelFetch(uMbMomA, t0, 0); B += w0 * texelFetch(uMbMomB, t0, 0); zn = min(zn, texelFetch(uMbNear, t0, 0).r); }
-    if (c1 < 2.5) { A += w1 * texelFetch(uMbMomA, t1, 0); B += w1 * texelFetch(uMbMomB, t1, 0); zn = min(zn, texelFetch(uMbNear, t1, 0).r); }
-    if (c2 < 2.5) { A += w2 * texelFetch(uMbMomA, t2, 0); B += w2 * texelFetch(uMbMomB, t2, 0); zn = min(zn, texelFetch(uMbNear, t2, 0).r); }
-    if (c3 < 2.5) { A += w3 * texelFetch(uMbMomA, t3, 0); B += w3 * texelFetch(uMbMomB, t3, 0); zn = min(zn, texelFetch(uMbNear, t3, 0).r); }
+    if (c0 < 2.75) { A += w0 * texelFetch(uMbMomA, t0, 0); B += w0 * texelFetch(uMbMomB, t0, 0); zn = min(zn, texelFetch(uMbNear, t0, 0).r); }
+    if (c1 < 2.75) { A += w1 * texelFetch(uMbMomA, t1, 0); B += w1 * texelFetch(uMbMomB, t1, 0); zn = min(zn, texelFetch(uMbNear, t1, 0).r); }
+    if (c2 < 2.75) { A += w2 * texelFetch(uMbMomA, t2, 0); B += w2 * texelFetch(uMbMomB, t2, 0); zn = min(zn, texelFetch(uMbNear, t2, 0).r); }
+    if (c3 < 2.75) { A += w3 * texelFetch(uMbMomA, t3, 0); B += w3 * texelFetch(uMbMomB, t3, 0); zn = min(zn, texelFetch(uMbNear, t3, 0).r); }
     const float b0 = B.x;
     if (!(b0 > 1e-7))
     {

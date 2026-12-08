@@ -1077,7 +1077,7 @@ bool SSNewUISettingsPanels::sync(const std::string& area, double now)
         return false;
     sssettings::CallbackGate::Update updating(m->callbacks);
     if (m->document != document || m->area != area
-        || !document->GetElementById(area == "About Slipstream" ? "aboutCards"
+        || !document->GetElementById(area == "About Mochi" ? "aboutCards"
                 : area == "Debug settings"         ? "debugPanel"
                                              : "family-" + (m->monitor.empty() ? std::string("frame") : m->monitor)))
     {
@@ -1095,7 +1095,7 @@ bool SSNewUISettingsPanels::sync(const std::string& area, double now)
             return false;
         if (m->monitor.empty())
             root->SetProperty("overflow-y", sssettings::rowsOverflow(area));
-        if (area == "About Slipstream")
+        if (area == "About Mochi")
             m->about();
         else if (area == "Debug settings")
         {
@@ -1147,7 +1147,7 @@ bool SSNewUISettingsPanels::sync(const std::string& area, double now)
         if (due || m->refilter || m->forceValue)
             m->debug();
     }
-    else if (area == "About Slipstream")
+    else if (area == "About Mochi")
     {
         if (due)
             m->refreshAbout();

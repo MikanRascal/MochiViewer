@@ -149,9 +149,11 @@ bool bsPickStep(inout float u, float p)
     u = clamp((u - p) / max(1.0 - p, 1e-30), 0.0, 0.99999994);
     return false;
 }
-// An opaque shadow ray from P toward light li (a point: to its prim's sphere; a projector: to its near plane).
-float bsLightRay(uint li, vec3 P)
+// Build opaque shadow ray parameters from P toward light li (point: prim sphere; projector: near plane).
+bool bsLightRayParams(uint li, vec3 P, out vec3 dir, out float tmax)
 {
+    dir = vec3(0.0, 0.0, 1.0);
+    tmax = 0.0;
     const Light L = lights[li];
     if (L.proj_origin.w < 0.5)
     {
@@ -159,21 +161,21 @@ float bsLightRay(uint li, vec3 P)
         const float nearClip = min(clamp(L.proj_axis.x, 0.0, 0.5 * L.pos_radius.w), RS_POINT_NEAR_MAX);
         const vec3 toL = C - P;
         const float len = length(toL);
-        const float tmax = len - nearClip - 0.002;
-        if (!(tmax > 0.0)) return 1.0;
-        return traceShadowRayOpaque(P, toL / len, 0.0, tmax, RT_MASK_SHADOW & ~RT_MASK_BLEND);
+        tmax = len - nearClip - 0.002;
+        if (!(tmax > 0.0)) return false;
+        dir = toL / len;
+        return true;
     }
     const vec3 O = L.proj_origin.xyz, A = L.proj_axis.xyz;
     const float nearP = L.tex.z != 0u ? pshadow[L.tex.z - 1u].params.y : 0.0;
     const vec3 toL = O - P;
     const float len = length(toL);
-    if (len <= 1e-4) return 1.0;
-    const vec3 dir = toL / len;
+    if (len <= 1e-4) return false;
+    dir = toL / len;
     const float da = dot(dir, A), dp = dot(P - O, A);
-    float tmax = (da < -1e-6) ? (nearP - dp) / da : len;
+    tmax = (da < -1e-6) ? (nearP - dp) / da : len;
     tmax = min(tmax, len) - 0.002;
-    if (!(tmax > 0.0)) return 1.0;
-    return traceShadowRayOpaque(P, dir, 0.0, tmax, RT_MASK_SHADOW & ~RT_MASK_BLEND);
+    return tmax > 0.0;
 }
 // The cell's rotated Weyl number of this frame: a per-cell offset from a FULL-AVALANCHE hash (bsCellHash) plus the
 // golden-ratio step. The old offset (the low 16 bits of x*p1 ^ y*p2 ^ z*p3) kept the inputs' low bits almost unmixed:
@@ -228,10 +230,19 @@ float bsCascadeTap(int c, vec3 P)
 }
 
 // Fast 1-tap sun/moon visibility for the jittered/accumulated translucency volume (no PCSS / multi-gather
-// PCF; RT twin keeps its single disc ray when specSunTraced()).
-float bsSunShadowT(vec3 P, vec3 L, bool accum, out vec3 tint)
+// PCF; RT twin defers its single sun ray to main()'s unified ray-query loop).
+float bsSunShadowT(vec3 P, vec3 L, bool accum, out vec3 tint
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+                   , out bool needSunRay, out float sunFade, out float sunCloud
+#endif
+                   )
 {
     tint = vec3(1.0);
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+    needSunRay = false;
+    sunFade = 0.0;
+    sunCloud = 1.0;
+#endif
     const float cloud = cloudShadowMap(P);
     if (!specSunOn() || litDbg(LDBG_NO_SUN_SHADOW)) return cloud;
     const float vz = dot(P - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
@@ -239,11 +250,13 @@ float bsSunShadowT(vec3 P, vec3 L, bool accum, out vec3 tint)
     if (specSunTraced())
     {
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
-        const float fade = clamp((vz - ssr.shadow_clip.w * 0.8) / max(ssr.shadow_clip.w * 0.2, 1e-3), 0.0, 1.0);
-        // Hardware-opaque shadow ray (matching bsLightRay): background translucency cells do not
-        // need the full translucent alpha-walk shader clone (~100k SPV words + heavy RT contention).
-        const float sv = mix(traceShadowRayOpaque(P, L, 0.0, ssr.shadow_clip.w, RT_MASK_SHADOW & ~RT_MASK_BLEND), 1.0, fade);
-        return sv * cloud;
+        if (cloud > 1e-4)
+        {
+            sunFade = clamp((vz - ssr.shadow_clip.w * 0.8) / max(ssr.shadow_clip.w * 0.2, 1e-3), 0.0, 1.0);
+            sunCloud = cloud;
+            needSunRay = true;
+        }
+        return cloud;
 #else
         return cloud;   // (a traced frame without this twin: unshadowed under the clouds)
 #endif
@@ -269,9 +282,22 @@ float bsSunShadowT(vec3 P, vec3 L, bool accum, out vec3 tint)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer BsFroxelRef { uint w[]; };
 
-// The local lights at P as three SH channels (+ the picked traced light's estimate, ray-query twin).
-void bsLocal(vec3 P, ivec3 cell, inout vec4 shR, inout vec4 shG, inout vec4 shB)
+// The local lights at P as three SH channels (+ deferred picked traced light ray in ray-query twin).
+void bsLocal(vec3 P, ivec3 cell, inout vec4 shR, inout vec4 shG, inout vec4 shB
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+             , out bool needLocalRay, out vec3 localDir, out float localTmax,
+             out vec3 localPickE, out vec3 localPickL, out float localSumW
+#endif
+             )
 {
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+    needLocalRay = false;
+    localDir = vec3(0.0, 0.0, 1.0);
+    localTmax = 0.0;
+    localPickE = vec3(0.0);
+    localPickL = vec3(0.0);
+    localSumW = 0.0;
+#endif
     const uint count = uint(linfo.cam_pos.w);
     const bool useFroxel = (linfo.fwd.x | linfo.fwd.y) != 0u;
     const uint c = useFroxel ? 0u : mainClusterProject(P);
@@ -363,11 +389,12 @@ void bsLocal(vec3 P, ivec3 cell, inout vec4 shR, inout vec4 shG, inout vec4 shB)
         shR += bsShDelta(E.r, l); shG += bsShDelta(E.g, l); shB += bsShDelta(E.b, l);
     }
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
-    if (pick != 0xFFFFFFFFu)
+    if (pick != 0xFFFFFFFFu && bsLightRayParams(pick, P, localDir, localTmax))
     {
-        // sum_i E_i (1 - v_i) ~ E_k / w_k x sum w x (1 - v_k): the occluded share, taken off the unshadowed sum
-        const vec3 E = pickE * (sumW * (1.0 - bsLightRay(pick, P)));
-        shR -= bsShDelta(E.r, pickL); shG -= bsShDelta(E.g, pickL); shB -= bsShDelta(E.b, pickL);
+        needLocalRay = true;
+        localPickE = pickE;
+        localPickL = pickL;
+        localSumW = sumW;
     }
 #endif
 }
@@ -434,8 +461,34 @@ void bsSampleProbesDual(vec3 P, vec3 au, vec3 ad, inout vec3 Eu, inout vec3 Ed)
     Ed = lgFinite(isD, LG_PROBE);
 }
 
-// The ambient irradiance pair (+Z, -Z) at P: the probes (or the sky ambient), GI-mixed as giForwardRefl.
-void bsAmbient(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 Ed)
+// Single-cell GI radiance cache read for the temporally jittered volume (max 2 hash probes with
+// level+1 fallback instead of 8-16 trilinear probes per bucket across 344k mid-air cells).
+vec3 bsGiCacheRead(vec3 P, uint bucket, int level, float edge, out float wf)
+{
+    wf = 0.0;
+    vec3 E;
+    bool sp;
+    if (giCacheReadCell(giCacheFind(giCellKeyQ(ivec3(floor(P / edge)), level, bucket)), false, E, sp))
+    {
+        wf = 1.0;
+        return E;
+    }
+    if (level < 7 && giCacheReadCell(giCacheFind(giCellKeyQ(ivec3(floor(P / (edge * 2.0))), level + 1, bucket)), false, E, sp))
+    {
+        wf = 1.0;
+        return E;
+    }
+    return vec3(0.0);
+}
+
+// Prepare ambient irradiance (+Z, -Z) from probes and GI cache, deferring optional sky occlusion
+// ray to main()'s unified ray-query loop so BsVolumeRt keeps a single ray-query traversal site.
+void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 Ed,
+                   out bool giOn, out vec3 EgU, out vec3 EgD, out float wfU, out float wfD, out float floorA
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+                   , out bool wantSkyRay, out vec3 skyDir
+#endif
+                   )
 {
     // (uniform sky ambient only: no redundant atmosScatterHaze per cell)
     const vec3 au = atmosAmbientTerm(vec3(0.0, 0.0, 1.0));
@@ -443,45 +496,42 @@ void bsAmbient(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 E
     Eu = au; Ed = ad;
     if ((bs.flags.y & BSF_PROBES) != 0u)
         bsSampleProbesDual(P, au, ad, Eu, Ed);
+    if (atmosClassic())
+    {
+        // Volume SH stores linear HDR alongside bsLocal; convert classic sRGB ambient once here.
+        Eu = atmosSrgbToLinear(Eu * 0.9);
+        Ed = atmosSrgbToLinear(Ed * 0.9);
+    }
+    giOn = false;
+    EgU = vec3(0.0); EgD = vec3(0.0);
+    wfU = 0.0; wfD = 0.0;
+    floorA = 0.0;
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+    wantSkyRay = false;
+    skyDir = vec3(0.0, 0.0, 1.0);
+#endif
     if (giFrameOn() && (gi.cfg.x & GI_F_ON) != 0u && (gi.cfg.x & GI_F_CACHE) != 0u && giCacheSlots() != 0u)
     {
-        const float floorA = clamp(gi.prm.y, 0.0, 1.0);
+        giOn = true;
+        floorA = clamp(gi.prm.y, 0.0, 1.0);
         const float giScale = max(gi.prm.x, 0.0);
-        float wfU, wfD;
-        bool inSph;
-        vec3 EgU = max(giCacheForward(P, vec3(0.0, 0.0, 1.0), linfo.cam_pos.xyz, wfU, inSph), vec3(0.0)) * giScale;
-        vec3 EgD = max(giCacheForward(P, vec3(0.0, 0.0, -1.0), linfo.cam_pos.xyz, wfD, inSph), vec3(0.0)) * giScale;
-        // Vertical surfaces (walls, avatars, hair) populate +-X / +-Y cache buckets rather than +-Z.
-        // When either vertical bucket has low coverage, sample one stratified horizontal bucket to fill
-        // the missing share before falling back to sky-occluded ambient.
+        float edge;
+        const int level = giCellLevel(P, linfo.cam_pos.xyz, edge);
+        // Bucket ids: 0 (+X), 1 (-X), 2 (+Y), 3 (-Y), 4 (+Z), 5 (-Z).
+        EgU = max(bsGiCacheRead(P, 4u, level, edge, wfU), vec3(0.0)) * giScale;
+        EgD = max(bsGiCacheRead(P, 5u, level, edge, wfD), vec3(0.0)) * giScale;
         if (wfU < 0.5 || wfD < 0.5)
         {
-            const uint hi = (nh.y + (accum ? frame : 0u)) & 3u;
-            const vec3 Nh = hi == 0u ? vec3(1.0, 0.0, 0.0) : hi == 1u ? vec3(-1.0, 0.0, 0.0)
-                          : hi == 2u ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+            const uint hb = (nh.y + (accum ? frame : 0u)) & 3u;
             float wfH;
-            vec3 Eh = max(giCacheForward(P, Nh, linfo.cam_pos.xyz, wfH, inSph), vec3(0.0)) * giScale;
+            vec3 Eh = max(bsGiCacheRead(P, hb, level, edge, wfH), vec3(0.0)) * giScale;
             if (wfH > 0.0)
             {
-                if (wfU < 0.5)
-                {
-                    const float wNew = clamp(wfU + (1.0 - wfU) * wfH, 0.0, 1.0);
-                    EgU = (EgU * wfU + Eh * ((1.0 - wfU) * wfH)) / max(wNew, 1e-4);
-                    wfU = wNew;
-                }
-                if (wfD < 0.5)
-                {
-                    const float wNew = clamp(wfD + (1.0 - wfD) * wfH, 0.0, 1.0);
-                    EgD = (EgD * wfD + Eh * ((1.0 - wfD) * wfH)) / max(wNew, 1e-4);
-                    wfD = wNew;
-                }
+                if (wfU < 0.5) { EgU = Eh; wfU = wfH; }
+                if (wfD < 0.5) { EgD = Eh; wfD = wfH; }
             }
         }
-        float occSky = 1.0;
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
-        // Probes are gated off while RT GI runs, so Eu/Ed hold unoccluded outdoor sky ambient.
-        // On cache misses (wf < 1), test upper-hemisphere sky visibility against opaque world geometry
-        // so indoor rooms never leak bright outdoor sky into the translucency volume.
         if ((bs.flags.y & BSF_TRACE) != 0u && (wfU < 0.99 || wfD < 0.99))
         {
             const uint f = accum ? frame : 0u;
@@ -490,17 +540,10 @@ void bsAmbient(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 E
             const float phi = 6.2831853 * u1;
             const float cosT = sqrt(clamp(u2, 0.01, 1.0));
             const float sinT = sqrt(max(1.0 - cosT * cosT, 0.0));
-            const vec3 skyDir = vec3(sinT * cos(phi), sinT * sin(phi), cosT);
-            occSky = traceShadowRayOpaque(P, skyDir, 0.0, max(gi.prm.z, 32.0), RT_MASK_WORLD_BLOCK & ~RT_MASK_BLEND);
+            skyDir = vec3(sinT * cos(phi), sinT * sin(phi), cosT);
+            wantSkyRay = true;
         }
 #endif
-        if (atmosClassic())
-        {
-            EgU = atmosLinearToSrgb(EgU);
-            EgD = atmosLinearToSrgb(EgD);
-        }
-        Eu = max(mix(Eu * occSky, EgU, wfU), Eu * floorA);
-        Ed = max(mix(Ed * occSky, EgD, wfD), Ed * floorA);
     }
 }
 
@@ -591,22 +634,93 @@ void main()
     // SUN / MOON (uniform sunlit term directly: no unused atmosScatterHaze per cell)
     const vec3 L = atmosLightDir();
     vec3 sunlit = ssr.atmos_k[5].rgb;
-    if (atmosClassic()) sunlit *= 1.35;
+    if (atmosClassic()) sunlit = atmosSrgbToLinear(sunlit * (1.35 * 0.7));
     float vis = 1.0;
     vec3 tint = vec3(1.0);
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+    bool needSunRay = false;
+    float sunFade = 0.0, sunCloud = 1.0;
+    if (L.z > -0.2)
+        vis = bsSunShadowT(P, L, accum, tint, needSunRay, sunFade, sunCloud);
+#else
     if (L.z > -0.2)
         vis = bsSunShadowT(P, L, accum, tint);
-    vec4 sun = vec4(sunlit * tint * vis, vis);
+#endif
 
-    // LOCAL LIGHTS + AMBIENT
+    // LOCAL LIGHTS + AMBIENT SETUP
     vec4 shR = vec4(0.0), shG = vec4(0.0), shB = vec4(0.0);
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+    bool needLocalRay = false;
+    vec3 localDir = vec3(0.0, 0.0, 1.0), localPickE = vec3(0.0), localPickL = vec3(0.0);
+    float localTmax = 0.0, localSumW = 0.0;
+    if ((bs.flags.y & BSF_LOCAL) != 0u)
+        bsLocal(P, cell, shR, shG, shB, needLocalRay, localDir, localTmax, localPickE, localPickL, localSumW);
+    vec3 Eu, Ed, EgU, EgD, skyDir;
+    float wfU, wfD, floorA;
+    bool giOn, wantSkyRay;
+    bsAmbientPrep(P, nh, frame, accum, Eu, Ed, giOn, EgU, EgD, wfU, wfD, floorA, wantSkyRay, skyDir);
+
+    // Unified single ray-query loop for sun, picked local light, and sky occlusion (1 traversal
+    // site instead of 4 inlined ray queries). Sun runs first so sunlit outdoor cells skip the sky ray.
+    float localVis = 1.0;
+    float occSkyU = wfU > 0.0 ? floorA : 1.0;
+    float occSkyD = wfD > 0.0 ? floorA : 1.0;
+    bool skyTraced = false;
+    if (needSunRay || needLocalRay || wantSkyRay)
+    {
+        for (uint pass = 0u; pass < 3u; ++pass)
+        {
+            const bool runPass = (pass == 0u) ? needSunRay
+                               : (pass == 1u) ? needLocalRay
+                               : (wantSkyRay && !(needSunRay && vis > 0.5));
+            if (!runPass) continue;
+            const vec3 rdir = (pass == 0u) ? L : (pass == 1u) ? localDir : skyDir;
+            const float rtmax = (pass == 0u) ? ssr.shadow_clip.w
+                              : (pass == 1u) ? localTmax
+                              : max(gi.prm.z, 32.0);
+            const uint rmask = (pass == 2u) ? (RT_MASK_WORLD_BLOCK & ~RT_MASK_BLEND)
+                                            : (RT_MASK_SHADOW & ~RT_MASK_BLEND);
+            const float hitVis = traceShadowRayOpaque(P, rdir, 0.0, rtmax, rmask);
+            if (pass == 0u) vis = mix(hitVis, 1.0, sunFade) * sunCloud;
+            else if (pass == 1u) localVis = hitVis;
+            else { occSkyU = hitVis; skyTraced = true; }
+        }
+    }
+    if (needLocalRay && localVis < 1.0)
+    {
+        const vec3 Eocc = localPickE * (localSumW * (1.0 - localVis));
+        shR -= bsShDelta(Eocc.r, localPickL); shG -= bsShDelta(Eocc.g, localPickL); shB -= bsShDelta(Eocc.b, localPickL);
+    }
+    if (giOn)
+    {
+        if (skyTraced)
+            occSkyD = wfD > 0.0 ? min(occSkyU * 0.25, floorA) : occSkyU * 0.5;
+        else if (wantSkyRay)
+        {
+            // Direct open sunlight reached P: treat upper hemisphere as open sky without extra ray.
+            occSkyU = 1.0;
+            occSkyD = wfD > 0.0 ? min(0.25, floorA) : 0.5;
+        }
+        Eu = max(mix(Eu * occSkyU, EgU, wfU), Eu * floorA);
+        Ed = max(mix(Ed * occSkyD, EgD, wfD), Ed * floorA);
+    }
+#else
     if ((bs.flags.y & BSF_LOCAL) != 0u)
         bsLocal(P, cell, shR, shG, shB);
+    vec3 Eu, Ed, EgU, EgD;
+    float wfU, wfD, floorA;
+    bool giOn;
+    bsAmbientPrep(P, nh, frame, accum, Eu, Ed, giOn, EgU, EgD, wfU, wfD, floorA);
+    if (giOn)
     {
-        vec3 Eu, Ed;
-        bsAmbient(P, nh, frame, accum, Eu, Ed);
-        shR += bsShVertical(Eu.r, Ed.r); shG += bsShVertical(Eu.g, Ed.g); shB += bsShVertical(Eu.b, Ed.b);
+        const float occSkyU = wfU > 0.0 ? floorA : 1.0;
+        const float occSkyD = wfD > 0.0 ? floorA : 1.0;
+        Eu = max(mix(Eu * occSkyU, EgU, wfU), Eu * floorA);
+        Ed = max(mix(Ed * occSkyD, EgD, wfD), Ed * floorA);
     }
+#endif
+    vec4 sun = vec4(sunlit * tint * vis, vis);
+    shR += bsShVertical(Eu.r, Ed.r); shG += bsShVertical(Eu.g, Ed.g); shB += bsShVertical(Eu.b, Ed.b);
 
     // TEMPORAL (header; clean_bs_temporal.h): the cell CENTRE's reprojected position in the previous build, its valid
     // cells only; cell 3's alpha carries the history length

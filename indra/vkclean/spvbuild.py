@@ -7,7 +7,7 @@
 # cache keyed by the PREPROCESSED source (glslc -E: every #include resolved) + stage + flags +
 # the glslc version, so a rebuild after editing one shader file recompiles only the variants
 # whose preprocessed text changed. glslc -E is cheap next to an optimised compile.
-import argparse, hashlib, os, re, shutil, struct, subprocess, sys, tempfile
+import argparse, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 
 TARGET = "--target-env=vulkan1.3"
@@ -42,7 +42,7 @@ def tool_version(name):
         if not exe:
             raise SystemExit(f"spvbuild: {name} not found on PATH. Install the Vulkan shader tools "
                              f"(Arch: shaderc glslang; Debian/Ubuntu: glslc glslang-tools).")
-        r = subprocess.run([exe, "--version"], capture_output=True, text=True)
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         _tool_versions[name] = (r.stdout + r.stderr).strip()
     return _tool_versions[name]
 
@@ -51,7 +51,7 @@ def preprocess(path, stage, flags):
     """glslc -E output (text) of one variant; only -D / -I flags apply to preprocessing."""
     pre_flags = [f for f in flags if f.startswith(("-D", "-I"))]
     r = subprocess.run([tool("glslc"), "-E", f"-fshader-stage={stage}", TARGET, *pre_flags, path],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         raise SystemExit(f"spvbuild: preprocessing {path} ({stage} {' '.join(flags)}) failed:\n{r.stderr}")
     return r.stdout
@@ -78,14 +78,14 @@ def _compile_one(path, stage, flags, cache_dir):
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "o.spv")
         r = subprocess.run([tool("glslc"), TARGET, "-O", *debug_flags(path, flags), f"-fshader-stage={stage}", *flags, path, "-o", out],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             raise SystemExit(f"spvbuild: compiling {path} ({stage} {' '.join(flags)}) failed:\n{r.stderr}")
         with open(out, "rb") as f:
             data = f.read()
     assert len(data) % 4 == 0, f"{path}: SPIR-V not word-aligned"
     if key:
-        tmp = os.path.join(cache_dir, f"{key}.{os.getpid()}.tmp")
+        tmp = os.path.join(cache_dir, f"{key}.{os.getpid()}.{threading.get_ident()}.tmp")
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, os.path.join(cache_dir, key + ".spv"))

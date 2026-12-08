@@ -82,7 +82,7 @@ inline const char* areaIcon(std::string_view area)
         {"Camera and movement","NewUI_Movement_Icon"},{"Controls","NewUI_Controls_Icon"},{"Combat","NewUI_Combat_Icon"},{"VR","NewUI_VR_Icon"},
         {"Privacy and safety","NewUI_Privacy_Icon"},{"Building and uploads","NewUI_Building_Icon"},{"Interface","NewUI_Interface_Icon"},
         {"Network and updates","NewUI_Network_Icon"},{"Performance","NewUI_Performance_Icon"},{"Debug settings","NewUI_Debug_Icon"},
-        {"Report a problem","NewUI_Report_Icon"},{"About Slipstream","NewUI_Info_Icon"}};
+        {"Report a problem","NewUI_Report_Icon"},{"About Mochi","NewUI_Info_Icon"}};
     for(const auto& [name,icon]:kIcons)if(area==name)return icon;
     return nullptr;
 }

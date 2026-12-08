@@ -383,7 +383,9 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
         {
             // D: the sorted pipeline's state exactly (attachments, blend, dynamic raster, depth test -- the rigged
             // list's exact test against the avatar alpha depth too), the split FS and the module's layout.
-            VkShaderModule vs = mod(vsCode, vsBytes, vsName);
+            // Rigged split-blend FS has no weatherSurface / celSurface -> NormalVS skips cel_skin_meta & v_wx_rest.
+            VkShaderModule vs = rig ? mod(pickVsCode, pickVsBytes, pickVsName)
+                                    : mod(vsCode, vsBytes, vsName);
             VkShaderModule fs = mod(kWorldFragBsBlendSpv, kWorldFragBsBlendSpv_bytes, "FragBsBlend");
             GraphicsPipelineDesc d = base;
             d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = b.spec;
@@ -395,8 +397,8 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
             {
                 // D under MBOIT: its shade pass's state (llcleanalphamboitvk.cpp shadeDesc), the split FS, one pass.
                 // (the static list: the world-only VS -- avatar faces collapse, drawn sorted after the resolve; the
-                //  rigged list: the rigged VS)
-                VkShaderModule vs = rig ? mod(vsCode, vsBytes, vsName)
+                //  rigged list: NormalVS skips cel_skin_meta & v_wx_rest since FragBsBlendMb skips weather/cel)
+                VkShaderModule vs = rig ? mod(pickVsCode, pickVsBytes, pickVsName)
                                         : mod(kWorldVertMbWorldSpv, kWorldVertMbWorldSpv_bytes, "VertMbWorld");
                 VkShaderModule fs = mod(kWorldFragBsBlendMbSpv, kWorldFragBsBlendMbSpv_bytes, "FragBsBlendMb");
                 GraphicsPipelineDesc d = base;

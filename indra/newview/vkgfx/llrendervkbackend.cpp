@@ -511,11 +511,12 @@ void LLRenderVKBackend::color4f(F32 r, F32 g, F32 b, F32 a) { gVK.color4f(r, g, 
 void LLRenderVKBackend::vertexBatchPreTransformed(const F32* pos, const F32* uv,
                                                   const U8* col, S32 count)
 {
-    // Pack the parallel flat arrays into the facade's PreVert form.
-    std::vector<LLRenderVK::PreVert> verts((size_t)count);
+    // Pack the parallel flat arrays into the facade's PreVert form using reusable scratch storage.
+    static thread_local std::vector<LLRenderVK::PreVert> s_verts;
+    s_verts.resize((size_t)count);
     for (S32 i = 0; i < count; ++i)
     {
-        LLRenderVK::PreVert& v = verts[i];
+        LLRenderVK::PreVert& v = s_verts[i];
         v.x = pos[i * 3 + 0];
         v.y = pos[i * 3 + 1];
         v.z = pos[i * 3 + 2];
@@ -526,7 +527,7 @@ void LLRenderVKBackend::vertexBatchPreTransformed(const F32* pos, const F32* uv,
         v.b = col[i * 4 + 2];
         v.a = col[i * 4 + 3];
     }
-    gVK.vertexBatchPreTransformed(verts.data(), count);
+    gVK.vertexBatchPreTransformed(s_verts.data(), count);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_mesh_shader : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 // vkclean -- CLUSTER LOD mesh-shader tier: TASK stage (#745, OWNER: 1b).
 //
@@ -59,7 +60,7 @@ bool rigClusterVisible(uint sel, bool depth)
 
 struct ClTaskPayload { uint sel[CL_TASK_CLUSTERS]; };
 taskPayloadSharedEXT ClTaskPayload tp;
-shared uint s_keep[CL_TASK_CLUSTERS];
+shared uint s_sgTotal[8];
 
 // ALPHA LISTS (pad1 bucket field >= 2; clean_cluster_select_common.glsl CLA_OUT_*): list 0 bucket 2
 // / 3 = the main view's pre / post-water list, list 1 + L bucket 2 = rig list L's alpha list. Their
@@ -110,14 +111,21 @@ void main()
             if (g_draw_push.f8 == 1u && (cl_instances[cl_sel[sel].instance].flags & CLI1B_DOUBLE_SIDED) == 0u) keep = 0u;
         }
     }
-    s_keep[lid] = keep;
-    barrier();
-    uint slot = 0u, total = 0u;
-    for (uint j = 0u; j < CL_TASK_CLUSTERS; ++j)
+    uint slot = subgroupExclusiveAdd(keep);
+    uint total = subgroupAdd(keep);
+    if (gl_NumSubgroups > 1u)
     {
-        const uint kj = s_keep[j];
-        if (j < lid) slot += kj;
-        total += kj;
+        if (subgroupElect()) s_sgTotal[gl_SubgroupID] = total;
+        barrier();
+        uint sgOff = 0u, allTotal = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s)
+        {
+            const uint c = s_sgTotal[s];
+            if (s < gl_SubgroupID) sgOff += c;
+            allTotal += c;
+        }
+        slot += sgOff;
+        total = allTotal;
     }
     if (keep != 0u) tp.sel[slot] = sel;
     EmitMeshTasksEXT(total, 1u, 1u);

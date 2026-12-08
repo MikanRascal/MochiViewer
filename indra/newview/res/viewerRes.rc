@@ -152,13 +152,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Bluefast Studios"
-            VALUE "FileDescription", "Slipstream Viewer"
+            VALUE "CompanyName", "ReiWorks"
+            VALUE "FileDescription", "Mochi Viewer"
             VALUE "FileVersion", "${VIEWER_VERSION_MAJOR}.${VIEWER_VERSION_MINOR}.${VIEWER_VERSION_PATCH}.${VIEWER_VERSION_REVISION}"
-            VALUE "InternalName", "Slipstream Viewer"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Bluefast Studios. Based on Alchemy (C) 2013-2025 Alchemy Development Group and the Second Life viewer (C) Linden Research, Inc."
-            VALUE "OriginalFilename", "SlipstreamViewer.exe"
-            VALUE "ProductName", "Slipstream Viewer"
+            VALUE "InternalName", "Mochi Viewer"
+            VALUE "LegalCopyright", "Copyright (C) 2026 ReiWorks. Based on Slipstream (C) 2026 Bluefast Studios, Alchemy (C) 2013-2025 Alchemy Development Group, and the Second Life viewer (C) Linden Research, Inc."
+            VALUE "OriginalFilename", "MochiViewer.exe"
+            VALUE "ProductName", "Mochi Viewer"
             VALUE "ProductVersion", "${VIEWER_VERSION_MAJOR}.${VIEWER_VERSION_MINOR}.${VIEWER_VERSION_PATCH}.${VIEWER_VERSION_REVISION}"
         END
     END

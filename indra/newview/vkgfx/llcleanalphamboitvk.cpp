@@ -77,8 +77,8 @@ constexpr VkPipelineStageFlags2 kDepthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMEN
 
 namespace
 {
-const char* const kPipeName[LLCleanAlphaMBOITVK::P_COUNT] = {"MBOIT moments", "MBOIT moments (rigged)", "MBOIT tile scan",
-                                                              "MBOIT cutoff", "MBOIT cutoff (half)", "MBOIT resolve"};
+const char* const kPipeName[LLCleanAlphaMBOITVK::P_COUNT] = {"MBOIT moments", "MBOIT moments (rigged)", "MBOIT moments depth",
+                                                              "MBOIT tile scan", "MBOIT cutoff", "MBOIT cutoff (half)", "MBOIT resolve"};
 }
 
 bool LLCleanAlphaMBOITVK::pipelinesPending() const
@@ -108,7 +108,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         mInRound = false;
         // (#1678: no lit shade of its own -- the split transparency's D shades every MBOIT frame; the rigged moments
         //  are optional: without them the rigged lists stay sorted on the split's D)
-        const bool ok = mStage[P_MOMENTS] && mStage[P_TILE_SCAN] && mStage[P_CUTOFF] && mStage[P_CUTOFF_HALF] && mStage[P_RESOLVE];
+        const bool ok = mStage[P_MOMENTS] && mStage[P_MOM_DEPTH] && mStage[P_TILE_SCAN] && mStage[P_CUTOFF] && mStage[P_CUTOFF_HALF] && mStage[P_RESOLVE];
         if (ok)
         {
             if (mReady) destroyPipelines(dev);   // (a key / mode change: the old set may be in flight -- one device wait)
@@ -246,12 +246,13 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
     {
       job(rig ? P_MOMENTS_RIG : P_MOMENTS, [&]()
       {
-        VkShaderModule vs = rig ? mod(kWorldRiggedVertNormalSpv, kWorldRiggedVertNormalSpv_bytes, "kWorldRiggedVertNormalSpv")
+        VkShaderModule vs = rig ? mod(kWorldRiggedVertMbMomentsSpv, kWorldRiggedVertMbMomentsSpv_bytes, "kWorldRiggedVertMbMomentsSpv")
                                 : mod(kWorldVertMbWorldSpv, kWorldVertMbWorldSpv_bytes, "VertMbWorld");
         VkShaderModule fs = mod(kWorldFragMbMomentsSpv, kWorldFragMbMomentsSpv_bytes, "FragMbMoments");
         GraphicsPipelineDesc d = rig ? b.rigDesc : b.statDesc[0];
         d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = b.spec;
-        d.views = 1; d.depthFormat = VK_FORMAT_UNDEFINED; d.depthTest = false; d.depthWrite = false;
+        d.views = 1; d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = false;
+        d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL; d.reverseZ = true;
         d.cullMode = VK_CULL_MODE_NONE; d.blend = false; d.reactFormat = VK_FORMAT_UNDEFINED; d.reactWriteMask = 0;
         d.dynamicShadingRate = false; d.fsrAttachment = false;
         d.mrtCount = 3; d.mrtFormats[0] = kMomAFormat; d.mrtFormats[1] = bm == 2u ? kMomB2Format : kMomB1Format;
@@ -265,6 +266,20 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
     };
     moments(false);
     if (rigOk) moments(true);
+    job(P_MOM_DEPTH, [&]()
+    {
+        // Conservative opaque depth bound at moment resolution (reversed-Z pushed back by #731 tolerance)
+        // so P_MOMENTS / P_MOMENTS_RIG reject occluded transparent fragments in hardware early-Z.
+        VkShaderModule vs = mod(kWorldMbFullscreenVertSpv, kWorldMbFullscreenVertSpv_bytes, "MbFullscreenVert");
+        VkShaderModule fs = mod(kWorldMbMomDepthFragSpv, kWorldMbMomDepthFragSpv_bytes, "MbMomDepthFrag");
+        GraphicsPipelineDesc d;
+        d.vert = vs; d.frag = fs; d.layout = mLayout;
+        d.noColor = true;
+        d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = true;
+        d.depthCompare = VK_COMPARE_OP_ALWAYS; d.cullMode = VK_CULL_MODE_NONE;
+        createGraphicsPipelineInto(dev, d, &mStage[P_MOM_DEPTH], kPipeName[P_MOM_DEPTH]);
+        drop(vs); drop(fs);
+    });
     job(P_TILE_SCAN, [&]()
     {
         // Active-tile scan: scans uMbMomB per 16x16 render tile (10x10 moment window when half-res) and
@@ -323,7 +338,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
     mDepthFormat = b.depthFormat;
     LL_INFOS("VKAlphaMBOIT") << "MBOIT pipelines (" << (bm == 2u ? "6" : "4") << " power moments"
                              << (rigOk ? ", + the rigged lists' moments" : "") << "; the shade is the split transparency's): "
-                             << (5 + (rigOk ? 1 : 0))
+                             << (6 + (rigOk ? 1 : 0))
                              << " background jobs; the " << (mReady ? "previous set" : "sorted path") << " until all land" << LL_ENDL;
     return modeReady;
 }
@@ -357,6 +372,12 @@ bool LLCleanAlphaMBOITVK::ensureTargets(VkDeviceContext* ctx, uint32_t mode, uin
             mTarget[i] = ctx->createImage2D(tw, th, fmt[i], u, VK_IMAGE_ASPECT_COLOR_BIT);
             ok = mTarget[i].image != VK_NULL_HANDLE;
             if (ok) ctx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mTarget[i].image, kNames[i]);
+        }
+        if (ok)
+        {
+            mMomDepth = ctx->createImage2D(mw, mh, mDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+            ok = mMomDepth.image != VK_NULL_HANDLE;
+            if (ok) ctx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mMomDepth.image, "mboitMomentsDepth");
         }
         if (ok)
         {
@@ -401,7 +422,7 @@ uint64_t LLCleanAlphaMBOITVK::targetBytes() const
     const uint64_t mpx = (uint64_t)mMw * mMh, px = (uint64_t)mW * mH;
     const uint64_t fnB = mNearFnFormat == VK_FORMAT_R16_UNORM ? 2u : 4u;
     const uint64_t tileB = mTiles.buffer ? (16u + (uint64_t)mTilesX * mTilesY * 4u) : 0u;
-    return mpx * (16u + (mMode == 2u ? 16u : 8u) + 4u + (mHalf ? 4u : 0u)) + px * (8u + 8u + 2u + fnB + 4u) + tileB;
+    return mpx * (16u + (mMode == 2u ? 16u : 8u) + 4u + 4u + (mHalf ? 4u : 0u)) + px * (8u + 8u + 2u + fnB + 4u) + tileB;
 }
 
 void LLCleanAlphaMBOITVK::writeSet()
@@ -473,6 +494,38 @@ void LLCleanAlphaMBOITVK::bindSet(VkCommandBuffer cmd) const
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLayout, 2, 1, &mDset, 0, nullptr);
 }
 
+void LLCleanAlphaMBOITVK::recordMomentsDepth(VkCommandBuffer cmd)
+{
+    if (!mReady || !mLive[P_MOM_DEPTH] || !mMomDepth.image || !mDset) return;
+    const VkImageMemoryBarrier2 pre = mbImgBarrier(
+        mMomDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        kDepthStages, 0,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    mbSubmitBarriers(cmd, nullptr, 0, &pre, 1);
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = mMomDepth.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {mMw, mMh}}; ri.layerCount = 1;
+    ri.pDepthAttachment = &da;
+    vkCmdBeginRendering(cmd, &ri);
+    const VkViewport vp{0.f, 0.f, (float)mMw, (float)mMh, 0.f, 1.f};
+    const VkRect2D sc{{0, 0}, {mMw, mMh}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLive[P_MOM_DEPTH]);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLayout, 2, 1, &mDset, 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    const VkImageMemoryBarrier2 post = mbImgBarrier(
+        mMomDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    mbSubmitBarriers(cmd, nullptr, 0, &post, 1);
+}
+
 void LLCleanAlphaMBOITVK::beginMoments(VkCommandBuffer cmd)
 {
     // Transition moment targets [0, 1, 5] UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL so LOAD_OP_CLEAR uses hardware fast-clear.
@@ -519,9 +572,13 @@ void LLCleanAlphaMBOITVK::beginMoments(VkCommandBuffer cmd)
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ca[i].clearValue.color = {{c, c, c, c}};
     }
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = mMomDepth.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {mMw, mMh}}; ri.layerCount = 1;
     ri.colorAttachmentCount = 3; ri.pColorAttachments = ca;
+    ri.pDepthAttachment = &da;
     vkCmdBeginRendering(cmd, &ri);
     const VkViewport vp{0.f, 0.f, (float)mMw, (float)mMh, 0.f, 1.f};
     const VkRect2D sc{{0, 0}, {mMw, mMh}};
@@ -776,6 +833,7 @@ void LLCleanAlphaMBOITVK::freeTargets()
     if (!mCtx) return;
     for (GpuImage& t : mTarget)
         if (t.image) { mCtx->destroyImage(t); t = GpuImage{}; }
+    if (mMomDepth.image) { mCtx->destroyImage(mMomDepth); mMomDepth = GpuImage{}; }
     if (mDepth.image) { mCtx->destroyImage(mDepth); mDepth = GpuImage{}; }
     if (mTiles.buffer) { mCtx->destroyBuffer(mTiles); mTiles = GpuBuffer{}; }
     mMode = 0; mW = mH = mMw = mMh = mTilesX = mTilesY = 0;

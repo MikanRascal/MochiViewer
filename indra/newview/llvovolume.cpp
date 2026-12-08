@@ -975,7 +975,7 @@ bool LLVOVolume::setVolume(const LLVolumeParams &params_in, const S32 detail, bo
         { //meshes might not have all LODs, get the force detail to best existing LOD
             if (NO_LOD != lod)
             {
-                lod = gMeshRepo.getActualMeshLOD(volume_params, lod);
+                lod = gMeshRepo.getRenderMeshLOD(volume_params, lod);
                 if (lod == -1)
                 {
                     is404 = true;
@@ -6312,7 +6312,7 @@ void LLCleanIngest::registerCleanFace(LLFace* facep, bool force_reingest)
             S32 fetch_lod = desired;
             if (pObj->isMesh() && !is_local_mesh)
             {
-                const S32 actual = gMeshRepo.getActualMeshLOD(live->getParams(), desired);
+                const S32 actual = gMeshRepo.getRenderMeshLOD(live->getParams(), desired);
                 if (actual >= 0) fetch_lod = actual;
             }
             LLCleanMeshAsset::Slot dslot =
@@ -6436,6 +6436,14 @@ void LLCleanIngest::registerCleanFace(LLFace* facep, bool force_reingest)
             if (dslot.valid)
             {
                 LLCleanMeshAsset::instance().registerLodSlot(mesh_id, face_idx, desired, dslot.slot_id);
+                // When a degenerate static LOD 1/2 promoted to a high-poly LOD 3 (>= 2000 tris),
+                // asynchronously synthesize a clean locked-border meshopt LOD to replace it.
+                if (pObj->isMesh() && !is_local_mesh && !dslot.has_weights
+                    && fetch_lod > desired && (desired == 1 || desired == 2)
+                    && dslot.num_indices >= 6000u)
+                {
+                    LLCleanMeshAsset::instance().requestSyntheticLod(mesh_id, face_idx, desired, dslot.slot_id);
+                }
             }
             else if (conv_tr.action != LLCleanMeshAsset::CONV_FETCH_SENT &&
                      conv_tr.action != LLCleanMeshAsset::CONV_FETCH_WAIT &&

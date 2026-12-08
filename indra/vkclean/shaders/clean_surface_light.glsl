@@ -376,8 +376,14 @@ SurfaceRefl giForwardRefl(SurfaceRefl r, SurfaceLit s, vec3 P)
     E = max(E, vec3(0.0)) * max(gi.prm.x, 0.0);
     const vec3 probeIrr = r.irr;
     const vec3 Eg = atmosClassic() ? atmosLinearToSrgb(E) : E;
-    const vec3 Ec = mix(probeIrr * occA, Eg, wf);
     const float floorA = clamp(gi.prm.y, 0.0, 1.0);
+#ifdef CLEAN_GI_FORWARD_OCC
+    // Without a per-pixel occlusion ray on a GI frame (probes gated off, probeIrr = open sky),
+    // do not pollute partial GI cache hits with unoccluded outdoor sky ambient.
+    const vec3 Ec = xluOwn ? mix(probeIrr * occA, Eg, wf) : Eg;
+#else
+    const vec3 Ec = mix(probeIrr * occA, Eg, wf);
+#endif
     r.irr = max(Ec, probeIrr * floorA);
     const float pl = giLum(probeIrr);
     if ((gi.cfg.x & GI_F_CEL_OCC) != 0u)

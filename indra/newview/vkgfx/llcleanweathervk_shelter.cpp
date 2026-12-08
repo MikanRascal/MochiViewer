@@ -88,13 +88,16 @@ constexpr float kShCoveredExposure = 0.02f;
 constexpr float  kShMoveEps = 0.025f;              // 2.5 cm world movement threshold
 constexpr float  kShFastMoveEps = 0.15f;           // 15 cm fast jump -> immediate re-raster
 constexpr float  kShRotCos = 0.99995f;             // |dot(q0, q1)| < 0.99995 (~1.15 deg rotation)
-constexpr double kShStationaryRefreshSelf = 0.33;  // ~3 Hz safety refresh when pose clean + still
-constexpr double kShStationaryRefreshOther = 0.50; // ~2 Hz safety refresh when pose clean + still
-constexpr double kShIdleRefreshSelf = 1.0 / 15.0;  // ~15 Hz when still in world with active idle anim
-constexpr double kShIdleRefreshOther = 1.0 / 8.0;  // ~8 Hz when still in world with active idle anim
-constexpr double kShMovingRefreshSelf = 1.0 / 30.0;// ~30 Hz when moving/turning (frame itself is 64 Hz)
-constexpr double kShMovingRefreshOther = 1.0 / 20.0; // ~20 Hz when moving/turning (prioritized in s_per)
+constexpr double kShStationaryRefreshSelf = 0.50;  // ~2 Hz safety refresh when pose clean + still
+constexpr double kShStationaryRefreshOther = 0.75; // ~1.3 Hz safety refresh when pose clean + still
+constexpr double kShIdleRefreshSelf = 1.0 / 5.0;   // 5 Hz when still in world with active idle anim
+constexpr double kShIdleRefreshOther = 1.0 / 3.0;  // 3 Hz when still in world with active idle anim
+constexpr double kShMovingRefreshSelf = 1.0 / 12.0;// 12 Hz when moving/turning (frame itself is full rate)
+constexpr double kShMovingRefreshOther = 1.0 / 8.0;// 8 Hz when moving/turning (prioritized in s_per)
 constexpr float  kShSnowPublishPeriod = 0.1f;      // 10 Hz avatar snow publish when 0 layers rastered
+constexpr float  kShWetStepPeriod = 0.20f;         // 5 Hz per-avatar wetness DDA integration (75 s soak)
+constexpr float  kShPrepMoveEps = 0.005f;          // 5 mm movement threshold to refresh WX_SH_PREP frame
+constexpr float  kShPrepRotCos = 0.99999f;         // ~0.5 deg rotation threshold for WX_SH_PREP frame
 
 // #901 PER-AVATAR WETNESS, the CPU's side (static: it outlives the module -- a teleport's clean
 // slate frees it, the own avatar's wetness carries on): per joint-table slot (fixed: 1024 entries,
@@ -311,10 +314,13 @@ void LLCleanWeatherVK::destroyShelter()
     mShLayerFreed = false;
     mShSnowDt = 0.f;
     mShPublishDt = 0.f;
+    mShWetDt = 0.f;
+    mShWetDue = false;
     mShLayersUsed = 0;
     for (int32_t& s : mShLayerSlot) s = -1;
     for (bool& f : mShFresh) f = false;
     for (ShLayerTrack& t : mShLayerTrack) t = ShLayerTrack{};
+    for (ShLayerTrack& t : mShPrepTrack) t = ShLayerTrack{};
     sShelterStats.bytes = 0;
     sShelterStats.config = kShConfigNone;
     sShelterStats.layers = sShelterStats.layerCap = sShelterStats.items = 0;
@@ -677,6 +683,7 @@ bool LLCleanWeatherVK::planShelter(VkCommandBuffer cmd, const Frame& f)
         {
             for (int32_t& s : mShLayerSlot) s = -1;
             for (ShLayerTrack& t : mShLayerTrack) t = ShLayerTrack{};
+            for (ShLayerTrack& t : mShPrepTrack) t = ShLayerTrack{};
             mShLayersUsed = 0;
             mShMeshBuilt = false;
         }
@@ -705,6 +712,7 @@ bool LLCleanWeatherVK::planShelter(VkCommandBuffer cmd, const Frame& f)
         {
             mShLayerSlot[L] = -1;
             mShLayerTrack[L] = ShLayerTrack{};
+            mShPrepTrack[L] = ShLayerTrack{};
             mShLayerFreed = true;
             continue;
         }
@@ -722,6 +730,7 @@ bool LLCleanWeatherVK::planShelter(VkCommandBuffer cmd, const Frame& f)
                 mShFresh[L] = true;
                 mShExpTop[L] = -1.f;
                 mShLayerTrack[L] = ShLayerTrack{};
+                mShPrepTrack[L] = ShLayerTrack{};
                 tierOf[slot] = 2;
                 break;
             }
@@ -860,10 +869,52 @@ bool LLCleanWeatherVK::planShelter(VkCommandBuffer cmd, const Frame& f)
     const bool meshOn = snowOn && s_mesh && mMeshGbufPipe && ensureShelterMesh(cmd, true);
     if (!snowOn || !s_mesh) ensureShelterMesh(cmd, false);
     mShSnowDt = snowOn ? std::min(mShSnowDt + mDt, 0.5f) : 0.f;
+    mShWetDt = s_wetOn ? std::min(mShWetDt + mDt, 1.f) : 0.f;
     mShRasterDue = nDue > 0u;
     mShFilterDue = mShRasterDue || (mAcSlotsUsed > 0u);
     mShPublishDue = mShRasterDue || mShPub < 0 || meshOn || (snowOn && mShSnowDt >= kShSnowPublishPeriod);
     mShPublishDt = snowOn ? std::max(mShSnowDt, mDt) : mDt;
+    const bool anyReset = mShResets[0] != 0u;
+    mShWetDue = s_wetOn && (mShPub < 0 || anyReset || mShWetDt >= kShWetStepPeriod);
+    bool anyPrepMoved = false;
+    for (uint32_t L = 0; L < used; ++L)
+    {
+        if (mShLayerSlot[L] < 0) continue;
+        if (mShFresh[L] || !mShPrepTrack[L].hasLast) { anyPrepMoved = true; break; }
+        if (const Cand* c = layerCand[L])
+        {
+            const ShLayerTrack& pt = mShPrepTrack[L];
+            const float dx = c->pos[0] - pt.pos[0], dy = c->pos[1] - pt.pos[1], dz = c->pos[2] - pt.pos[2];
+            const float qdot = std::fabs(c->rot[0] * pt.rot[0] + c->rot[1] * pt.rot[1]
+                                       + c->rot[2] * pt.rot[2] + c->rot[3] * pt.rot[3]);
+            if (dx * dx + dy * dy + dz * dz > kShPrepMoveEps * kShPrepMoveEps || qdot < kShPrepRotCos)
+            {
+                anyPrepMoved = true;
+                break;
+            }
+        }
+    }
+    const bool needChain = mShRasterDue || mShFilterDue || mShPublishDue || mShLayerFreed
+                        || mShWetDue || anyReset || anyPrepMoved || mAcDue || (mShPub < 0);
+    if (!needChain)
+    {
+        mShLayersUsed = used;
+        sShelterStats.layers = live;
+        sShelterStats.layerCap = nLayers;
+        sShelterStats.layerPeak = std::max(sShelterStats.layerPeak, live);
+        sShelterStats.itemCap = kShItemCap;
+        return false;
+    }
+    for (uint32_t L = 0; L < used; ++L)
+        if (mShLayerSlot[L] >= 0 && layerCand[L])
+        {
+            ShLayerTrack& pt = mShPrepTrack[L];
+            std::memcpy(pt.pos, layerCand[L]->pos, sizeof(pt.pos));
+            std::memcpy(pt.rot, layerCand[L]->rot, sizeof(pt.rot));
+            pt.hasLast = true;
+        }
+    const float wetStepDt = mShWetDue ? std::max(mShWetDt, mDt) : 0.f;
+    if (mShWetDue) mShWetDt = 0.f;
     if (mShPublishDue)
     {
         mShDst = mShPub >= 0 ? (mShPub ^ 1) : 0;
@@ -926,7 +977,7 @@ bool LLCleanWeatherVK::planShelter(VkCommandBuffer cmd, const Frame& f)
         w[3] = llclamp(st.wetness, 0.f, 1.f);
         w[4] = mTilt[0]; w[5] = mTilt[1];
         w[6] = s_wetOn ? 1.f : 0.f;
-        w[7] = 0.f;
+        w[7] = wetStepDt;
     }
     mShLayersUsed = used;
     sShelterStats.layers = live;
@@ -1035,14 +1086,17 @@ void LLCleanWeatherVK::recordShelter(VkCommandBuffer cmd, VkDescriptorSet dsetDr
     writeShelterSets(mSlot, &in);   // (this slot's last use is fenced: no wait)
     // Earlier readers (the lit FS / the simulation / the snow passes of earlier recordings, the
     // last raster's indirect read, the readback copy) -> the header's update.
-    shBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | C | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT
-                       | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+    const bool mesh = mShPublishDue && (mShFlags & 8u) != 0u && mShMeshA.buffer && mShPipe[5];
+    VkPipelineStageFlags2 srcStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | C
+                                    | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    if (mesh)
+        srcStages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+    shBarrier(cmd, srcStages,
               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | RW | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | C, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     vkCmdUpdateBuffer(cmd, mShBuf.buffer, 0, kShHeadBytes, mShHead);
     vkCmdUpdateBuffer(cmd, mShBuf.buffer, kShResetOffset, sizeof(mShResets), mShResets);   // (#901 the wetness resets)
     mShResets[0] = 0u;
-    const bool mesh = mShPublishDue && (mShFlags & 8u) != 0u && mShMeshA.buffer && mShPipe[5];
     if (mesh)
     {
         // VkDrawIndexedIndirectCommand {0 indices, 1 instance, 0, 0, 0} + [5] the index capacity

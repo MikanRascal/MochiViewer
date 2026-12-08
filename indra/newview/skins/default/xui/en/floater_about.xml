@@ -29,14 +29,15 @@
       help_topic="about_support_tab"
       name="support_panel">
       <icon
-       interactable="true"
+       visible="false"
+       interactable="false"
        height="32"
        image_name="social_discord"
        layout="topleft"
        left="25"
-       mouse_opaque="true"
+       mouse_opaque="false"
        name="discord_icon"
-       tool_tip="Join the [APP_NAME] Discord server"
+       tool_tip=""
        top="140"
        width="42">
       </icon>
@@ -155,7 +156,7 @@ squeedledorf (GunMetal-DX): game controller support, CombatFX (hit markers, kill
           top="0"
           width="465"
           wrap="true">
-Slipstream includes code from other open source viewers, used under the LGPL 2.1:
+Mochi includes code from Slipstream and other open source viewers, used under the LGPL 2.1:
       </text>
       <text_editor
        enabled="false"
@@ -197,7 +198,7 @@ Alchemy Viewer: the Lightbox that Photo Studio grew from.
        right="-5"
        word_wrap="true"
        parse_urls="true">
-Slipstream Viewer Copyright (C) 2026 Bluefast Studios. Slipstream is based on the Second Life viewer, Copyright (C) Linden Research, Inc., and includes code from Firestorm Viewer (The Phoenix Firestorm Project, Inc.), Black Dragon Viewer (NiranV Dean) and Alchemy Viewer (Alchemy Development Group), all under the GNU LGPL 2.1. Source code: https://git.slipstreamviewer.org/sky_line/Slipstream
+Mochi Viewer Copyright (C) 2026 ReiWorks. Mochi is based on Slipstream Viewer (Copyright (C) 2026 Bluefast Studios), the Second Life viewer (Copyright (C) Linden Research, Inc.), and includes code from Firestorm Viewer (The Phoenix Firestorm Project, Inc.), Black Dragon Viewer (NiranV Dean) and Alchemy Viewer (Alchemy Development Group), all under the GNU LGPL 2.1. Upstream Slipstream source: https://git.slipstreamviewer.org/sky_line/Slipstream
 
 This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation; version 2.1 of the License only which can be found in doc/LGPL-licence.txt in this distribution (or online at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt).
 

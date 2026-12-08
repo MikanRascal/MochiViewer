@@ -987,7 +987,7 @@ inline std::vector<MenuSlot> menuTop()
 // Help's rows ("-" a line): Slipstream's help and website, then Second Life's help items.
 inline std::vector<std::string> menuHelp()
 {
-    return { "Slipstream Help", "Slipstream Website", "-", "How To", "Knowledge Base", "Wiki", "Community Forums", "Support portal",
+    return { "How To", "Knowledge Base", "Wiki", "Community Forums", "Support portal",
              "Second Life Blogs" };
 }
 inline bool developShown(bool debugMenuShown) { return debugMenuShown; }

@@ -12,6 +12,7 @@
 #include "llcleanrigcor.h"         // #1581: their centres of rotation
 #include "llcleaninvhull.h"       // inverted-hull outline faces (Slot::inside_out)
 #include <glm/gtc/packing.hpp>
+#include "meshoptimizer.h"
 #include "llcleanprovenance.h"   // #29 tripwire: record slot/group mutations
 #include "llcleanalert.h"        // #29 alert sink (source-mutation tripwire)
 
@@ -32,8 +33,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <sstream>
 #include <cstring>
+#include <thread>
 
 namespace
 {
@@ -737,6 +740,7 @@ void LLCleanMeshAsset::shutdown()
     // Even a repeated shutdown after stopDecodes invalidates work admitted since
     // the prior stop, before this store's CPU data is cleared.
     sCaptureStoreEpoch.fetch_add(1, std::memory_order_acq_rel);
+    stopSyntheticLods();
     stopDecodes();
     LLCleanRigDecimator::instance().reset();   // #561: its step slots go with the store
     LLCleanRigShadowLod::instance().reset();   // #564: slot ids are meaningless now
@@ -2492,6 +2496,7 @@ void LLCleanMeshAsset::adoptDecodedFromLL(const LLUUID& mesh_id, S32 lod, const 
 
 void LLCleanMeshAsset::pumpDecodes(std::vector<LLUUID>& wake)
 {
+    pumpSyntheticLods();
     {
         static LLCachedControl<U32> s_raw_mb(gSavedSettings, "RenderVKRawMeshCacheMB", 256);
         // RAM #262: never above RAM / 64 (8 GB: 128 MB; 16 GB+: the setting), halved
@@ -3330,6 +3335,205 @@ std::string LLCleanMeshAsset::memStatsLine()
        << " | decode " << m.dec_entries << " (" << (m.dec_bytes >> 20) << "MB, failed " << m.dec_failed
        << ") hist " << m.dec_hist << " | retired " << m.retired_pending << " (freed " << m.retired_freed << ")";
     return os.str();
+}
+
+// ---- ASYNC STATIC BAD-LOD SYNTHESIS (meshopt) ------------------------------
+struct LLCleanMeshAsset::SynthWorker
+{
+    struct Job
+    {
+        LLUUID mesh_id;
+        S32 face_idx = 0;
+        S32 target_lod = 0;
+        U64 epoch = 0;
+        U32 nv = 0;
+        QHeader domain{};
+        std::vector<QVertex> packed;
+        std::vector<U16> indices;
+        std::vector<MirrorVertex> out_verts;
+        std::vector<U32> out_idx;
+        bool ok = false;
+    };
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stop = false;
+    std::deque<Job> queue;
+    std::deque<Job> ready;
+    std::thread thread;
+
+    SynthWorker()
+    {
+        thread = std::thread([this]()
+        {
+            for (;;)
+            {
+                Job job;
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [this]() { return stop || !queue.empty(); });
+                    if (stop) break;
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                }
+
+                if (job.nv >= 3u && job.indices.size() >= 6000u && job.packed.size() >= (size_t)job.nv + QV_HEADER)
+                {
+                    std::vector<MirrorVertex> verts;
+                    LLCleanMeshAsset::decodeVerts(job.packed.data(), job.nv, verts);
+                    if (verts.size() == job.nv)
+                    {
+                        std::vector<U32> in_idx(job.indices.size());
+                        bool idx_ok = true;
+                        for (size_t i = 0; i < job.indices.size(); ++i)
+                        {
+                            const U32 v = job.indices[i];
+                            if (v >= job.nv) { idx_ok = false; break; }
+                            in_idx[i] = v;
+                        }
+                        if (idx_ok)
+                        {
+                            constexpr size_t kAttr = 5;
+                            std::vector<F32> attr((size_t)job.nv * kAttr);
+                            for (U32 v = 0; v < job.nv; ++v)
+                            {
+                                attr[(size_t)v * kAttr + 0] = verts[v].normal[0];
+                                attr[(size_t)v * kAttr + 1] = verts[v].normal[1];
+                                attr[(size_t)v * kAttr + 2] = verts[v].normal[2];
+                                attr[(size_t)v * kAttr + 3] = verts[v].uv[0];
+                                attr[(size_t)v * kAttr + 4] = verts[v].uv[1];
+                            }
+                            const F32 attr_w[kAttr] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+                            const F32 ratio = (job.target_lod == 2) ? 0.35f : 0.14f;
+                            const F32 err_lim = (job.target_lod == 2) ? 0.025f : 0.05f;
+                            const size_t target = std::max<size_t>((size_t)((F32)in_idx.size() * ratio) / 3u * 3u, 36u);
+                            std::vector<U32> simp(in_idx.size());
+                            F32 rel_err = 0.f;
+                            const size_t n = meshopt_simplifyWithAttributes(
+                                simp.data(), in_idx.data(), in_idx.size(),
+                                &verts[0].pos[0], job.nv, sizeof(MirrorVertex),
+                                attr.data(), kAttr * sizeof(F32), attr_w, kAttr,
+                                nullptr, target, err_lim, (unsigned)meshopt_SimplifyLockBorder, &rel_err);
+                            if (n >= 36u && n * 10u <= in_idx.size() * 8u)
+                            {
+                                std::vector<U32> remap(job.nv, 0xFFFFFFFFu);
+                                job.out_verts.reserve(std::min<size_t>(job.nv, n));
+                                job.out_idx.resize(n);
+                                for (size_t i = 0; i < n; ++i)
+                                {
+                                    const U32 old_v = simp[i];
+                                    U32 nv_id = remap[old_v];
+                                    if (nv_id == 0xFFFFFFFFu)
+                                    {
+                                        nv_id = (U32)job.out_verts.size();
+                                        remap[old_v] = nv_id;
+                                        job.out_verts.push_back(verts[old_v]);
+                                    }
+                                    job.out_idx[i] = nv_id;
+                                }
+                                meshopt_optimizeVertexCache(job.out_idx.data(), job.out_idx.data(),
+                                                            job.out_idx.size(), job.out_verts.size());
+                                job.ok = !job.out_verts.empty() && job.out_verts.size() <= LLCleanQV::kMaxSlotVerts;
+                            }
+                        }
+                    }
+                }
+                job.packed.clear();
+                job.packed.shrink_to_fit();
+                job.indices.clear();
+                job.indices.shrink_to_fit();
+
+                if (job.ok)
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (!stop) ready.push_back(std::move(job));
+                }
+            }
+        });
+    }
+
+    ~SynthWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+            queue.clear();
+            ready.clear();
+        }
+        cv.notify_one();
+        if (thread.joinable()) thread.join();
+    }
+};
+
+void LLCleanMeshAsset::stopSyntheticLods()
+{
+    mSynthWorker.reset();
+    mSynthAttempted.clear();
+}
+
+LLCleanMeshAsset::LLCleanMeshAsset() = default;
+LLCleanMeshAsset::~LLCleanMeshAsset() { stopSyntheticLods(); }
+
+void LLCleanMeshAsset::requestSyntheticLod(const LLUUID& mesh_id, S32 face_idx, S32 target_lod, U32 src_slot_id)
+{
+    if (!mReady || (target_lod != 1 && target_lod != 2) || src_slot_id == 0xFFFFFFFFu) return;
+    constexpr size_t kSynthAttemptCap = 4096;
+    constexpr size_t kSynthQueueMax = 128;
+    const Key k{mesh_id, target_lod, face_idx};
+    if (mSynthAttempted.size() >= kSynthAttemptCap || mSynthAttempted.count(k)) return;
+
+    U32 nv = 0, ni = 0, nw = 0;
+    const QVertex* packed = cpuSlotPacked(src_slot_id, nv);
+    const U16* idx = cpuSlotIndices(src_slot_id, ni);
+    QHeader domain{};
+    if (!packed || !idx || nv < 3u || nv > LLCleanQV::kMaxSlotVerts || ni < 6000u) return;
+    if (cpuSlotWeights(src_slot_id, nw) != nullptr) return;   // static meshes only
+    if (!cpuSlotHeader(src_slot_id, domain)) return;
+
+    if (!mSynthWorker) mSynthWorker = std::make_unique<SynthWorker>();
+    SynthWorker::Job job;
+    job.mesh_id = mesh_id;
+    job.face_idx = face_idx;
+    job.target_lod = target_lod;
+    job.epoch = sCaptureStoreEpoch.load(std::memory_order_acquire);
+    job.nv = nv;
+    job.domain = domain;
+    job.packed.assign(packed, packed + nv + QV_HEADER);
+    job.indices.assign(idx, idx + ni);
+
+    {
+        std::lock_guard<std::mutex> lk(mSynthWorker->mtx);
+        if (mSynthWorker->queue.size() >= kSynthQueueMax) return;
+        mSynthWorker->queue.push_back(std::move(job));
+    }
+    mSynthAttempted.insert(k);
+    mSynthWorker->cv.notify_one();
+}
+
+void LLCleanMeshAsset::pumpSyntheticLods()
+{
+    if (!mSynthWorker || !mReady) return;
+    constexpr U32 kMaxCommitsPerFrame = 4;
+    const U64 cur_epoch = sCaptureStoreEpoch.load(std::memory_order_acquire);
+    for (U32 done = 0; done < kMaxCommitsPerFrame; ++done)
+    {
+        SynthWorker::Job job;
+        {
+            std::lock_guard<std::mutex> lk(mSynthWorker->mtx);
+            if (mSynthWorker->ready.empty()) break;
+            job = std::move(mSynthWorker->ready.front());
+            mSynthWorker->ready.pop_front();
+        }
+        if (job.epoch != cur_epoch || !job.ok || job.out_verts.empty() || job.out_idx.size() < 36u) continue;
+        const U32 syn_slot = captureRawSlot(job.mesh_id, job.target_lod, job.face_idx,
+                                            job.out_verts.data(), nullptr, job.out_idx.data(),
+                                            (U32)job.out_verts.size(), (U32)job.out_idx.size(),
+                                            /*reclaimable=*/true, &job.domain);
+        if (syn_slot != 0xFFFFFFFFu)
+        {
+            registerLodSlot(job.mesh_id, job.face_idx, job.target_lod, syn_slot);
+        }
+    }
 }
 
 void LLCleanMeshAsset::logMemStatsDetailed()

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -646,6 +647,11 @@ private:
 class LLVramShareVK
 {
 public:
+    LLVramShareVK();
+    ~LLVramShareVK();
+    LLVramShareVK(const LLVramShareVK&) = delete;
+    LLVramShareVK& operator=(const LLVramShareVK&) = delete;
+
     // dir: where the peer files live ("" = peers off); device_key: identifies the GPU
     // (device UUID hex); heap_size: the main device-local heap's size; pid: this process.
     void init(const std::string& dir, const std::string& device_key, uint64_t heap_size, long pid);
@@ -684,7 +690,11 @@ public:
     static uint64_t shareOf(uint64_t pool, uint32_t n, uint64_t others);
 
 private:
-    void publishAndScan(double wall, uint64_t usage, uint64_t claim);
+    struct IoWorker;
+    static void runPublishAndScan(const std::string& dir, const std::string& key, const std::string& file,
+                                  long pid, double wall, uint64_t usage, uint64_t claim, bool sweep,
+                                  uint32_t& out_peers, uint64_t& out_claims);
+    void stopIo();
     bool        mInit = false;
     std::string mDir, mKey, mFile;
     long        mPid = 0;
@@ -698,4 +708,5 @@ private:
     double      mNextIo = 0.0;
     double      mNextSweep = 0.0;
     uint64_t    mCap = 0;
+    std::unique_ptr<IoWorker> mIo;
 };

@@ -261,56 +261,63 @@ void main()
     }
     // ---- PER-AVATAR WETNESS (every slot; a slot no avatar uses computes nothing anyone reads) ----
     vec2 wet = imageLoad(uShS[0], ivec2(int(slot), row + 4)).xy;
-    vec2 expo = vec2(0.0);
+    vec2 expo = imageLoad(uShS[0], ivec2(int(slot), row + 5)).xy;
     if (sp.h.z > 0.5 && slot < uint(avatar_joints.length()))
     {
-        const vec3 head = shJointPos(slot, 8);
-        if (shFinite(head))
+        if (sp.h.w > 0.0)
         {
-            const uint src = histOk ? (uint(sp.f.x + 0.5) & 1u) : 0u;   // (histOk: sp.f.x >= 0)
-            const vec2 sh = sp.h.xy;   // a drop now at P was at P.xy - sh * dz, dz above it
-            float body = 0.0, n = 0.0;
-            for (int k = 0; k < kWxJoints; ++k)
+            expo = vec2(0.0);
+            const vec3 head = shJointPos(slot, 8);
+            if (shFinite(head))
             {
-                const vec3 P = shJointPos(slot, kWxJoint[k]);
-                if (!shFinite(P) || distance(P, head) > 4.0) continue;   // (an unposed / garbage joint)
-                const float sky = shSkyAt(P + vec3(0.0, 0.0, 0.15));
-                float cov = 0.0;
-                if (histOk)
+                const uint src = histOk ? (uint(sp.f.x + 0.5) & 1u) : 0u;   // (histOk: sp.f.x >= 0)
+                const vec2 sh = sp.h.xy;   // a drop now at P was at P.xy - sh * dz, dz above it
+                float body = 0.0, n = 0.0;
+                for (int k = 0; k < kWxJoints; ++k)
                 {
-                    const int res = int(sh_info[L].y);
-                    const int steps = 2 * res + 1;
-                    cov = shShelterSegmentHit(P.x, P.y, P.z, sh.x, sh.y,
-                                              oldFr.x, oldFr.y, oldFr.z, oldFr.w, oldE,
-                                              res, head.z, kWxCoverAbove, int(L), int(src), steps) != 0
-                        ? 1.0 : 0.0;
+                    const vec3 P = shJointPos(slot, kWxJoint[k]);
+                    if (!shFinite(P) || distance(P, head) > 4.0) continue;   // (an unposed / garbage joint)
+                    const float sky = shSkyAt(P + vec3(0.0, 0.0, 0.15));
+                    float cov = 0.0;
+                    if (histOk)
+                    {
+                        const int res = int(sh_info[L].y);
+                        const int steps = 2 * res + 1;
+                        cov = shShelterSegmentHit(P.x, P.y, P.z, sh.x, sh.y,
+                                                  oldFr.x, oldFr.y, oldFr.z, oldFr.w, oldE,
+                                                  res, head.z, kWxCoverAbove, int(L), int(src), steps) != 0
+                            ? 1.0 : 0.0;
+                    }
+                    body += sky * (1.0 - cov);
+                    n += 1.0;
+                    if (k == 0) expo.x = shSkyAt(head + vec3(0.0, 0.0, 0.35));   // the top: the sky over the head
                 }
-                body += sky * (1.0 - cov);
-                n += 1.0;
-                if (k == 0) expo.x = shSkyAt(head + vec3(0.0, 0.0, 0.35));   // the top: the sky over the head
+                expo.y = n > 0.0 ? body / n : 0.0;
             }
-            expo.y = n > 0.0 ? body / n : 0.0;
+            // resets: a new avatar in the slot (the guess), a re-created atlas (the CPU's last value)
+            bool init = !(wet.x > kShNoneTest);
+            float seedBits = -1.0;
+            const uint nr = min(sh_rhead.x, 8u);
+            for (uint i = 0u; i < nr; ++i)
+                if (sh_rst[i].x == slot)
+                {
+                    init = true;
+                    if (sh_rst[i].y != 0xFFFFFFFFu) { wet = clamp(unpackHalf2x16(sh_rst[i].y), 0.0, 1.0); seedBits = 1.0; }
+                    atomicAdd(sh_stat.z, 1u);
+                }
+            if (init && seedBits < 0.0) wet = clamp(sp.g.w * expo, 0.0, 1.0);   // (standing in the rain a while: already wet)
+            // wet while rain falls on it, dry otherwise (partly exposed: both, in proportion)
+            const float dt = sp.h.w;
+            const vec2 hit = sp.g.x * expo;
+            wet += dt * (hit * sp.g.y - (1.0 - clamp(hit * 4.0, 0.0, 1.0)) * sp.g.z);
+            wet = clamp(wet, 0.0, 1.0);
         }
-        // resets: a new avatar in the slot (the guess), a re-created atlas (the CPU's last value)
-        bool init = !(wet.x > kShNoneTest);
-        float seedBits = -1.0;
-        const uint nr = min(sh_rhead.x, 8u);
-        for (uint i = 0u; i < nr; ++i)
-            if (sh_rst[i].x == slot)
-            {
-                init = true;
-                if (sh_rst[i].y != 0xFFFFFFFFu) { wet = clamp(unpackHalf2x16(sh_rst[i].y), 0.0, 1.0); seedBits = 1.0; }
-                atomicAdd(sh_stat.z, 1u);
-            }
-        if (init && seedBits < 0.0) wet = clamp(sp.g.w * expo, 0.0, 1.0);   // (standing in the rain a while: already wet)
-        // wet while rain falls on it, dry otherwise (partly exposed: both, in proportion)
-        const float dt = sp.b.w;
-        const vec2 hit = sp.g.x * expo;
-        wet += dt * (hit * sp.g.y - (1.0 - clamp(hit * 4.0, 0.0, 1.0)) * sp.g.z);
-        wet = clamp(wet, 0.0, 1.0);
     }
     else
+    {
         wet = vec2(kShNone, 0.0);   // (off / no joints: none -- the lit FS keeps the world's wetness)
+        expo = vec2(0.0);
+    }
     if (L != 0xFFFFFFFFu) sh_wet[L] = vec4(wet, expo);
     for (int k = 0; k < 2; ++k)
     {
@@ -440,9 +447,27 @@ void shRasterTri(vec3 q[3], float e, int res, ivec2 o, int th, bool body)
     const ivec2 lo = max(ivec2(floor(min(a, min(b, c)))), ivec2(0));
     const ivec2 hi = min(ivec2(ceil(max(a, max(b, c)))), ivec2(res - 1));
     if (any(greaterThan(lo, hi))) return;
+    const float inv = 1.0 / area;
+    if (lo == hi)
+    {
+        const vec2 p = vec2(lo) + 0.5;
+        const float w0 = ((b.x - p.x) * (c.y - p.y) - (b.y - p.y) * (c.x - p.x)) * inv;
+        const float w1 = ((c.x - p.x) * (a.y - p.y) - (c.y - p.y) * (a.x - p.x)) * inv;
+        const float w2 = 1.0 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) return;
+        const float zi = w0 * q[0].z + w1 * q[1].z + w2 * q[2].z;
+        const uint z = wxShEnc(zi), zb = wxShEnc(-zi);
+        const ivec2 pt = o + lo;
+        if (imageLoad(uShH, pt).r < z) imageAtomicMax(uShH, pt, z);
+        if (body)
+        {
+            const ivec2 pb = pt + ivec2(0, th);
+            if (imageLoad(uShH, pb).r < zb) imageAtomicMax(uShH, pb, zb);
+        }
+        return;
+    }
     const uint span = uint(hi.x - lo.x + 1) * uint(hi.y - lo.y + 1);
     const int stp = span > kShTriTexels ? int(ceil(sqrt(float(span) / float(kShTriTexels)))) : 1;
-    const float inv = 1.0 / area;
     for (int y = lo.y; y <= hi.y; y += stp)
         for (int x = lo.x; x <= hi.x; x += stp)
         {
@@ -459,8 +484,13 @@ void shRasterTri(vec3 q[3], float e, int res, ivec2 o, int th, bool body)
                 {
                     const ivec2 t = ivec2(x + bx, y + by);
                     if (t.x > hi.x || t.y > hi.y) continue;
-                    imageAtomicMax(uShH, o + t, z);
-                    if (body) imageAtomicMax(uShH, o + t + ivec2(0, th), zb);
+                    const ivec2 pt = o + t;
+                    if (imageLoad(uShH, pt).r < z) imageAtomicMax(uShH, pt, z);
+                    if (body)
+                    {
+                        const ivec2 pb = pt + ivec2(0, th);
+                        if (imageLoad(uShH, pb).r < zb) imageAtomicMax(uShH, pb, zb);
+                    }
                 }
         }
 }
@@ -486,13 +516,16 @@ void main()
     const ivec2 o = ivec2(int(sh_info[L].z & 0xFFFFu), int(sh_info[L].z >> 16u));
     const int th = int(sp.a.z);
     const bool body = imageSize(uShH).y >= 2 * th + WX_SH_BODY_ROWS;
+    const vec4 fr = sh_frame[L];
+    const vec2 cs = vec2(cos(fr.w), sin(fr.w));
     float reach = 0.0;
     for (uint k = lid; k < x.tc; k += 64u)
     {
         vec3 q[3];
         for (uint j = 0u; j < 3u; ++j)
         {
-            q[j] = wxShLocal(L, wxClPos(x, wxClCorner(x, k, j)));
+            const vec3 d = wxClPos(x, wxClCorner(x, k, j)) - fr.xyz;
+            q[j] = vec3(cs.x * d.x + cs.y * d.y, cs.x * d.y - cs.y * d.x, d.z);
             reach = max(reach, max(abs(q[j].x), abs(q[j].y)));
         }
         shRasterTri(q, e, res, o, th, body);
@@ -504,15 +537,14 @@ void main()
 #else
 
 // Vertex `v` of the draw (index buffer value + vertexOffset) in world space.
-vec3 wxShVertex(uint id, bool rigged, bool local, mat4 Mp, mat4 Mi, QvHeader qh, uint v)
+vec3 wxShVertex(uint id, bool rigged, bool local, mat3 Rp, vec3 tp, mat4 Mi, QvHeader qh, uint v)
 {
     if (rigged)
     {
-        if (v * SV_WORDS + 2u >= uint(skin_v.length())) return Mp[3].xyz;
+        if (v * SV_WORDS + 2u >= uint(skin_v.length())) return tp;
         const vec3 p = SV_POS(skin_v, v);
-        // A skin-cache range is pelvis-local (rotation normalized); a per-frame one eye-relative.
-        if (local)
-            return normalize(Mp[0].xyz) * p.x + normalize(Mp[1].xyz) * p.y + normalize(Mp[2].xyz) * p.z + Mp[3].xyz;
+        // A skin-cache range is pelvis-local (pre-normalized basis); a per-frame one eye-relative.
+        if (local) return Rp * p + tp;
         return sp.b.xyz + p;
     }
     if (v * QV_WORDS + 1u >= uint(qv_words.length())) return Mi[3].xyz;
@@ -536,6 +568,8 @@ void main()
     const bool local = rigged && (st & RC_ST_LOCAL) != 0u;
     const uint pslot = st & RC_ST_SLOT;
     const mat4 Mp = (local && pslot < uint(avatar_joints.length())) ? jointWorld(avatar_joints[pslot].world[0]) : mat4(1.0);
+    const mat3 Rp = local ? mat3(normalize(Mp[0].xyz), normalize(Mp[1].xyz), normalize(Mp[2].xyz)) : mat3(1.0);
+    const vec3 tp = Mp[3].xyz;
     // A WORN rigid attachment's model matrix is its constant offset from the joint it rides on
     // (clean_draw.vert ATTACHMENT SKINNING: the joint in aabb_max.w, the wearer's slot in skin_id):
     // its world pose is that joint's world matrix x it. (Using the offset alone put every worn
@@ -557,6 +591,8 @@ void main()
     // -height) th rows under the top map (clean_weather_shelter.glsl WX_SH_BODY_ROWS).
     const int th = int(sp.a.z);
     const bool body = imageSize(uShH).y >= 2 * th + WX_SH_BODY_ROWS;
+    const vec4 fr = sh_frame[L];
+    const vec2 cs = vec2(cos(fr.w), sin(fr.w));
     float reach = 0.0;
     const uint nTri = dc.indexCount / 3u;
     const uint nIdx = uint(ibo.length()) * 2u;
@@ -569,7 +605,8 @@ void main()
             for (uint j = 0u; j < 3u; ++j)
             {
                 const uint v = vb + QV_INDEX16(ibo, i0 + j);
-                q[j] = wxShLocal(L, wxShVertex(id, rigged, local, Mp, Mi, qh, v));
+                const vec3 d = wxShVertex(id, rigged, local, Rp, tp, Mi, qh, v) - fr.xyz;
+                q[j] = vec3(cs.x * d.x + cs.y * d.y, cs.x * d.y - cs.y * d.x, d.z);
                 reach = max(reach, max(abs(q[j].x), abs(q[j].y)));
             }
             shRasterTri(q, e, res, o, th, body);

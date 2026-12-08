@@ -118,16 +118,29 @@ float vcCoverage(float localCoverage, float worldCoverage)
 {
     return clamp(localCoverage + (worldCoverage - 0.5) * 0.45, 0.0, 1.0);
 }
+// Cached per-invocation weather texture dimensions so inner cloud march / light-march
+// loops do not emit ~1300+ textureSize / textureQueryLevels TXQ queries per pixel.
+ivec2 g_vcWsz = ivec2(0);
+float g_vcWmaxLod = 0.0;
+void vcInitWeatherDims()
+{
+    if (g_vcWsz.x == 0)
+    {
+        g_vcWsz = max(textureSize(uVcWeather, 0), ivec2(1));
+        g_vcWmaxLod = float(max(textureQueryLevels(uVcWeather) - 1, 0));
+    }
+}
 float vcWeatherLod(float footprint, float invExtent)
 {
-    const float texels = max(footprint, 0.0) * invExtent * float(textureSize(uVcWeather, 0).x);
-    return clamp(log2(max(texels, 1.0)), 0.0, float(textureQueryLevels(uVcWeather) - 1));
+    const float texels = max(footprint, 0.0) * invExtent * float(g_vcWsz.x);
+    return clamp(log2(max(texels, 1.0)), 0.0, g_vcWmaxLod);
 }
 
 // Density at world point p (m, agent frame). detail = erode with the 32^3 noise (the full
 // sample); off = the cheap shape (light march, shadow map, empty-space search).
 float vcDensity(vec3 p, bool detail, float footprint)
 {
+    vcInitWeatherDims();
     const float base = vcBase(), top = vcTop();
     const float h = (p.z - base) / max(top - base, 1.0);
     if (h <= 0.0 || h >= 1.0) return 0.0;
@@ -143,7 +156,8 @@ float vcDensity(vec3 p, bool detail, float footprint)
     const float worldLod = vcWeatherLod(footprint, vc.weather_map.z);
     // The sampler repeats RGB. Keep BOTH levels of alpha's trilinear pair in
     // the world window, including the 1x1 endpoint (UV = .5).
-    const vec2 halfTexel = 0.5 / vec2(textureSize(uVcWeather, int(ceil(worldLod))));
+    const int worldMip = int(ceil(worldLod));
+    const vec2 halfTexel = 0.5 / vec2(max(g_vcWsz >> worldMip, ivec2(1)));
     const vec2 worldUV = clamp((p.xy-vc.weather_map.xy)*vc.weather_map.z, halfTexel, 1.0-halfTexel);
     const float coverageWorld = textureLod(uVcWeather, worldUV, worldLod).a;
     const float cov=vcCoverage(w.r, coverageWorld);
@@ -283,6 +297,7 @@ VcResult vcMarch(VcLight l, vec3 V, float tmax, int steps, int lightSteps, float
     float t0, t1;
     const vec3 cam = origin;
     if (!vcSegment(cam.z, V, min(tmax, vc.shape2.y), t0, t1)) return r;
+    vcInitWeatherDims();
     // Steps scale with the segment (a grazing ray crosses many km): the budget covers about
     // 4 x the shell thickness at full count, never below a quarter of it.
     const float thick = max(vcTop() - vcBase(), 1.0);

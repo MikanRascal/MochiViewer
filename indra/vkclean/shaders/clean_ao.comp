@@ -510,7 +510,7 @@ float gtaoVis(vec2 tc, vec2 npx, bool mips, ivec2 fp)
 {
     const float d = depthAt(tc);
     if (d <= 0.0) return 1.0;   // sky (reversed-Z)
-    vec3 pos = viewPos(tc, d);
+    vec3 pos;
     int levels = 1;
     if (mips)
     {
@@ -518,6 +518,10 @@ float gtaoVis(vec2 tc, vec2 npx, bool mips, ivec2 fp)
         if (z0 <= 0.0) return 1.0;
         pos = rayPos(tc, z0);   // same reconstruction as the taps
         levels = textureQueryLevels(uViewZ);
+    }
+    else
+    {
+        pos = viewPos(tc, d);
     }
     vec3 N = mips ? vertexNormal(tc) : viewNormal(tc);
     // Legacy: mode.w > 0 = the facet normal as the hemisphere normal. Depth-MIP path:
@@ -562,8 +566,12 @@ float gtaoVis(vec2 tc, vec2 npx, bool mips, ivec2 fp)
         // The slice plane: through the camera, this point and the screen line along
         // omega -- built from a reconstructed neighbour at the same depth, so no screen /
         // view axis sign convention is assumed. +ortho is the +omega side.
-        const vec3 Q = viewPos(tc + omega * pc.screen.zw, d);
-        vec3 ortho = (Q - pos) - dot(Q - pos, V) * V;
+        // When the affine ray basis is initialized (mips), Q - pos reduces to two FMAs
+        // instead of a full mat4 * vec4 + perspective divide per slice.
+        const vec3 dQ = mips
+            ? (omega.x * pc.screen.z * gRayX + omega.y * pc.screen.w * gRayY) * zv
+            : (viewPos(tc + omega * pc.screen.zw, d) - pos);
+        vec3 ortho = dQ - dot(dQ, V) * V;
         const float ol = length(ortho);
         if (ol < 1e-12) { vis += 1.0; continue; }
         ortho /= ol;

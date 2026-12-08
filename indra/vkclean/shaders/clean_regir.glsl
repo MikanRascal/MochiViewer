@@ -310,12 +310,8 @@ float regirCellTarget(uint li, vec3 lo, vec3 hi)
         const float sl = 1e-3 * (hi.x - lo.x) + 1e-3;
         [[unroll]] for (int h = 0; h < 5; ++h)
         {
-            float m = -1e30;
-            [[unroll]] for (int k = 0; k < 8; ++k)
-            {
-                const vec3 p = vec3((k & 1) != 0 ? hi.x : lo.x, (k & 2) != 0 ? hi.y : lo.y, (k & 4) != 0 ? hi.z : lo.z);
-                m = max(m, dot(pl[h].xyz, p) + pl[h].w);
-            }
+            const vec3 p = mix(lo, hi, greaterThan(pl[h].xyz, vec3(0.0)));
+            const float m = dot(pl[h].xyz, p) + pl[h].w;
             if (m < -sl * length(pl[h].xyz)) return 0.0;   // (NaN planes: never rejected)
         }
         const vec4 h = M * vec4(c, 1.0);
@@ -646,7 +642,7 @@ uint rsSlots() { return clamp(rg.rs_cfg.x, 1u, REGIR_RES_MAX); }
 #define LVC_SLOTS 256u
 #define LVC_FACE_RES 32u
 #define LVC_TEXELS 6144u              // (6 x 32 x 32)
-#define LVC_BUILD_MAX 8u              // lights built per frame (8 x 6144 x LVC_SPP rays; 4x faster orbit/LOD convergence)
+#define LVC_BUILD_MAX 4u              // lights built per frame (4 x 6144 x LVC_SPP rays; caps orbit/LOD ray spikes)
 #define LVC_TEXEL_MIN 0.035         // the smallest texel angle on a 32 x 32 cube face (rad; at the corners)
 #define LVC_SPP 8u                    // jittered rays per texel (2 x 2 strata, twice), the max kept
 #define LVC_STILL 2u                  // frames a dirty light's range must stay unchanged before its rebuild
@@ -1053,13 +1049,8 @@ bool emReachBox(vec4 cr, vec4 pl, vec4 la, vec3 lo, vec3 hi)
     const vec3 dq = clamp(cr.xyz, lo, hi) - cr.xyz;
     const float rr = la.z + cr.w;
     if (!(dot(dq, dq) < rr * rr)) return false;
-    float m = -1e30;
-    [[unroll]] for (int k = 0; k < 8; ++k)
-    {
-        const vec3 p = vec3((k & 1) != 0 ? hi.x : lo.x, (k & 2) != 0 ? hi.y : lo.y, (k & 4) != 0 ? hi.z : lo.z);
-        m = max(m, dot(pl.xyz, p) + pl.w);
-    }
-    return m > 0.0;
+    const vec3 p = mix(lo, hi, greaterThan(pl.xyz, vec3(0.0)));
+    return (dot(pl.xyz, p) + pl.w) > 0.0;
 }
 // The cell target of the triangle for the box [lo, hi] (0: not a candidate) -- > 0 wherever emTriFF can
 // be > 0 inside the box: emReachBox is conservative and the floor keeps a corner-only reach above 0.

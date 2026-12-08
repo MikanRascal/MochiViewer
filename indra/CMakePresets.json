@@ -66,12 +66,37 @@
         "Vulkan_LIBRARY": "${sourceDir}/../build-windows-x86_64/vk/vulkan-1.lib"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "windows-native",
+      "displayName": "Windows x64 native build (clang-cl + lld-link + Ninja; scripts/winbuild.ps1)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/../build-windows-native",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER": "lld-link",
+        "CMAKE_AR": "llvm-lib",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDLL",
+        "INSTALL_PROPRIETARY": "FALSE",
+        "USE_DISCORD": "OFF",
+        "USE_FMODSTUDIO": "OFF",
+        "USE_KDU": "OFF",
+        "USE_OPENAL": "ON",
+        "USE_SDL_WINDOW": "ON",
+        "LL_TESTS": "OFF",
+        "VS_DISABLE_FATAL_WARNINGS": "ON",
+        "USE_PRECOMPILED_HEADERS": "OFF",
+        "Vulkan_INCLUDE_DIR": "${sourceDir}/newview/vkgfx/third_party/vulkan/include"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     }
   ],
   "buildPresets": [
     { "name": "linux-releaseos", "configurePreset": "linux-releaseos" },
     { "name": "linux-release", "configurePreset": "linux-release" },
     { "name": "linux-fuzz", "configurePreset": "linux-fuzz", "targets": ["fuzz_all"] },
-    { "name": "windows-cross", "configurePreset": "windows-cross" }
+    { "name": "windows-cross", "configurePreset": "windows-cross" },
+    { "name": "windows-native", "configurePreset": "windows-native" }
   ]
 }

@@ -1057,12 +1057,48 @@ void dnSplitTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw, bool histOk
 #undef DN_SPLIT_STORE
 }
 
+// 10x10 shared-memory tile for the 8x8 workgroup's 3x3 neighborhood clamp (4800 B total):
+// cuts up to 9x redundant uncached imageLoads on uDnGeom, uDnIn, uDnMot, and specular owner.
+shared vec4  s_dnTileNZ[100];      // xyz = normal, w = view depth
+shared uvec4 s_dnTileIn[100];      // xy = packHalf2x16(uDnIn layer 0), zw = packHalf2x16(uDnIn layer 1)
+shared uvec4 s_dnTileExtra[100];   // x = floatBitsToUint(rough), y = meta, z = mot.w, w = specOwner
+
 void main()
 {
     const ivec2 m = ivec2(gl_GlobalInvocationID.xy);
     const ivec2 D = ivec2(dp.dims.xy);
-    if (any(greaterThanEqual(m, D))) return;
     const uint par = dnParity();
+    // Populate the 10x10 neighborhood tile in uniform control flow before any early returns.
+    {
+        const ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+        const bool tileNeedMot = (dnRadiance() && dnCasterPolicy() == 2u) || dnMoverRecordOn();
+        const bool tileNeedSpecOwner = dnExactSpecular();
+        for (uint ti = gl_LocalInvocationIndex; ti < 100u; ti += 64u)
+        {
+            const int ty = int(ti / 10u);
+            const int tx = int(ti - uint(ty) * 10u);
+            const ivec2 tq = clamp(wg0 + ivec2(tx, ty), ivec2(0), max(D - 1, ivec2(0)));
+            const DnGeom tg = dnGeom(tq, par);
+            s_dnTileNZ[ti] = vec4(tg.n, tg.z);
+            if (tg.z > 0.0)
+            {
+                const vec4 td4 = imageLoad(uDnIn, ivec3(tq, DN_L(0)));
+                const vec4 ts4 = imageLoad(uDnIn, ivec3(tq, DN_L(1)));
+                s_dnTileIn[ti] = uvec4(packHalf2x16(td4.xy), packHalf2x16(td4.zw),
+                                       packHalf2x16(ts4.xy), packHalf2x16(ts4.zw));
+                const uint tmot = tileNeedMot ? imageLoad(uDnMot, DN_MOT(tq)).w : 0u;
+                const uint town = tileNeedSpecOwner ? dnSpecularOwner(tq, par) : 0u;
+                s_dnTileExtra[ti] = uvec4(floatBitsToUint(tg.rough), tg.meta, tmot, town);
+            }
+            else
+            {
+                s_dnTileIn[ti] = uvec4(0u);
+                s_dnTileExtra[ti] = uvec4(0u);
+            }
+        }
+        barrier();
+    }
+    if (any(greaterThanEqual(m, D))) return;
     const DnGeom g = dnGeomCentre(m, par);
     g_dn_specular_owner = dnSpecularOwner(m, par);
     if (g.z <= 0.0)
@@ -1232,6 +1268,8 @@ void main()
     uvec2 mvSame = uvec2(0u);
     vec3 mvSeedD = vec3(0.0), mvSeedS = vec3(0.0);
     float mvSeedND = 0.0, mvSeedNS = 0.0;
+    const int ltx = int(gl_LocalInvocationID.x) + 1;
+    const int lty = int(gl_LocalInvocationID.y) + 1;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -1242,41 +1280,51 @@ void main()
             float qvis = ownVisibility;
             bool qExact = (mo.w & PDN_MOT_EVIDENCE_EXACT) != 0u;
             uint qmot = mo.w;
+            bool sameSpecularOwner = true;
             if (o != ivec2(0))
             {
-                const DnGeom gq = dnGeom(q, par);
+                const uint tidx = uint((lty + dy) * 10 + (ltx + dx));
+                const vec4 nz = s_dnTileNZ[tidx];
+                const float gqz = nz.w;
+                const vec3 gqn = nz.xyz;
                 const float zp = dnSurfaceDepthAt(g, m, q);
                 if (dnShadowPlane() && !(zp > 0.0)) continue;
-                if (gq.z <= 0.0 || abs(gq.z - zp) > max(0.04 * g.z, 0.02) || dot(gq.n, g.n) < 0.8) continue;
-                const vec4 qd4 = imageLoad(uDnIn, ivec3(q, DN_L(0)));
-                const vec4 qs4 = imageLoad(uDnIn, ivec3(q, DN_L(1)));
+                if (gqz <= 0.0 || abs(gqz - zp) > max(0.04 * g.z, 0.02) || dot(gqn, g.n) < 0.8) continue;
+                const uvec4 inp = s_dnTileIn[tidx];
+                const vec4 qd4 = vec4(unpackHalf2x16(inp.x), unpackHalf2x16(inp.y));
+                const vec4 qs4 = vec4(unpackHalf2x16(inp.z), unpackHalf2x16(inp.w));
+                const uvec4 ext = s_dnTileExtra[tidx];
                 if (dnRadiance() && dnCasterPolicy() == 2u)
                 {
-                    const uint mot = imageLoad(uDnMot, DN_MOT(q)).w;
+                    const uint mot = ext.z;
                     qvis = pdnVisibilityValue(mot >> 9u);
                     qExact = (mot & PDN_MOT_EVIDENCE_EXACT) != 0u;
                     qmot = mot;
+                }
+                else if (dnMoverRecordOn())
+                {
+                    qmot = ext.z;
                 }
                 qd = pdnSane(qd4.rgb);
                 qs = pdnSane(qs4.rgb);
                 if (info)
                 {
-                    const float Wq = pdnMetaW(gq.meta);
+                    const float Wq = pdnMetaW(ext.y);
                     iD = dnInfoD(Wq, qd4);
                     iS = dnInfoS(Wq, qs4);
                 }
                 if (iS && dnSpecularLobeGuard())
                 {
-                    // Young-history means/clamps must obey the same sharp-lobe footprint.
+                    const float gqRough = uintBitsToFloat(ext.x);
                     const float normalPower = mix(256.0, 32.0, smoothstep(0.0, 0.6, g.rough));
                     iS = length(vec2(o)) <= pdnSpecRadius(g.rough, hitDist, g.z)
-                      && abs(g.rough - gq.rough) <= 0.05
-                      && pow(max(dot(g.n, gq.n), 0.0), normalPower) >= 0.5;
+                      && abs(g.rough - gqRough) <= 0.05
+                      && pow(max(dot(g.n, gqn), 0.0), normalPower) >= 0.5;
                 }
+                sameSpecularOwner = !dnExactSpecular() || ext.w == g_dn_specular_owner;
             }
             // Residual specular excludes its exact owner's light. Neighbours
             // with another owner do not describe the same residual integrand.
-            const bool sameSpecularOwner = !dnExactSpecular() || dnSpecularOwner(q, par) == g_dn_specular_owner;
             if (!sameSpecularOwner) iS = false;
             if (dnRadiance() && dnCasterPolicy() == 2u && qvis >= 0.0)
             { visSum += qvis; visSum2 += qvis * qvis; visN += 1.0; visStoch += qExact ? 0.0 : 1.0; }

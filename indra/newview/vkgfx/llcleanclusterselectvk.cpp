@@ -1378,7 +1378,7 @@ inline uint32_t candKind(const StoreRow& r, bool statics)
 {
     if (LLCleanClusterSelectVK::rowClusterRoutable(r.flags, r.skin_id, r.lod_group_id)) return 1;
     if (r.lod_group_id == 0xFFFFFFFFu || (r.flags & kNever)) return 0;
-    if (r.flags & 1u) return 0;
+    if (r.flags & (1u | 2u)) return 0;   // unskinned rigged flag or static alpha-blend (cluster alpha lists are rigged-only)
     if (!statics) return 0;
     if (r.spin_axis[0] != 0.f || r.spin_axis[1] != 0.f || r.spin_axis[2] != 0.f) return 0;
     return 2;

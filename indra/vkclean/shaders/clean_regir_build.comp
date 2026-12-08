@@ -62,15 +62,21 @@ void main()
         }
     }
 
-    // ---- walk 1: M, W, reach ----
+    // ---- walk 1: M, W, reach (record hit bitmask so walk 2 skips misses) ----
     float W = 0.0;
     uint M = 0u;
+    uint hitMask[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     for (uint li = 0u; li < count; ++li)
     {
         // (population 1: its light set only -- a uniform test, the walk stays uniform)
         const bool inSet = pop == 0u || rsInSet(li);
         const float t = (live && inSet) ? regirCellTarget(li, lo, hi) : 0.0;
-        if (t > 0.0) { W += t; ++M; }
+        if (t > 0.0)
+        {
+            W += t;
+            ++M;
+            hitMask[li >> 5u] |= (1u << (li & 31u));
+        }
         if (pop == 0u && subgroupAny(t > 0.0) && subgroupElect()) atomicOr(s_reach[li >> 5u], 1u << (li & 31u));
     }
     // stats: one atomic per subgroup (every lane is still here)
@@ -116,14 +122,18 @@ void main()
     // its lighting and that light's shadow on and off together, frame to frame: the "grid of shadows
     // flipping" no temporal filter converges on (the neighbourhood moves with the pixel). It stays only
     // for cells reached by more than R lights.
+    const uint nWords = (count + 31u) >> 5u;
     if (M <= R)
-    {   // EXACT LIST: every candidate, weight 1
+    {   // EXACT LIST: every candidate from walk 1 hitMask, weight 1 (zero redundant target evals)
         uint k = 0u;
-        for (uint li = 0u; li < count && k < M; ++li)
+        for (uint w = 0u; w < nWords && k < M; ++w)
         {
-            if ((pop == 0u || rsInSet(li)) && regirCellTarget(li, lo, hi) > 0.0)
+            uint bits = hitMask[w];
+            while (bits != 0u && k < M)
             {
-                rg_cells[base + 1u + k] = uvec2(li, floatBitsToUint(1.0));
+                const uint b = uint(findLSB(bits));
+                bits &= bits - 1u;
+                rg_cells[base + 1u + k] = uvec2((w << 5u) + b, floatBitsToUint(1.0));
                 ++k;
             }
         }
@@ -144,17 +154,24 @@ void main()
     float cum = 0.0;
     uint lastL = 0u;
     float lastT = 0.0;
-    for (uint li = 0u; li < count && r < R; ++li)
+    for (uint w = 0u; w < nWords && r < R; ++w)
     {
-        const float t = (pop == 0u || rsInSet(li)) ? regirCellTarget(li, lo, hi) : 0.0;
-        if (!(t > 0.0)) continue;
-        cum += t;
-        lastL = li; lastT = t;
-        const float inv = W / t;
-        while (r < R && (float(r) + xi) * strat < cum)
+        uint bits = hitMask[w];
+        while (bits != 0u && r < R)
         {
-            rg_cells[base + 1u + r] = uvec2(li, floatBitsToUint(inv));
-            ++r;
+            const uint b = uint(findLSB(bits));
+            bits &= bits - 1u;
+            const uint li = (w << 5u) + b;
+            const float t = regirCellTarget(li, lo, hi);
+            if (!(t > 0.0)) continue;
+            cum += t;
+            lastL = li; lastT = t;
+            const float inv = W / t;
+            while (r < R && (float(r) + xi) * strat < cum)
+            {
+                rg_cells[base + 1u + r] = uvec2(li, floatBitsToUint(inv));
+                ++r;
+            }
         }
     }
     if (!(lastT > 0.0))

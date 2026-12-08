@@ -560,7 +560,7 @@ public:
         mNextPoll = now + (mFilter.area=="Performance"?.1:.25);
         mSession.configureGameControls(mControllerConfiguring && active);
         mSession.showAudioDevices(mFilter.area == "Sound and voice" && mExpanded.count("voice-test")>0);
-        const bool dedicated=mFilter.area=="About Slipstream"||mFilter.area=="Debug settings"||mFilter.area=="Performance";
+        const bool dedicated=mFilter.area=="About Mochi"||mFilter.area=="Debug settings"||mFilter.area=="Performance";
         if(dedicated)
         {
             const bool entering=newDocument||mDedicatedArea!=mFilter.area;
@@ -935,7 +935,7 @@ public:
         return rows;
     }
 private:
-    static bool isDedicated(const std::string& area) { return area == "About Slipstream" || area == "Debug settings" || area == "Performance"; }
+    static bool isDedicated(const std::string& area) { return area == "About Mochi" || area == "Debug settings" || area == "Performance"; }
     ssprefs::Scope scopeFilter() const
     {
         return mScope == "account" ? ssprefs::Scope::Account : mScope == "global" ? ssprefs::Scope::Global :
@@ -1076,7 +1076,7 @@ private:
             if (mFilter.changedOnly)
             {
                 bool built = false;
-                for (const char* area : {"Performance", "About Slipstream", "Debug settings"})
+                for (const char* area : {"Performance", "About Mochi", "Debug settings"})
                     if (mResultAreas.insert(area).second) { mSession.activate(area); built = true; }
                 if (built) mSession.activate(mFilter.area, mExplorer.page);
             }
@@ -1093,7 +1093,7 @@ private:
         for (size_t n = 0; n < shown; ++n)
         {
             const std::string area = ssprefs::kPlacements[hits[n].row].area;
-            if ((area == "Performance" || area == "About Slipstream" || area == "Debug settings" || area == "Report a problem") && mResultAreas.insert(area).second)
+            if ((area == "Performance" || area == "About Mochi" || area == "Debug settings" || area == "Report a problem") && mResultAreas.insert(area).second)
             { mSession.activate(area); constructed = true; }
         }
         if (constructed) mSession.activate(mFilter.area, mExplorer.page);

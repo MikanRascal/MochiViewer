@@ -251,8 +251,9 @@ void LLCleanRendererVK::recordClusterSelectionPrepare(VkCommandBuffer cmd)
     // GPU-ordered updates also cover multiple snapshot recordings in one frame:
     // host overwrites of a shared mapped input would make earlier dispatches read
     // the final snapshot's selection, and a host count clear would not reset each dispatch.
-    auto reuse = memBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+    // Only compute shader (previous filter) and draw indirect (previous pass) touch b.buffer.
+    auto reuse = memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     barrier(cmd, 1, &reuse, nullptr);
     {
@@ -883,6 +884,7 @@ struct LLCleanRendererVK::FgSelection
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescPool pool;
     VkDescriptorSet sets[2]{};
+    uint64_t lastUseFrame = 0;
 };
 
 VkDeviceAddress LLCleanRendererVK::selectionGuideAddress() const
@@ -924,6 +926,7 @@ bool LLCleanRendererVK::prepareFrameGenSelection(uint32_t width, uint32_t height
     if (!physShapeFgEnsure()) return false;
     if (!mFgSelection) mFgSelection = new FgSelection;
     auto& s = *mFgSelection;
+    s.lastUseFrame = mFrameSlot;
     const auto dev = mCtx->device();
     if (!s.dsl) {
         VkDescriptorSetLayoutBinding bindings[4]{};
@@ -995,9 +998,9 @@ void LLCleanRendererVK::beginFrameGenSelection(VkCommandBuffer cmd)
     const uint32_t slot = mFrameSlot & 1u;
     const auto& buffer = s.coverage[slot];
     const uint32_t dims[4] = {s.width[slot], s.height[slot], 0, 0};
-    // A slot may record another world in the same command buffer. Order reuse
-    // after all prior graphics/compute accesses, then clear both depth planes.
-    auto before = memBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+    // Coverage buffer is written by fragment shader and read by compute shader; execution dependency suffices for WAR.
+    auto before = memBarrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     barrier(cmd, 1, &before, nullptr);
     vkCmdUpdateBuffer(cmd, buffer.buffer, 0, sizeof(dims), dims);
@@ -1011,7 +1014,11 @@ void LLCleanRendererVK::recordFrameGenSelectionGuides(VkCommandBuffer cmd)
 {
     const auto& s = *mFgSelection;
     const uint32_t slot = mFrameSlot & 1u;
-    auto before = memBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+    auto before = memBarrier(
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cmd, 1, &before, nullptr);
@@ -1027,9 +1034,27 @@ void LLCleanRendererVK::recordFrameGenSelectionGuides(VkCommandBuffer cmd)
     vkCmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (s.guideExtent[slot].width + 7u) / 8u, (s.guideExtent[slot].height + 7u) / 8u, 1);
     auto after = memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     barrier(cmd, 1, &after, nullptr);
+}
+
+void LLCleanRendererVK::retireIdleFrameGenSelection()
+{
+    if (!mFgSelection || mSelectionWorld || !mCtx) return;
+    auto& s = *mFgSelection;
+    if (mFrameSlot <= s.lastUseFrame + 180u) return;
+    for (uint32_t i = 0; i < 2u; ++i)
+    {
+        if (s.coverage[i].buffer)
+        {
+            retireBuffer(s.coverage[i]);
+            s.coverage[i] = {};
+            s.width[i] = 0;
+            s.height[i] = 0;
+        }
+    }
 }
 
 void LLCleanRendererVK::destroyFrameGenSelection()

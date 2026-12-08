@@ -672,6 +672,16 @@ void passA(uint id)
     // degenerate even when the instance's own matrix passed: re-check what the TLAS gets.
     if (badTransform(M, instances[id].aabb_min.xyz, instances[id].aabb_max.xyz)) { writeInactive(id); return; }
 
+    // Exclude distant non-self worn rigid micro-accessories (< 20 cm beyond 4 m) from BLAS/TLAS.
+    if ((pc.dbg_on & 256u) != 0u && attach && (f & 8192u) == 0u)
+    {
+        const vec3 e = abs(instances[id].aabb_max.xyz - instances[id].aabb_min.xyz)
+                     * vec3(length(M[0].xyz), length(M[1].xyz), length(M[2].xyz));
+        const float diam = length(e);
+        if (diam > 0.0 && diam < 0.20 && length(M[3].xyz - pc.cam_time.xyz) > 4.0)
+        { writeInactive(id); return; }
+    }
+
     // RADIUS POLICY: an instance enters the TLAS when any part of its LOD bounding
     // sphere (LL radius about the origin) is within pc.eye.w of the camera --
     // frustum-independent (shadow casters / reflections come from off-screen).

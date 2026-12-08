@@ -74,21 +74,7 @@
      tear_off="true"
      name="Help">
         <menu_item_call
-         label="Slipstream Help (wiki)"
-         name="Slipstream Help">
-            <menu_item_call.on_click
-             function="Help.OpenExternalURL"
-             parameter="https://slipstreamviewer.org/wiki/" />
-        </menu_item_call>
-        <menu_item_call
-         label="Slipstream website"
-         name="Slipstream Website">
-            <menu_item_call.on_click
-             function="Help.OpenExternalURL"
-             parameter="https://slipstreamviewer.org/" />
-        </menu_item_call>
-        <menu_item_call
-         label="Set up Slipstream like my old viewer..."
+         label="Set up Mochi like my old viewer..."
          name="First Run Chooser">
             <menu_item_call.on_click
              function="Floater.Show"

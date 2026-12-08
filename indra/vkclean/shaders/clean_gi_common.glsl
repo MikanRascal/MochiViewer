@@ -406,6 +406,12 @@ uint giCellAxis(vec3 N)
     return (a.x >= a.y && a.x >= a.z) ? 0u : (a.y >= a.z ? 1u : 2u);
 }
 uint giCellBucket(vec3 N, uint axis) { return axis * 2u + ((axis == 0u ? N.x : (axis == 1u ? N.y : N.z)) < 0.0 ? 1u : 0u); }
+vec3 giBucketNormal(uint bucket)
+{
+    const float s = (bucket & 1u) != 0u ? -1.0 : 1.0;
+    const uint ax = bucket >> 1u;
+    return ax == 0u ? vec3(s, 0.0, 0.0) : (ax == 1u ? vec3(0.0, s, 0.0) : vec3(0.0, 0.0, s));
+}
 // The key of cell q at a level and face bucket.
 uint giCellKeyQ(ivec3 q, int level, uint bucket)
 {
@@ -574,7 +580,7 @@ bool giSphereTrace(vec3 P)
 #ifndef GI_STATE_READONLY
 // Find or insert the cell of key (centre / edge written by its inserter); 0xFFFFFFFF: the probe
 // window is full (counted). inserted: this call took an empty / freed slot.
-uint giCacheFindOrInsert(uint key, vec3 centre, float edge, out bool inserted)
+uint giCacheFindOrInsert(uint key, vec3 centre, float edge, uint bucket, out bool inserted)
 {
     inserted = false;
     const uint cap = giCacheSlots();
@@ -590,7 +596,7 @@ uint giCacheFindOrInsert(uint key, vec3 centre, float edge, out bool inserted)
             if (prev == k)
             {
                 inserted = true;
-                gi_data[2u * s].y = 0u;
+                gi_data[2u * s].y = (bucket & 7u) << 16u;
                 gi_data[3u * cap + s] = uvec4(0u); // float32 EMA age and idle age, milliseconds
                 gi_data[GI_DIR_BASE(cap) + s] = uvec4(0u);   // (gi-glass: never an old tenant's direction)
                 gi_data[2u * s].z = floatBitsToUint(centre.x);
@@ -823,16 +829,11 @@ bool giCacheReadLag(uint s, out vec3 E)
 // irradiance and UNOCCLUDED probe specular on every frame a sphere touched its cells -- the emitter
 // spheres are queued on most frames -- so windows flashed brighter while GI was on. inSph (only
 // computed for the GI_DBG_CACHE view): a found cell lies in a change sphere this frame.
-vec3 giCacheForward(vec3 P, vec3 N, vec3 cam, out float w, out bool inSph)
+vec3 giCacheForwardLevel(vec3 P, int level, float edge, uint axis, uint bucket, uint mode, bool sphTest,
+                         out float w, out bool inSph)
 {
     w = 0.0;
     inSph = false;
-    float edge;
-    const int level = giCellLevel(P, cam, edge);
-    const uint axis = giCellAxis(N);
-    const uint bucket = giCellBucket(N, axis);
-    const uint mode = (gi.cfg.x >> GI_FWD_FILTER_SHIFT) & 3u;
-    const bool sphTest = gi.cfg.w == GI_DBG_CACHE;   // (a header word: uniform)
     vec3 E;
     bool sp;
     if (mode == 0u)
@@ -865,6 +866,45 @@ vec3 giCacheForward(vec3 P, vec3 N, vec3 cam, out float w, out bool inSph)
         }
     }
     return w > 0.0 ? sum / w : vec3(0.0);
+}
+vec3 giCacheForward(vec3 P, vec3 N, vec3 cam, out float w, out bool inSph)
+{
+    w = 0.0;
+    inSph = false;
+    float edge;
+    const int level = giCellLevel(P, cam, edge);
+    const uint axis = giCellAxis(N);
+    const uint bucket = giCellBucket(N, axis);
+    const uint mode = (gi.cfg.x >> GI_FWD_FILTER_SHIFT) & 3u;
+    const bool sphTest = gi.cfg.w == GI_DBG_CACHE;   // (a header word: uniform)
+    vec3 E0 = giCacheForwardLevel(P, level, edge, axis, bucket, mode, sphTest, w, inSph);
+    if (level < 7)
+    {
+        const float d = length(P - cam);
+        const float dHi = max(gi.prm3.y, 1.0) * float(1u << uint(level));
+        const float blendT = smoothstep(0.75 * dHi, dHi, d);
+        if (w < 1e-3 || blendT > 0.0)
+        {
+            float w1;
+            bool sp1;
+            const vec3 E1 = giCacheForwardLevel(P, level + 1, edge * 2.0, axis, bucket, mode, sphTest, w1, sp1);
+            if (w1 > 0.0)
+            {
+                if (w > 0.0)
+                {
+                    E0 = mix(E0, E1, blendT);
+                    w = mix(w, w1, blendT);
+                }
+                else
+                {
+                    E0 = E1;
+                    w = w1;
+                }
+                inSph = inSph || sp1;
+            }
+        }
+    }
+    return E0;
 }
 
 // ---- reservoirs (GI-2 / GI-3): 2 uvec4 per texel and parity, set 3 binding 22 ----

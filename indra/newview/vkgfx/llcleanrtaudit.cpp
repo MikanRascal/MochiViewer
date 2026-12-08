@@ -301,9 +301,9 @@ void LLCleanRTVK::auditRecordCopy(VkCommandBuffer cmd, uint32_t inst_n, uint32_t
 {
     const uint32_t s = mSlotIdx;
     mAuditMeta[s].valid = false;
-    bool on = true;
+    bool on = false;
 #if defined(LL_HAS_CLEAN_PIPELINE)
-    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKRTLostAudit", true);
+    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKRTLostAudit", false);
     on = s_on;
 #endif
     if (!on || !inst_n || !mTlasInst.buffer || !mRtGeom.buffer) return;
@@ -394,9 +394,9 @@ void LLCleanRTVK::runAudit(const VkDeviceAddress* faults, uint32_t nfaults, bool
     uint32_t newest_exec = 0;
     for (const Slot& sl : slots) if (sl.stamped) { newest_exec = sl.m.rtFrame; break; }
 
-    bool on = true;
+    bool on = false;
 #if defined(LL_HAS_CLEAN_PIPELINE)
-    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKRTLostAudit", true);
+    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKRTLostAudit", false);
     on = s_on;
 #endif
     if (gpu_part)

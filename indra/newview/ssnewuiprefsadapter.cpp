@@ -651,7 +651,7 @@ void SSNewUIPrefsSession::activate(const std::string& area, const std::string& g
     SSNewUIKeepKeyboard keep;
     std::vector<std::string> wanted;
     if (area == "Performance") wanted = {"performance", "stats", "scene_load_stats", "lagmeter"};
-    else if (area == "About Slipstream") wanted = {"about"};
+    else if (area == "About Mochi") wanted = {"about"};
     else if (area == "Report a problem") wanted = {"report_bug", "sl_telemetry"};
     else if (area == "Debug settings") wanted = {"settings_debug"};
     for (const auto& name : wanted)

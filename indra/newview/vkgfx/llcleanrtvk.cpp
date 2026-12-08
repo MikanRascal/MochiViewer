@@ -224,7 +224,7 @@ constexpr float    kTerrSwitch[3] = {12.f, 56.f, 120.f};   // level 3 / 2 / 1 be
 constexpr float    kTerrBandLo[3] = {6.f, 40.f, 90.f};
 constexpr float    kTerrStepEps = 1.0e-4f;       // m: below this a patch is flat for the morph
 constexpr float    kTerrHyst = 2.f;              // m: morph-set hysteresis on the far distance
-constexpr float    kTerrRefitMove = 0.01f;       // m: camera move that refits the morph BLAS
+constexpr float    kTerrRefitMove = 0.50f;       // m: camera move that refits the morph BLAS
 constexpr float    kTerrPriorityDist = 136.f;    // m: drawn slots this near get their BLAS now
 inline uint32_t terrLevelCpu(float d)
 {
@@ -4070,6 +4070,8 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
 #if defined(LL_HAS_CLEAN_PIPELINE)
         static LLCachedControl<bool> s_emissive_shadow(gSavedSettings, "RenderVKEmissiveNoShadows", true);
         if (s_emissive_shadow) pp.dbg_on |= 32u;
+        static LLCachedControl<bool> s_small_attach(gSavedSettings, "RenderVKSmallAttachCull", true);
+        if (s_small_attach) pp.dbg_on |= 256u;
 #endif
         // SIZE CLASS (clean_rt_common.glsl / clean_rt_instances.comp maskClassSized): static opaque
         // instances below this bound take the RT_MASK_SMALL bit, which only the reflection rays'

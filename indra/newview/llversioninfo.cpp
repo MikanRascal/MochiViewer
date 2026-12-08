@@ -157,10 +157,7 @@ LLVersionInfo::ViewerMaturity LLVersionInfo::getViewerMaturity() const
     }
     else
     {
-        LL_WARNS() << "Channel '" << channel
-                   << "' does not follow naming convention, assuming Test"
-                   << LL_ENDL;
-        maturity = TEST_VIEWER;
+        maturity = RELEASE_VIEWER;
     }
     return maturity;
 }

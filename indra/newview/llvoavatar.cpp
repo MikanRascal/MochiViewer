@@ -2978,28 +2978,28 @@ void LLVOAvatar::idleUpdate(LLAgent &agent, const F64 &time)
     // Complexity has stale mechanics, but updates still can be very rapid
     // so spread avatar complexity calculations over frames to lesen load from
     // rapid updates and to make sure all avatars are not calculated at once.
-    S32 compl_upd_freq = 20;
+    S32 compl_upd_freq = 60;
     if (isControlAvatar())
     {
         // animeshes do not (or won't) have impostors nor change outfis,
         // no need for high frequency
-        compl_upd_freq = 100;
+        compl_upd_freq = 120;
     }
     else if (mLastRezzedStatus <= 0) //cloud or  init
     {
-        compl_upd_freq = 60;
+        compl_upd_freq = 90;
     }
     else if (isSelf())
     {
-        compl_upd_freq = 5;
+        compl_upd_freq = 30;
     }
     else if (mLastRezzedStatus == 1) //'grey', not fully loaded
     {
-        compl_upd_freq = 40;
+        compl_upd_freq = 60;
     }
     else if (isInMuteList()) //cheap, buffers value from search
     {
-        compl_upd_freq = 100;
+        compl_upd_freq = 120;
     }
 
     if ((LLFrameTimer::getFrameCount() + mID.mData[0]) % compl_upd_freq == 0)

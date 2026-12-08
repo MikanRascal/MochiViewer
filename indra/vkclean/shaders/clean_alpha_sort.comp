@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "clean_av_slots.glsl"
 #define CLEAN_PROBE_JOB_REF
 #include "clean_probe_job.glsl"
@@ -102,18 +104,27 @@ layout(std430, binding = 15) writeonly buffer CmdAlphaFront { DrawCmd cmd_alpha_
 const uint SORT_REFL_ONLY = 8u;   // pc.u_pad bit 3 (mode 0): zero matte draws in cmd_alpha_pick / cmd_alpha_front
 
 // Conservative superset of clean_draw.frag bsPickReflects: true if any texel of the material may qualify as reflective.
+// Normal maps only multiply legacy spec_color_gloss.a down, so they never make a zero-gloss material reflective.
 bool matMayReflect(Material m)
 {
     if (((m.flags >> 8u) & 0xFFu) != 0u) return false;
     if ((m.flags & 64u) != 0u)
-        return m.metallic_factor > 0.05 || m.roughness_factor < 0.7 || (m.flags & 4u) != 0u;
-    return m.spec_color_gloss.a > 0.0 || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0)
-        || ((m.flags & 2u) != 0u && (m.flags & 128u) == 0u);
+        return m.metallic_factor > 0.5 || m.roughness_factor < 0.5 || (m.flags & 4u) != 0u;
+    const float maxSpec = max(m.spec_color_gloss.r, max(m.spec_color_gloss.g, m.spec_color_gloss.b));
+    return (m.spec_color_gloss.a > 0.0 && maxSpec > 0.14)
+        || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0);
 }
 bool drawMayReflect(uint instId)
 {
     const uint mid = instances[instId].material_id;
     return mid < uint(materials.length()) && matMayReflect(materials[mid]);
+}
+bool frontDropRiggedFar(uint instId, uint k0)
+{
+    // In reflective-only front mode, skip distant (> 6 m) non-self rigged alpha in g_bs_pick / g_bs_front
+    // so distant hair/lace layers shade through Stage D's volume instead of paying two extra raster passes.
+    if ((instances[instId].flags & 8192u) != 0u) return false;
+    return (0x7FFFFFFFu - (k0 & 0x7FFFFFFFu)) > (floatBitsToUint(36.0) >> 1u);
 }
 const uint WATER_SLOT = 17u;   // = LLCleanRendererVK::WATER_LIST_SLOT
 const uint EXCL_SLOT  = 18u;   // = LLCleanRendererVK::EXCL_LIST_SLOT
@@ -277,21 +288,40 @@ void mvSort(uint N, uint idmask)
     }
 }
 
-// Inclusive scan of s_sc over the 1024 threads; returns this thread's exclusive prefix
-// of `v` (its own s_sc entry). Totals: s_sc[1023] (valid until the next barrier'd write).
+// Subgroup prefix scan over 1024 threads (2 barriers instead of 21 in Hillis-Steele);
+// returns this thread's exclusive prefix of `v` and stores the workgroup total in s_sc[1023].
 uint mvScan(uint v)
 {
-    const uint lid = gl_LocalInvocationID.x;
-    s_sc[lid] = v;
+    const uint ex = subgroupExclusiveAdd(v);
+    const uint sgTot = subgroupAdd(v);
+    if (subgroupElect()) s_sc[gl_SubgroupID] = sgTot;
     barrier();
-    for (uint off = 1u; off < 1024u; off <<= 1u)
+    const uint nSg = gl_NumSubgroups;
+    if (nSg <= gl_SubgroupSize)
     {
-        const uint a = lid >= off ? s_sc[lid - off] : 0u;
-        barrier();
-        s_sc[lid] += a;
-        barrier();
+        if (gl_SubgroupID == 0u)
+        {
+            const uint lane = gl_SubgroupInvocationID;
+            const uint x = lane < nSg ? s_sc[lane] : 0u;
+            const uint sgEx = subgroupExclusiveAdd(x);
+            const uint tot = subgroupAdd(x);
+            if (lane < nSg) s_sc[lane] = sgEx;
+            if (lane == 0u) s_sc[1023] = tot;
+        }
     }
-    return s_sc[lid] - v;
+    else if (gl_LocalInvocationID.x == 0u)
+    {
+        uint acc = 0u;
+        for (uint s = 0u; s < nSg; ++s)
+        {
+            const uint t = s_sc[s];
+            s_sc[s] = acc;
+            acc += t;
+        }
+        s_sc[1023] = acc;
+    }
+    barrier();
+    return ex + s_sc[gl_SubgroupID];
 }
 
 void mvProbeAlpha()
@@ -718,7 +748,8 @@ void main()
             if (pick_out)
             {
                 DrawCmd cf = c;
-                if (refl_only && !drawMayReflect(c.firstInstance)) cf.instanceCount = 0u;
+                if (refl_only && (!drawMayReflect(c.firstInstance) || (rigged && frontDropRiggedFar(c.firstInstance, s_k0[i]))))
+                    cf.instanceCount = 0u;
                 cmd_alpha_pick[pick_pre_base + (pre - 1u - i)] = cf;
                 if (refl_only) cmd_alpha_front[pick_pre_base + i] = cf;
             }
@@ -730,7 +761,8 @@ void main()
             if (pick_out)
             {
                 DrawCmd cf = c;
-                if (refl_only && !drawMayReflect(c.firstInstance)) cf.instanceCount = 0u;
+                if (refl_only && (!drawMayReflect(c.firstInstance) || (rigged && frontDropRiggedFar(c.firstInstance, s_k0[i]))))
+                    cf.instanceCount = 0u;
                 cmd_alpha_pick[pick_post_base + (wbeg - 1u - i)] = cf;
                 if (refl_only) cmd_alpha_front[pick_post_base + (i - pre)] = cf;
             }

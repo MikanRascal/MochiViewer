@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <floater name="sl_telemetry" title="Usage statistics — What is sent" width="790" height="665" can_resize="true" min_width="650" min_height="600" layout="topleft" save_rect="true">
- <text name="endpoint" left="15" top="32" width="760" height="45" word_wrap="true" layout="topleft">POST https://slipstreamviewer.org/api/telemetry/v1
+ <text name="endpoint" left="15" top="32" width="760" height="45" word_wrap="true" layout="topleft">Usage statistics endpoint disabled in this build.
 Content-Type: application/json; X-Slipstream-Version; X-Slipstream-Timestamp; X-Slipstream-Signature</text>
  <text name="next_label" left="15" top="85" width="760" height="42" word_wrap="true" layout="topleft">Next report (literal JSON snapshot; refresh to update). When sharing is off, this is a one-shot preview with empty performance data. It is neither collected, saved nor sent.</text>
  <text_editor name="next_report" left="15" top="132" width="760" height="190" layout="topleft" follows="left|right|top" read_only="true" word_wrap="false" max_length="16384" font="Monospace" />

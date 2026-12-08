@@ -137,7 +137,7 @@ struct GiCfg
     U32 taps = 3;          // RenderVKGISpatialTaps
     U32 radius = 16;       // RenderVKGISpatialRadius
     bool cache = true;     // RenderVKGICache
-    U32 slotsLog2 = 18;    // RenderVKGICacheSlotsLog2
+    U32 slotsLog2 = 19;    // RenderVKGICacheSlotsLog2
     F32 cell = 0.25f;      // RenderVKGICacheCellSize
     F32 levelDist = 8.f;   // RenderVKGICacheLevelDistance
     F32 window = 32.f;     // RenderVKGICacheFrames
@@ -192,7 +192,7 @@ GiCfg giCfg()
     static LLCachedControl<U32>  s_taps(gSavedSettings, "RenderVKGISpatialTaps", 3U);
     static LLCachedControl<U32>  s_rad(gSavedSettings, "RenderVKGISpatialRadius", 16U);
     static LLCachedControl<bool> s_cache(gSavedSettings, "RenderVKGICache", true);
-    static LLCachedControl<U32>  s_slots(gSavedSettings, "RenderVKGICacheSlotsLog2", 18U);
+    static LLCachedControl<U32>  s_slots(gSavedSettings, "RenderVKGICacheSlotsLog2", 19U);
     static LLCachedControl<F32>  s_cell(gSavedSettings, "RenderVKGICacheCellSize", 0.25f);
     static LLCachedControl<F32>  s_ld(gSavedSettings, "RenderVKGICacheLevelDistance", 8.f);
     static LLCachedControl<F32>  s_win(gSavedSettings, "RenderVKGICacheFrames", 32.f);

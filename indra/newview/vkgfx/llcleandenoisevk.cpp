@@ -728,7 +728,7 @@ static void dnSplitRawSnapshot(VkCommandBuffer cmd, VkImage geom, uint32_t w, ui
     // Copy reads must finish before temporal writes current HISTORY. Snapshot
     // writes must be visible to temporal's centre and neighbouring RAW reads.
     b[0].srcStageMask = b[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    b[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    b[0].srcAccessMask = 0; // WAR (copy read -> compute write): execution dependency suffices
     b[0].dstStageMask = b[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     b[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     b[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;

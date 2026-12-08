@@ -7158,6 +7158,11 @@ bool LLVulkanContext::renderFrame(const std::function<void()>& uiRender,
         wsi.released = mImpl->mFgPresent.released();
         wsi.releasedValue = mImpl->mFgPresent.releasedValue(fgSlot);
     }
+    if (targetSerial && mImpl->mSurfaceCompletion != VK_NULL_HANDLE && !vkDeviceIsLost())
+    {
+        wsi.surfaceCompletion = mImpl->mSurfaceCompletion;
+        wsi.surfaceSerial = targetSerial;
+    }
     LLCleanRendererVK* dropW = doWorld ? mImpl->mWorld : nullptr;   // (re-streams after a drop)
     const uint32_t dropsBefore = dropW ? dropW->framesDropped() : 0;
     // #1517 RENDER SUBMIT (Reflex, PC Latency; a no-op unless Reflex paces this frame). RenderStart goes HERE,
@@ -7220,7 +7225,7 @@ bool LLVulkanContext::renderFrame(const std::function<void()>& uiRender,
     // #1517 frame generation: + the wait for the slot's release and the frame-done value (wsi).
     static_assert(VkDisplayEncode::kMaxFgComposites >= VkSwapchain::kMaxBatchPresents,
                   "a composite per generated frame + the debug view's spare");
-    VkSemaphoreSubmitInfo waits[2]{}, signals[2]{};
+    VkSemaphoreSubmitInfo waits[2]{}, signals[3]{};
     uint32_t waitCount = 0, signalCount = 0;
     if (wsi.acquire) waits[waitCount++] = waitSem;   // (#1074 window-less VR frame, #1517 frame generation chain: none)
     if (wsi.renderFinished) signals[signalCount++] = signalSem;
@@ -7236,6 +7241,13 @@ bool LLVulkanContext::renderFrame(const std::function<void()>& uiRender,
         signals[signalCount] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         signals[signalCount].semaphore = wsi.frameDone;
         signals[signalCount].value = wsi.frameDoneValue;
+        signals[signalCount++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+    if (wsi.surfaceCompletion && wsi.surfaceSerial)
+    {
+        signals[signalCount] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        signals[signalCount].semaphore = wsi.surfaceCompletion;
+        signals[signalCount].value = wsi.surfaceSerial;
         signals[signalCount++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     }
 
@@ -7308,7 +7320,8 @@ bool LLVulkanContext::renderFrame(const std::function<void()>& uiRender,
         }
         LLXrSession::instance().endFrame();
     }
-    mImpl->signalSurfaceSerial(targetSerial);
+    // surfaceCompletion was already signaled in wsi on the frame's main graphics submit.
+    if (targetSerial && !wsi.surfaceSerial) mImpl->signalSurfaceSerial(targetSerial);
     LLVKFrameGen::instance().marker(LLVKFrameGen::RenderEnd);   // #1517 (no-op unless Reflex paces this frame)
     bool presentNeedsRecreate = false;
     if (headless)

@@ -1437,6 +1437,8 @@ private:
     bool      mShLayerFreed = false;                   // a layer became free: run WX_SH_CLEAR once to zero its body-contact row
     float     mShSnowDt = 0.f;                         // accumulated dt since last WX_SH_PUBLISH while avatar snow is active
     float     mShPublishDt = 0.f;                      // dt applied by WX_SH_PUBLISH this recording
+    float     mShWetDt = 0.f;                          // accumulated dt since last WX_SH_PREP wetness DDA step
+    bool      mShWetDue = false;                       // WX_SH_PREP runs wetness DDA integration this recording
     struct ShLayerTrack
     {
         float    pos[3] = {};
@@ -1445,6 +1447,7 @@ private:
         bool     hasLast = false;
     };
     ShLayerTrack mShLayerTrack[kShLayers];             // per-layer world transform & attachments at last raster
+    ShLayerTrack mShPrepTrack[kShLayers];              // per-layer world transform at last WX_SH_PREP
     double    mShRetryAt = 0.0, mShLastNeed = -1e9, mShCalmSince = 0.0;
     uint32_t  mShWant = 0;                             // the configuration the pressure allows
     bool      mShInit = false;

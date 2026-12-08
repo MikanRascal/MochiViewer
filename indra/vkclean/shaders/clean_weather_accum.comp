@@ -227,30 +227,47 @@ float acSkyAt(vec3 P)
 // top within the near range above P -- a snout over the tongue). It holds in wind too: the slanted
 // test only sees cover 15 cm and more above, so in any wind a mouth, a throat, an armpit read as
 // open and filled their cells with snow.
-float acOwnOpen(uint L, uint dst, vec3 P, vec3 N, vec2 shw, vec3 nr, out float nearCov)
+struct AcCtx
+{
+    uint L, dst, g, k;     // layer, the atlas image just published, grid, scratch slot
+    bool boxOk;
+    vec3 b0, inv;          // the box's corner, 1 / its size
+    uvec3 res;
+    vec2 shw;              // the fall shear
+    vec3 nr;               // #909 the near self-cover parameters
+    float shl;
+    vec4 shFr;             // hoisted sh_frame[L]
+    vec2 shCs;             // hoisted vec2(cos(fr.w), sin(fr.w))
+    float shExt;           // hoisted sh_ext[L].x
+    int shRes;             // hoisted int(sh_info[L].y)
+    ivec2 shOrig;          // hoisted tile origin
+};
+
+float acOwnOpen(AcCtx c, vec3 P, vec3 N, out float nearCov)
 {
     nearCov = 0.0;
-    const float e = sh_ext[L].x;
-    const int res = int(sh_info[L].y);
+    const float e = c.shExt;
+    const int res = c.shRes;
     if (!(e > 0.0) || res <= 0) return 1.0;
-    const ivec2 o = ivec2(int(sh_info[L].z & 0xFFFFu), int(sh_info[L].z >> 16u));
+    const ivec2 o = c.shOrig;
     const float texel = e / float(res);
-    const vec3 d = wxShLocal(L, P + vec3(N.xy * texel, 0.0));
+    const vec3 dp = P + vec3(N.xy * texel, 0.0) - c.shFr.xyz;
+    const vec2 cs = c.shCs;
+    const vec3 d = vec3(cs.x * dp.x + cs.y * dp.y, cs.x * dp.y - cs.y * dp.x, dp.z);
     const vec2 tc = (d.xy / e + 0.5) * float(res);
     if (any(lessThan(tc, vec2(0.0))) || any(greaterThanEqual(tc, vec2(res)))) return 1.0;
-    const float H = imageLoad(uShS[dst], o + ivec2(tc)).x;
+    const float H = imageLoad(uShS[c.dst], o + ivec2(tc)).x;
     const float tol = 0.008 + 0.5 * texel;
-    const vec2 cs = vec2(cos(sh_frame[L].w), sin(sh_frame[L].w));
     // the receiver's plane at the texel's centre: z + g . (centre - sample), g its slope in the map's frame
     const vec2 nl = vec2(cs.x * N.x + cs.y * N.y, cs.x * N.y - cs.y * N.x);
     const vec2 gs = clamp(-nl / max(N.z, 0.25), vec2(-3.0), vec2(3.0));
     const float zr = d.z + dot(gs, (floor(tc) + 0.5 - tc) * texel);
     const bool has = H > kShNoneTest;
     float open = has ? clamp((zr - (H - 1.5 * tol)) / tol, 0.0, 1.0) : 1.0;
-    nearCov = has ? wxAcNearCover(H - zr, nr) : 0.0;
-    if (dot(shw, shw) > 1.0e-4)
+    nearCov = has ? wxAcNearCover(H - zr, c.nr) : 0.0;
+    if (dot(c.shw, c.shw) > 1.0e-4)
     {
-        const vec2 sl = vec2(cs.x * shw.x + cs.y * shw.y, cs.x * shw.y - cs.y * shw.x);   // (the map's frame)
+        const vec2 sl = vec2(cs.x * c.shw.x + cs.y * c.shw.y, cs.x * c.shw.y - cs.y * c.shw.x);   // (the map's frame)
         float dz = has ? max(H - d.z, 0.0) : 0.0;
         if (dz < 1.5 * tol) dz = 0.6;
         float openT = 1.0;
@@ -258,7 +275,7 @@ float acOwnOpen(uint L, uint dst, vec3 P, vec3 N, vec2 shw, vec3 nr, out float n
         {
             const vec2 tq = ((d.xy - sl * dz) / e + 0.5) * float(res);
             if (any(lessThan(tq, vec2(0.0))) || any(greaterThanEqual(tq, vec2(res)))) { openT = 1.0; break; }
-            const float hs = imageLoad(uShS[dst], o + ivec2(tq)).x;
+            const float hs = imageLoad(uShS[c.dst], o + ivec2(tq)).x;
             const float above = hs > kShNoneTest ? hs - d.z : -1.0;
             const float need = max(max(1.5 * tol, 0.15), 0.5 * dz);
             openT = clamp((need - above) / tol, 0.0, 1.0);
@@ -271,18 +288,6 @@ float acOwnOpen(uint L, uint dst, vec3 P, vec3 N, vec2 shw, vec3 nr, out float n
 }
 
 bool acFinite(vec3 v) { return !any(isnan(v)) && !any(isinf(v)) && all(lessThan(abs(v), vec3(1.0e6))); }
-
-// One grid update's sampling context (the work item's layer, its grid's box / scratch slot).
-struct AcCtx
-{
-    uint L, dst, g, k;     // layer, the atlas image just published, grid, scratch slot
-    bool boxOk;
-    vec3 b0, inv;          // the box's corner, 1 / its size
-    uvec3 res;
-    vec2 shw;              // the fall shear
-    vec3 nr;               // #909 the near self-cover parameters
-    float shl;
-};
 
 // The context of grid g's update (the box PREP adopted; a growing update only measures).
 AcCtx acContext(uint L, uint g, uvec4 ctl)
@@ -298,6 +303,11 @@ AcCtx acContext(uint L, uint g, uvec4 ctl)
     c.shw = vec2(sp.d.w, sp.e.x);
     c.nr = wxAcNear();
     c.shl = inversesqrt(1.0 + dot(c.shw, c.shw));
+    c.shFr = sh_frame[L];
+    c.shCs = vec2(cos(c.shFr.w), sin(c.shFr.w));
+    c.shExt = sh_ext[L].x;
+    c.shRes = int(sh_info[L].y);
+    c.shOrig = ivec2(int(sh_info[L].z & 0xFFFFu), int(sh_info[L].z >> 16u));
     return c;
 }
 
@@ -325,7 +335,7 @@ void acSample(AcCtx c, vec3 P, vec3 N, vec3 R, vec3 RN, inout uint mn[3], inout 
     // (#909: own includes the NEAR self-cover -- a vertex inside the mouth adds no snow, no
     // wetness, and counts as covered for its cell's #903 melt)
     float nearCov = 0.0;
-    const float own = roof > 0.02 ? acOwnOpen(c.L, c.dst, P, N, c.shw, c.nr, nearCov) : 0.0;
+    const float own = roof > 0.02 ? acOwnOpen(c, P, N, nearCov) : 0.0;
     const float expo = roof * own;
     const float face = dot(N, vec3(-c.shw, 1.0)) * c.shl;   // (facing the precipitation)
     const float snowIn = expo * smoothstep(0.4, 0.82, N.z) * (face > 0.0 ? 1.0 : 0.0);

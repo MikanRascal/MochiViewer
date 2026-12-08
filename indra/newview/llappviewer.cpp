@@ -550,16 +550,16 @@ WorkQueue gMainloopWork("mainloop", 1024*1024);
 // Internal globals... that should be removed.
 static std::string gArgs;
 const int MAX_MARKER_LENGTH = 1024;
-const std::string MARKER_FILE_NAME("Slipstream.exec_marker");
-const std::string START_MARKER_FILE_NAME("Slipstream.start_marker");
+const std::string MARKER_FILE_NAME("Mochi.exec_marker");
+const std::string START_MARKER_FILE_NAME("Mochi.start_marker");
 // --vr was on this command line (the VR start guard never overrides it).
 static bool sVrOnCommandLine = false;
-const std::string ERROR_MARKER_FILE_NAME("Slipstream.error_marker");
-const std::string LOGOUT_MARKER_FILE_NAME("Slipstream.logout_marker");
+const std::string ERROR_MARKER_FILE_NAME("Mochi.error_marker");
+const std::string LOGOUT_MARKER_FILE_NAME("Mochi.logout_marker");
 static std::string gLaunchFileOnQuit;
 
 // Used on Win32 for other apps to identify our window (eg, win_setup)
-const char* const VIEWER_WINDOW_CLASSNAME = "Slipstream Viewer";
+const char* const VIEWER_WINDOW_CLASSNAME = "Mochi Viewer";
 
 //----------------------------------------------------------------------------
 
@@ -903,28 +903,32 @@ static void watchUpscalerSetting()
     });
 }
 
-// Slipstream was forked from Alchemy and used Alchemy's per-user data directory
-// ("AlchemyViewer": ~/.alchemyviewer, %APPDATA%\AlchemyViewer, ~/Library/Application
-// Support/AlchemyViewer). It now has its own ("SlipstreamViewer"). On the first run
-// with no Slipstream directory yet, copy the old one over -- settings, accounts, chat
-// logs, presets -- minus the viewer logs. It is COPIED, not moved: an upstream Alchemy
-// install may still be using it. Runs before the log system exists (stderr only).
+// Mochi uses its own per-user data directory ("MochiViewer": ~/.mochiviewer,
+// %APPDATA%\MochiViewer, ~/Library/Application Support/MochiViewer). On the first run
+// with no Mochi directory yet, copy settings, accounts, chat logs and presets from
+// SlipstreamViewer (or AlchemyViewer if absent), excluding logs and caches. COPIED, not
+// moved, so an existing Slipstream install stays intact. Runs before the log system exists.
 static void migrateAlchemyUserDir()
 {
     namespace fs = std::filesystem;
     const std::string base = gDirUtilp->getOSUserDir();
     if (base.empty()) return;
 #if LL_LINUX
-    if (getenv("SLIPSTREAMVIEWER_USER_DIR")) return;   // user-chosen location: leave it alone
-    const fs::path old_dir = fsyspath(base + "/.alchemyviewer");
-    const fs::path new_dir = fsyspath(base + "/.slipstreamviewer");
+    if (getenv("MOCHIVIEWER_USER_DIR") || getenv("SLIPSTREAMVIEWER_USER_DIR")) return;
+    const fs::path new_dir = fsyspath(base + "/.mochiviewer");
+    const fs::path slip_dir = fsyspath(base + "/.slipstreamviewer");
+    const fs::path alch_dir = fsyspath(base + "/.alchemyviewer");
 #else
-    const fs::path old_dir = fsyspath(base) / "AlchemyViewer";
-    const fs::path new_dir = fsyspath(base) / "SlipstreamViewer";
+    const fs::path new_dir = fsyspath(base) / "MochiViewer";
+    const fs::path slip_dir = fsyspath(base) / "SlipstreamViewer";
+    const fs::path alch_dir = fsyspath(base) / "AlchemyViewer";
 #endif
     auto utf8 = [](const fs::path& p) { const auto u = p.u8string(); return std::string(u.begin(), u.end()); };
     std::error_code ec;
-    if (fs::exists(new_dir, ec) || !fs::is_directory(old_dir, ec)) return;
+    if (fs::exists(new_dir, ec)) return;
+    const fs::path old_dir = fs::is_directory(slip_dir, ec) ? slip_dir
+                           : (fs::is_directory(alch_dir, ec) ? alch_dir : fs::path{});
+    if (old_dir.empty()) return;
     fs::create_directories(new_dir, ec);
     for (const fs::directory_entry& e : fs::directory_iterator(old_dir, ec))
     {
@@ -934,10 +938,10 @@ static void migrateAlchemyUserDir()
         fs::copy(e.path(), new_dir / e.path().filename(),
                  fs::copy_options::recursive | fs::copy_options::skip_existing, cec);
         if (cec)
-            fprintf(stderr, "Slipstream: could not copy %s from the Alchemy data directory: %s\n",
-                    name.c_str(), cec.message().c_str());
+            fprintf(stderr, "Mochi: could not copy %s from %s: %s\n",
+                    name.c_str(), utf8(old_dir).c_str(), cec.message().c_str());
     }
-    fprintf(stderr, "Slipstream: copied settings from %s to %s\n", utf8(old_dir).c_str(), utf8(new_dir).c_str());
+    fprintf(stderr, "Mochi: copied settings from %s to %s\n", utf8(old_dir).c_str(), utf8(new_dir).c_str());
 }
 
 LLAppViewer::LLAppViewer()
@@ -975,7 +979,7 @@ LLAppViewer::LLAppViewer()
     // Need to do this initialization before we do anything else, since anything
     // that touches files should really go through the lldir API
     migrateAlchemyUserDir();
-    gDirUtilp->initAppDirs("SlipstreamViewer");
+    gDirUtilp->initAppDirs("MochiViewer");
     //
     // IMPORTANT! Do NOT put anything that will write
     // into the log files during normal startup until AFTER
@@ -4642,11 +4646,11 @@ void gpuLostAppState()   // sGpuLostMutex held
 // background, and a box owned by it can stay hidden behind other windows.
 bool gpuLostAskRestart()
 {
-    const std::string title = "Slipstream: the graphics driver stopped responding";
+    const std::string title = "Mochi: the graphics driver stopped responding";
     const std::string text =
-        "Slipstream lost contact with the graphics card: the graphics driver stopped responding "
+        "Mochi lost contact with the graphics card: the graphics driver stopped responding "
         "or was reset (on Windows: \"Display driver stopped responding and has recovered\").\n\n"
-        "Slipstream cannot draw anything more in this session, so it will log out and close.\n\n"
+        "Mochi cannot draw anything more in this session, so it will log out and close.\n\n"
         "Likely causes, and what usually helps:\n"
         "- An out-of-date or faulty graphics driver: install the latest driver from NVIDIA, AMD or Intel.\n"
         "- Settings too heavy for the graphics card: lower the graphics quality, turn off ray tracing "
@@ -4663,7 +4667,7 @@ bool gpuLostAskRestart()
         win->beforeDialog();
     }
     const SDL_MessageBoxButtonData buttons[2] = {
-        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Restart Slipstream"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Restart Mochi"},
         {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"}};
     SDL_MessageBoxData data{};
     data.flags = SDL_MESSAGEBOX_ERROR;
@@ -4677,7 +4681,7 @@ bool gpuLostAskRestart()
     if (win) win->afterDialog();
     if (!shown)
     {
-        OSMessageBox(text + "\n\nSlipstream will now close.", title, OSMB_OK);
+        OSMessageBox(text + "\n\nMochi will now close.", title, OSMB_OK);
         return false;
     }
     return id == 1;
@@ -11501,7 +11505,7 @@ static void keepCrashLog(const std::string& old_log)
 #endif
     char stamp[32];
     strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
-    const std::string name = std::string("Slipstream-crash-") + stamp + ".log";
+    const std::string name = std::string("Mochi-crash-") + stamp + ".log";
     const std::string dest = gDirUtilp->getExpandedFilename(LL_PATH_LOGS, name);
     if (!LLFile::isfile(dest) && !LLFile::copy(old_log, dest))
     {
@@ -11512,7 +11516,7 @@ static void keepCrashLog(const std::string& old_log)
                            << (gLastExecDeviceLost ? ", graphics device lost" : "")
                            << "): its log is kept as " << name << LL_ENDL;
     std::vector<std::string> kept;   // names sort by time
-    LLDirIterator iter(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, ""), "Slipstream-crash-*.log");
+    LLDirIterator iter(gDirUtilp->getExpandedFilename(LL_PATH_LOGS, ""), "Mochi-crash-*.log");
     std::string found;
     while (iter.next(found)) kept.push_back(found);
     std::sort(kept.begin(), kept.end());
@@ -11683,7 +11687,7 @@ void LLAppViewer::processMarkerFiles()
 
 std::string LLAppViewer::getInstanceLogBaseName() const
 {
-    return mInstanceSlot > 1 ? llformat("Slipstream-%d", mInstanceSlot) : std::string("Slipstream");
+    return mInstanceSlot > 1 ? llformat("Mochi-%d", mInstanceSlot) : std::string("Mochi");
 }
 
 std::string LLAppViewer::getLogFilePath() const

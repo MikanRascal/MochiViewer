@@ -429,7 +429,7 @@ vec3 localLightsInscatter(vec3 P, vec3 V, float g, uvec3 cell, float vz)
         sum += E;
     }
 #ifdef VOL_RT
-    if (sum_w > 0.0)
+    if (sum_w > 1e-4)
     {
         vec3 est = vec3(0.0);
         for (uint k = 0u; k < picks; ++k)
@@ -450,110 +450,106 @@ void main()
     const uvec3 c = gl_GlobalInvocationID;
     if (any(greaterThanEqual(c, volDims()))) return;
     const vec4 med = imageLoad(uCur, ivec3(c));
-    if(cmOn())
-    {
-        const vec3 rel=volRelPos(volSampleCoord(c));
-        const vec3 P=volEye().xyz+rel;
-        vec3 O,V; cmRay((vec2(c.xy)+0.5)/volGrid().xy,MEDIUM_EYE,O,V);
-        const float depth=dot(P-O,ssr.medium[MEDIUM_EYE].forward.xyz);
-        const bool detailed=depth<=ssr.haze_mode.y;
-        float visibility=detailed ? sunVisibility(P,depth,volSeq1(c,vp.p1.z,1.0)) * cloudShadow(P) : 1.0;
-        float ambientVisibility=1.0;
-#ifdef VOL_RT
-        const vec4 rq=vp.reproj[0];
-        const bool nearCell=detailed && (rq.w<=0.0 || depth<rq.w);
-        if(rq.z>0.5 && nearCell && vp.p0.x<0.5)
-        {
-            const vec3 lightDir=pkLightDir().z>0.0 ? pkLightDir() : physkyMoonDir();
-            visibility*=traceShadowRayOpaque(P,lightDir,0.0,ssr.sun_rt.w>0.0 ? ssr.sun_rt.w : 512.0,RT_MASK_SHADOW & ~RT_MASK_BLEND);
-        }
-        if(rq.x>0.5 && nearCell)
-        {
-            // (#1606) the cell's rotated R2 point of this frame (was white noise per frame)
-            const vec2 q=volSeq2(c,vp.p1.z,0.0);
-            const float u=q.x,angle=6.2831853*q.y;
-            const vec3 d=vec3(sqrt(u)*cos(angle),sqrt(u)*sin(angle),sqrt(1.0-u));
-            ambientVisibility=traceShadowRayOpaque(P,d,0.0,max(rq.y,0.5),RT_MASK_SHADOW & ~RT_MASK_BLEND);
-        }
-#endif
-        // AMBIENT SKY VISIBILITY APART (#1606): the height illumination is stored WITHOUT the sky
-        // ambient (cmLight with ambient visibility 0), the visibility sample itself in alpha. The
-        // binary ray is the noisiest term (a stairwell sees the sky through one window: a few % of
-        // the rays escape) and a purely geometric one, so the temporal pass accumulates it longer
-        // and without the neighbourhood clamp (which, on a sparse binary signal, kept resetting
-        // the history to this frame's mostly-0 neighbours), and the integration multiplies it by
-        // this frame's sky ambient -- a sky change still shows at once.
-        vec3 ext,airSource,heightSource;
-        cmLight(P,V,vec3(visibility),0.0,ext,airSource,heightSource);
-        if(detailed && vp.p0.z>0.5 && volMisc().x>0.0)
-            heightSource+=0.9*localLightsInscatter(P,V,0.6,c,depth)*volMisc().x;
-        const vec3 emission=vp.p1.w>0.5 ? max(imageLoad(uEmit,ivec3(c)).rgb,vec3(0.0)) : vec3(0.0);
-        const vec3 ambientSource=0.9*pkAmbient()*ambientVisibility;
-        // Cache illumination, never artistic extinction. Integration consumes exact tau
-        // after filtering; source and height extinction share the same cap factor.
-        imageStore(uCur,ivec3(c),vec4(atmosClampHDR(med.rgb*((heightSource+ambientSource)/0.9)+emission),med.a));
-        imageStore(uEmit,ivec3(c),vec4(atmosClampHDR(heightSource),clamp(ambientVisibility,0.0,1.0)));
-        return;
-    }   // (sigma_s rgb, sigma_t)
-    // Haze sun scatter: only with a shadow source (the cascades; push p0.x is decided after
-    // the lit variant, which can still switch the sun to ray traced after the frame-info fill).
-    const float sigma_h = vp.p0.x > 0.5 ? volSlice().z : 0.0;
-    const bool extra = med.a > 0.0 && any(greaterThan(med.rgb, vec3(0.0)));
+    const bool cm = cmOn();
+    const float sigma_h = (!cm && vp.p0.x > 0.5) ? volSlice().z : 0.0;
+    const bool extra = !cm && med.a > 0.0 && any(greaterThan(med.rgb, vec3(0.0)));
     // Volumetric particles' emission (#721): radiance per metre, added unlit.
     const vec3 emit = vp.p1.w > 0.5 ? max(imageLoad(uEmit, ivec3(c)).rgb, vec3(0.0)) : vec3(0.0);
-    if (!extra && sigma_h <= 0.0)
+    if (!cm && !extra && sigma_h <= 0.0)
     {
         imageStore(uCur, ivec3(c), vec4(atmosClampHDR(emit), med.a));
         return;
     }
+
     const vec3 rel = volRelPos(volSampleCoord(c));
     const vec3 P = volEye().xyz + rel;
-    const vec3 V = rel / max(length(rel), 1e-6);
-    const float vz = dot(rel, vp.fwd.xyz);
-    const float g = volSlice().w;
+    vec3 V;
+    float depth;
+    bool detailed = true;
+    vec3 L = vec3(0.0);
+    float visibility = 1.0;
+    float ambientVisibility = 1.0;
+    float localG = 0.6;
+    if (cm)
+    {
+        vec3 O;
+        cmRay((vec2(c.xy) + 0.5) / volGrid().xy, MEDIUM_EYE, O, V);
+        depth = dot(P - O, ssr.medium[MEDIUM_EYE].forward.xyz);
+        detailed = depth <= ssr.haze_mode.y;
+        visibility = detailed ? sunVisibility(P, depth, volSeq1(c, vp.p1.z, 1.0)) * cloudShadow(P) : 1.0;
+        L = pkLightDir().z > 0.0 ? pkLightDir() : physkyMoonDir();
+    }
+    else
+    {
+        V = rel / max(length(rel), 1e-6);
+        depth = dot(rel, vp.fwd.xyz);
+        localG = volSlice().w;
+        L = atmosLightDir();
+        visibility = (L.z > 0.0) ? sunVisibility(P, depth, volSeq1(c, vp.p1.z, 1.0)) * cloudShadow(P) : 0.0;
+    }
+
+#ifdef VOL_RT
+    // Single unified ray-query loop for both sun and ambient visibility across cm and classic modes
+    // (cuts 4 inlined ray-query sites in main() down to 1 to reduce register pressure).
+    const vec4 rq = vp.reproj[0];
+    const bool rqNear = detailed && (rq.w <= 0.0 || depth < rq.w);
+    const bool needSunRay = rqNear && rq.z > 0.5 && vp.p0.x < 0.5 && L.z > 0.0 && (cm || visibility > 0.0);
+    const bool needAmbRay = rqNear && rq.x > 0.5 && (cm || extra);
+    if (needSunRay || needAmbRay)
+    {
+        for (uint pass = 0u; pass < 2u; ++pass)
+        {
+            const bool activePass = (pass == 0u) ? needSunRay : needAmbRay;
+            if (!activePass) continue;
+            vec3 rdir;
+            float rtmax;
+            if (pass == 0u)
+            {
+                rdir = L;
+                rtmax = ssr.sun_rt.w > 0.0 ? ssr.sun_rt.w : 512.0;
+            }
+            else
+            {
+                const vec2 u = volSeq2(c, vp.p1.z, 0.0);
+                const float r = sqrt(u.x), ph = 6.2831853 * u.y;
+                rdir = vec3(r * cos(ph), r * sin(ph), sqrt(max(1.0 - u.x, 0.0)));
+                rtmax = max(rq.y, 0.5);
+            }
+            const float hitVis = traceShadowRayOpaque(P, rdir, 0.0, rtmax, RT_MASK_SHADOW & ~RT_MASK_BLEND);
+            if (pass == 0u) visibility *= hitVis;
+            else            ambientVisibility = hitVis;
+        }
+    }
+#endif
+
+    // Single localLightsInscatter call site across cm and classic modes (avoids duplicating the
+    // froxel walk, reservoir, volPointShadowRay, and volProjShadowRay in SPIR-V).
+    const bool needLocal = (cm ? detailed : extra) && vp.p0.z > 0.5 && volMisc().x > 0.0;
+    const vec3 localIn = needLocal ? localLightsInscatter(P, V, localG, c, depth) * volMisc().x : vec3(0.0);
+
+    if (cm)
+    {
+        // AMBIENT SKY VISIBILITY APART (#1606): height illumination stored without sky ambient,
+        // visibility sample in alpha for longer temporal accumulation without neighbourhood clamp.
+        vec3 ext, airSource, heightSource;
+        cmLight(P, V, vec3(visibility), 0.0, ext, airSource, heightSource);
+        heightSource += 0.9 * localIn;
+        const vec3 ambientSource = 0.9 * pkAmbient() * ambientVisibility;
+        imageStore(uCur, ivec3(c), vec4(atmosClampHDR(med.rgb * ((heightSource + ambientSource) / 0.9) + emit), med.a));
+        imageStore(uEmit, ivec3(c), vec4(atmosClampHDR(heightSource), clamp(ambientVisibility, 0.0, 1.0)));
+        return;
+    }
 
     vec3 Ls = vec3(0.0);
-    const vec3 L = atmosLightDir();
-#ifdef VOL_RT
-    const vec4 rq = vp.reproj[0];   // the occlusion terms (header)
-    const bool rqNear = rq.w <= 0.0 || vz < rq.w;
-#endif
-    if (L.z > 0.0)
+    if (L.z > 0.0 && visibility > 0.0)
     {
-        const float n1 = volSeq1(c, vp.p1.z, 1.0);
-        float vis = sunVisibility(P, vz, n1) * cloudShadow(P);
-#ifdef VOL_RT
-        // ray-traced sun mode (no cascades: p0.x 0): one opaque shadow ray toward the sun / moon
-        if (vis > 0.0 && vp.p0.x < 0.5 && rq.z > 0.5 && rqNear)
-            vis *= traceShadowRayOpaque(P, L, 0.0, ssr.sun_rt.w > 0.0 ? ssr.sun_rt.w : 512.0,
-                                        RT_MASK_SHADOW & ~RT_MASK_BLEND);
-#endif
-        if (vis > 0.0)
-        {
-            const vec3 beam = volBeam() * (volPhaseHG(dot(V, L), g) * vis);
-            // (the haze's shafts end at the water plane, as the god rays' march)
-            const float sh = P.z >= volMisc().z ? sigma_h : 0.0;
-            Ls += (med.rgb * ATMOS_PI + vec3(sh)) * beam;
-        }
+        const vec3 beam = volBeam() * (volPhaseHG(dot(V, L), localG) * visibility);
+        const float sh = P.z >= volMisc().z ? sigma_h : 0.0;
+        Ls += (med.rgb * ATMOS_PI + vec3(sh)) * beam;
     }
     if (extra)
     {
-        vec3 amb = volAmbient();
-#ifdef VOL_RT
-        if (rq.x > 0.5 && rqNear)
-        {
-            // AMBIENT SKY VISIBILITY: one cosine-weighted ray about +Z, a new direction per cell
-            // and frame -- the cell's rotated R2 sequence (clean_vol_pass.glsl volSeq2): each cell
-            // covers the hemisphere stratified over the frames, its neighbours at other points.
-            const vec2 u = volSeq2(c, vp.p1.z, 0.0);   // (#1606: the cell's rotated R2 point of the frame)
-            const float r = sqrt(u.x), ph = 6.2831853 * u.y;
-            const vec3 d = vec3(r * cos(ph), r * sin(ph), sqrt(max(1.0 - u.x, 0.0)));
-            amb *= traceShadowRayOpaque(P, d, 0.0, max(rq.y, 0.5), RT_MASK_SHADOW & ~RT_MASK_BLEND);
-        }
-#endif
-        Ls += med.rgb * amb;
-        if (vp.p0.z > 0.5 && volMisc().x > 0.0)
-            Ls += med.rgb * localLightsInscatter(P, V, g, c, vz) * volMisc().x;
+        Ls += med.rgb * (volAmbient() * ambientVisibility + localIn);
     }
     imageStore(uCur, ivec3(c), vec4(atmosClampHDR(Ls + emit), med.a));
 }

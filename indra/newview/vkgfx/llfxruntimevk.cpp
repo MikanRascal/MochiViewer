@@ -2406,11 +2406,13 @@ void LLFxRuntimeVK::recordTechnique(VkCommandBuffer cmd, const Frame& f, Perm& p
         vkCmdClearDepthStencilImage(cmd, s.stencil.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
     }
     const uint32_t dynOff = std::min(f.ringSlot, kRingMax - 1) * p.uboStride;
+    bool needBarrier = true;
+    static thread_local std::vector<int> s_written;
     for (size_t pi = 0; pi < tv.passes.size(); ++pi)
     {
         const reshadefx::pass& ps = t.passes[pi];
         Perm::PassVK& pv = tv.passes[pi];
-        barrierAll(cmd);
+        if (needBarrier) { barrierAll(cmd); needBarrier = false; }
         const VkDescriptorSet sets[3] = {p.set0, pv.set1, pv.set2};
         if (pv.compute)
         {
@@ -2465,35 +2467,37 @@ void LLFxRuntimeVK::recordTechnique(VkCommandBuffer cmd, const Frame& f, Perm& p
             c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             c.extent = {s.w, s.h, 1};
             vkCmdCopyImage(cmd, s.bbRT.image, VK_IMAGE_LAYOUT_GENERAL, s.bbTex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            needBarrier = true;
         }
         // Mipmaps of written render targets / storages.
         if (ps.generate_mipmaps)
         {
-            std::vector<int> written;
-            for (uint32_t k = 0; k < pv.rtCount; ++k) if (pv.rt[k] >= 0) written.push_back(pv.rt[k]);
+            s_written.clear();
+            for (uint32_t k = 0; k < pv.rtCount; ++k) if (pv.rt[k] >= 0) s_written.push_back(pv.rt[k]);
             for (const reshadefx::storage_binding& ub : ps.storage_bindings)
             {
                 const std::string& tn = m.storages[ub.index].texture_name;
-                for (size_t i = 0; i < m.textures.size(); ++i) if (m.textures[i].unique_name == tn) written.push_back((int)i);
+                for (size_t i = 0; i < m.textures.size(); ++i) if (m.textures[i].unique_name == tn) s_written.push_back((int)i);
             }
-            for (int ti : written)
+            for (int ti : s_written)
             {
                 Perm::TexVK& tt = p.tex[ti];
                 if (tt.levels < 2 || !tt.linearBlit) continue;
                 for (uint32_t l = 1; l < tt.levels; ++l)
                 {
-                    barrierAll(cmd);
+                    if (l > 1) barrierAll(cmd);
                     VkImageBlit b{};
                     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1};
                     b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
                     b.srcOffsets[1] = {(int32_t)std::max(1u, tt.w >> (l - 1)), (int32_t)std::max(1u, tt.h >> (l - 1)), 1};
                     b.dstOffsets[1] = {(int32_t)std::max(1u, tt.w >> l), (int32_t)std::max(1u, tt.h >> l), 1};
                     vkCmdBlitImage(cmd, tt.img.image, VK_IMAGE_LAYOUT_GENERAL, tt.img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
+                    needBarrier = true;
                 }
             }
         }
     }
-    barrierAll(cmd);
+    if (needBarrier) barrierAll(cmd);
     if (scopePipe)
     {
         // bbTex = the technique's result; composite (pre, post, mask) -> the back buffer.

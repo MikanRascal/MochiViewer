@@ -23,14 +23,20 @@
 // verbatim); + -DCLEAN_DEPTH_NORMAL 2 world normal, 5 world position, 7 world tangent, 8 raw UV.
 // SLIM G-BUFFER VARIANT (-DCLEAN_GBUFFER_VS, RenderVKGbufSlimVS; as clean_draw.vert): what the
 // G-buffer FS reads -- no previous skinned position (10) and no pick outputs (12 13 14).
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL) || defined(CLEAN_VS_MB_MOMENTS)
 #define CLEAN_VS_WORLD_POS      // 5 world position
 #endif
 #if (!defined(CLEAN_DEPTH_ONLY) && !defined(CLEAN_GBUFFER_VS)) || defined(CLEAN_DEPTH_MOTION)
 #define CLEAN_VS_PREV_POS       // 10 previous world position (+ bindings 24 / 25)
 #endif
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_NORMAL) || defined(CLEAN_DEPTH_MOTION)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_NORMAL)
 #define CLEAN_VS_NORMAL_FRAME   // 2 world normal, 7 world tangent, 8 raw UV
+#endif
+#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_VS_MB_MOMENTS)
+#define CLEAN_VS_WORLD_NORMAL   // 2 world normal
+#endif
+#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_DEPTH_MOTION)
+#define CLEAN_VS_RAW_UV         // 8 raw UV (normal-map UV transform in motion / lit FS)
 #endif
 #if !defined(CLEAN_DEPTH_ONLY) && !defined(CLEAN_GBUFFER_VS)
 #define CLEAN_VS_PICK           // 12 instance, 13 pick ST, 14 pick tangent
@@ -148,9 +154,13 @@ layout(location = 17) invariant flat out vec4 v_rez_box;
 layout(location = 18) flat out uint v_akdraw;     // #1147 gl_DrawID (clean_draw.vert)
 #endif
 #endif
-#ifdef CLEAN_VS_NORMAL_FRAME
+#ifdef CLEAN_VS_WORLD_NORMAL
 layout(location = 2)      out vec3 v_world_normal;
+#endif
+#ifdef CLEAN_VS_NORMAL_FRAME
 layout(location = 7)      out vec4 v_world_tangent;
+#endif
+#ifdef CLEAN_VS_RAW_UV
 layout(location = 8)      out vec2 v_uv_raw;        // pre-transform texcoord (per-map UV transforms)
 #endif
 #ifdef CLEAN_VS_WORLD_POS
@@ -234,8 +244,10 @@ void main()
         return;
     }
 #else
-    const bool f8_collapse = g_draw_push.f8 == 1u
-                             && (inst.flags & (256u | 8u)) == 0u;
+    const bool f8_collapse = (g_draw_push.f8 == 1u && (inst.flags & (256u | 8u)) == 0u)
+                          || (g_draw_push.f8 == 4u && ((inst.flags & (2048u | 65536u | 0x00400000u)) != 0u
+                                                       || (vs_inst[gl_InstanceIndex].aux & VSI_BLEND_OPAQUE_SKIP) != 0u
+                                                       || ssr.ao_params2.z > 0.5));
     // AVATAR ALPHA DEPTH (pad0 AVD_PREPASS_PUSH, clean_draw_view.glsl): the avatar pre-pass -- a
     // world flexi chain in the rigged lists is no avatar face.
     const bool av_pre_drop = (g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && !avatarDepthFace(inst.flags);
@@ -252,10 +264,16 @@ void main()
     // cam_time holds their own camera, so the main eye rides in u_water_fog.
     const vec3 eye = (pc.u_sun_color.w > 0.5) ? pc.u_water_fog.xyz : pc.u_cam_time.xyz;
 
-#if (!defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK)) && !defined(CLEAN_SHADOW_VS)
+    const uint rcb = uint(gl_InstanceIndex) * RC_WORDS;
+    const bool rc_ok = rcb + RC_WORDS <= uint(rig_cache.length());
+    const uint rs = rc_ok ? rig_cache[rcb + RC_STATE] : 0u;
+    const bool is_local = (rs & RC_ST_LOCAL) != 0u && (inst.flags & 8u) == 0u;
+    const bool held_local = is_local && (rs & RC_ST_SKINNED) == 0u;
+
+#if (defined(CLEAN_VS_WORLD_NORMAL) || !defined(CLEAN_DEPTH_ONLY)) && !defined(CLEAN_SHADOW_VS)
     const vec3 normal  = svUnpackNormal(a_snrm);
 #else
-    const vec3 normal  = vec3(0.0);   // (no output reads it; shadow mask clears planar texgen bit 64)
+    const vec3 normal  = vec3(0.0);
 #endif
 #ifdef CLEAN_VS_NORMAL_FRAME
     const vec4 tangent = svUnpackTangent(a_stan);
@@ -265,18 +283,24 @@ void main()
     vec3 pos = position, nrm = normal;
     vec4 tng = tangent;
 #ifdef CLEAN_VS_PREV_POS
-    // gl_VertexIndex includes the draw's vertexOffset (= this item's private range).
-    const uint pvb = uint(gl_VertexIndex) * 5u;
-    const bool previousAvailable = pvb + 5u <= uint(prev_skinned.length());
-    vec3 prev_world = previousAvailable
-        ? uintBitsToFloat(uvec3(prev_skinned[pvb+0u], prev_skinned[pvb+1u], prev_skinned[pvb+2u])) + eye : position + eye;
-    vec3 prev_nrm = previousAvailable ? receiverUnpackSkinnedNormal(prev_skinned[pvb+3u]) : vec3(0.0);
-    vec4 prev_tng = previousAvailable ? svUnpackTangent(prev_skinned[pvb+4u]) : vec4(0.0);
+    vec3 prev_world = position + eye;
+    vec3 prev_nrm = vec3(0.0);
+    vec4 prev_tng = vec4(0.0);
+    // Held pelvis-local cache draws derive previous pose from prev_avatar_joints below:
+    // skip the 20 B prev_skinned global load and 2 octahedral unpacks on those vertices.
+    if (!held_local)
+    {
+        const uint pvb = uint(gl_VertexIndex) * 5u;
+        const bool previousAvailable = pvb + 5u <= uint(prev_skinned.length());
+        if (previousAvailable)
+        {
+            prev_world = uintBitsToFloat(uvec3(prev_skinned[pvb+0u], prev_skinned[pvb+1u], prev_skinned[pvb+2u])) + eye;
+            prev_nrm = receiverUnpackSkinnedNormal(prev_skinned[pvb+3u]);
+            prev_tng = svUnpackTangent(prev_skinned[pvb+4u]);
+        }
+    }
 #endif
-    const uint rcb = uint(gl_InstanceIndex) * RC_WORDS;
-    const bool rc_ok = rcb + RC_WORDS <= uint(rig_cache.length());
-    const uint rs = rc_ok ? rig_cache[rcb + RC_STATE] : 0u;
-    if ((rs & RC_ST_LOCAL) != 0u && (inst.flags & 8u) == 0u)
+    if (is_local)
     {
         const uint slot = rs & RC_ST_SLOT;
         // JOINT-ROW-GUARD (scripts/check rig-oob): a pelvis-local (skin-cache) range is placed by
@@ -292,23 +316,40 @@ void main()
         const mat4 P = jointWorld(avatar_joints[slot].world[0]);
         const mat3 R = rigidRot(P);
         pos = R * position + (P[3].xyz - eye);
+#if defined(CLEAN_VS_WORLD_NORMAL) || !defined(CLEAN_DEPTH_ONLY)
         nrm = R * normal;
+#endif
+#ifdef CLEAN_VS_NORMAL_FRAME
         tng.xyz = R * tangent.xyz;
+#endif
 #ifdef CLEAN_VS_PREV_POS
         // (JOINT-ROW-GUARD: no previous row -> previous = current, zero object motion)
-        if ((rs & RC_ST_SKINNED) == 0u && slot < uint(prev_avatar_joints.length()))
+        if ((rs & RC_ST_SKINNED) == 0u)
         {
-            const mat4 PP = jointWorld(prev_avatar_joints[slot].world[0]);
-            const mat3 PR = rigidRot(PP);
-            prev_world = PR * position + PP[3].xyz;
-            prev_nrm = PR * normal;
-            prev_tng = vec4(PR * tangent.xyz, tangent.w);
-        }
-        else if ((rs & RC_ST_SKINNED) == 0u)
-        {
-            prev_world = pos + eye;
-            prev_nrm = nrm;
-            prev_tng = tng;
+#if defined(CLEAN_VS_WORLD_NORMAL) || !defined(CLEAN_DEPTH_ONLY)
+            const vec3 hnrm = normal;
+#else
+            const vec3 hnrm = svUnpackNormal(a_snrm);
+#endif
+#ifdef CLEAN_VS_NORMAL_FRAME
+            const vec4 htng = tangent;
+#else
+            const vec4 htng = svUnpackTangent(a_stan);
+#endif
+            if (slot < uint(prev_avatar_joints.length()))
+            {
+                const mat4 PP = jointWorld(prev_avatar_joints[slot].world[0]);
+                const mat3 PR = rigidRot(PP);
+                prev_world = PR * position + PP[3].xyz;
+                prev_nrm = PR * hnrm;
+                prev_tng = vec4(PR * htng.xyz, htng.w);
+            }
+            else
+            {
+                prev_world = pos + eye;
+                prev_nrm = R * hnrm;
+                prev_tng = vec4(R * htng.xyz, htng.w);
+            }
         }
 #endif
     }
@@ -358,7 +399,7 @@ void main()
 #ifndef CLEAN_SHADOW_VS
     gl_ClipDistance[0] = mirrorViewClip(pc.u_sun_color.w, pos, eye);   // (#1678: eye-relative verts, the planar mirror view)
 #endif
-#ifdef CLEAN_VS_NORMAL_FRAME
+#ifdef CLEAN_VS_WORLD_NORMAL
     v_world_normal = nrm;   // already world-space from the pre-skin pass
 #endif
 #if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK)
@@ -402,8 +443,10 @@ void main()
     v_prev_world_pos = prev_world;
     v_receiver_class = 2u;
 #endif
-#ifdef CLEAN_VS_NORMAL_FRAME
+#ifdef CLEAN_VS_RAW_UV
     v_uv_raw        = texcoord0;
+#endif
+#ifdef CLEAN_VS_NORMAL_FRAME
 #ifndef CLEAN_DEPTH_ONLY
     // #783 M3 SNOW ON AVATARS (clean_weather_surface.glsl weatherSnow): the wearer's joint-table
     // slot -- the skin cache's state word when it holds one (pelvis-local rows), else the skin
@@ -445,9 +488,13 @@ void main()
         }
     }
 #endif
+#endif
+#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_VS_PREV_POS)
     const mat4 nuvm = matMapOwnUV(inst_material_id, MAP_NORMAL) ? matMapUVMatrix(inst_material_id, MAP_NORMAL)
                                                                   : inst_uv;
+#ifdef CLEAN_VS_NORMAL_FRAME
     v_world_tangent = cleanFaceTangent(inst.flags & ~64u, nuvm, nrm, tng);
+#endif
 #ifdef CLEAN_VS_PREV_POS
     v_prev_world_normal = prev_nrm;
     v_prev_world_tangent = cleanFaceTangent(inst.flags & ~64u, nuvm, prev_nrm, prev_tng);

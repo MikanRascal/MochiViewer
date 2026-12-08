@@ -146,9 +146,9 @@ if (WINDOWS)
         )
   endif()
 
-  # Cross build (clang-cl + xwin from Linux, scripts/wincross): clang-cl has no
-  # /arch:SSE4.2 for x64 -- the equivalent is -msse4.2.
-  if (CROSS_WINDOWS)
+  # clang-cl (both cross build and native Windows) has no /arch:SSE4.2 for x64;
+  # the equivalent is -msse4.2.
+  if (CROSS_WINDOWS OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(_v CMAKE_CXX_FLAGS CMAKE_C_FLAGS CMAKE_CXX_FLAGS_RELEASE CMAKE_C_FLAGS_RELEASE
                CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_C_FLAGS_RELWITHDEBINFO)
       string(REPLACE "/arch:SSE4.2" "-msse4.2" ${_v} "${${_v}}")

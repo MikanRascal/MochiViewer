@@ -4286,6 +4286,67 @@ S32 LLMeshRepoThread::getActualMeshLOD(const LLVolumeParams& mesh_params, S32 lo
     return lod;
 }
 
+S32 LLMeshRepoThread::getRenderMeshLOD(const LLVolumeParams& mesh_params, S32 lod)
+{ //only ever called from main thread
+    LLMutexLock lock(mHeaderMutex);
+    mesh_header_map::iterator iter = mMeshHeader.find(mesh_params.getSculptID());
+
+    if (iter != mMeshHeader.end())
+    {
+        auto& header = iter->second;
+        if (header.mHeaderSize > 0)
+        {
+            return LLMeshRepository::getRenderMeshLOD(header, lod);
+        }
+    }
+
+    return lod;
+}
+
+//static
+S32 LLMeshRepository::getRenderMeshLOD(LLMeshHeader& header, S32 lod)
+{
+    const S32 actual = getActualMeshLOD(header, lod);
+    if (actual < 1 || actual > 2)
+    {
+        return actual;
+    }
+
+    static LLCachedControl<bool> s_protect_bad_lods(gSavedSettings, "RenderVKProtectBadMeshLODs", true);
+    if (!s_protect_bad_lods)
+    {
+        return actual;
+    }
+
+    // Promote degenerate LOD 1 / LOD 2 cliffs (typical Land Impact zeroing where Medium/Low
+    // collapse to a few triangles while High holds real geometry). LOD 0 stays unchanged.
+    const S32 high_size = header.mLodSize[3];
+    if (high_size < 2048)
+    {
+        return actual;
+    }
+
+    auto is_degenerate = [high_size](S32 sz) -> bool
+    {
+        return sz > 0 && sz < 1024 && (sz * 12 < high_size);
+    };
+
+    if (!is_degenerate(header.mLodSize[actual]))
+    {
+        return actual;
+    }
+
+    for (S32 hi = actual + 1; hi <= 3; ++hi)
+    {
+        const S32 hi_size = header.mLodSize[hi];
+        if (hi_size > 0 && (hi == 3 || !is_degenerate(hi_size)))
+        {
+            return hi;
+        }
+    }
+    return actual;
+}
+
 //static
 S32 LLMeshRepository::getActualMeshLOD(LLMeshHeader& header, S32 lod)
 {
@@ -6582,16 +6643,40 @@ void LLMeshRepository::notifyMeshLoaded(const LLVolumeParams& mesh_params, LLVol
             }
         }
         //notify waiting LLVOVolume instances that their requested mesh is available
+        const S32 promoted_lod = (lod >= 1 && lod <= 2) ? getRenderMeshLOD(mesh_params, lod) : lod;
+        std::vector<LLVOVolume*> promoted_vols;
+        if (promoted_lod > lod)
+        {
+            promoted_vols.reserve(obj_iter->second.mVolumes.size());
+        }
         for (LLVOVolume* vobj : obj_iter->second.mVolumes)
         {
             if (vobj)
             {
                 vobj->notifyMeshLoaded();
+                if (promoted_lod > lod && !vobj->isDead())
+                {
+                    promoted_vols.push_back(vobj);
+                }
             }
         }
 
         unindexVolumeLoads(obj_iter->second, mesh_id, lod);  // #304
         mLoadingMeshes[lod].erase(obj_iter);
+
+        // If the header arrived after this degenerate LOD was first queued, re-evaluate now
+        // so the volume immediately promotes to the non-degenerate higher LOD.
+        for (LLVOVolume* vobj : promoted_vols)
+        {
+            if (vobj && !vobj->isDead())
+            {
+                LLVolume* obj_volume = vobj->getVolume();
+                if (obj_volume && obj_volume->getParams() == mesh_params)
+                {
+                    vobj->setVolume(obj_volume->getParams(), lod);
+                }
+            }
+        }
 
         // #585: captured above and every waiting object notified -- the shared copy can
         // drop its arrays (now, or once the rigging tab / capture is in).
@@ -6893,6 +6978,15 @@ S32 LLMeshRepository::getActualMeshLOD(const LLVolumeParams& mesh_params, S32 lo
         return llclamp(lod, 0, LLVolumeLODGroup::NUM_LODS - 1);
     }
     return mThread->getActualMeshLOD(mesh_params, lod);
+}
+
+S32 LLMeshRepository::getRenderMeshLOD(const LLVolumeParams& mesh_params, S32 lod)
+{
+    if (LLLocalMeshMgr::instanceExists() && LLLocalMeshMgr::getInstance()->isLocal(mesh_params.getSculptID()))
+    {
+        return llclamp(lod, 0, LLVolumeLODGroup::NUM_LODS - 1);
+    }
+    return mThread->getRenderMeshLOD(mesh_params, lod);
 }
 
 const LLMeshSkinInfo* LLMeshRepository::getSkinInfo(const LLUUID& mesh_id, LLVOVolume* requesting_obj)

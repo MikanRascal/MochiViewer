@@ -824,8 +824,6 @@ layout(location = 4) out uvec4 outBsKey;
 // the depth test ahead of the shader: a layer the cutoff hides never launches it.
 #if defined(CLEAN_MB_MOMENTS) || defined(CLEAN_MB_SHADE)
 #include "clean_mboit.glsl"
-#endif
-#ifdef CLEAN_MB_SHADE
 layout(early_fragment_tests) in;
 #endif
 
@@ -1083,6 +1081,35 @@ bool mbDepthKeep()
 // The moments at this render pixel: the texel itself, or (half resolution) bilinear over the four
 // moment texels around it -- a mix of distributions is the mix of their moments. (The nearest layer's
 // fraction Fn = mbNearFraction(zn) is precomputed once per render pixel in P_CUTOFF -> uMbNearFn.)
+// Half-resolution moment fetch with single-layer fast path via L1-cached R32F uMbHalfCut:
+// returns false when all 4 neighbor moment texels are empty (3.0) or single-layer (2.5),
+// skipping all 8 MomA/MomB fetches, uMbNearFn, log(), and the Hankel solve (T = 1.0).
+bool mbMomentsHalfNeedSolve(ivec2 px, out vec4 A, out vec4 B)
+{
+    const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
+    const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
+    const ivec2 b = ivec2(floor(u));
+    const ivec2 t0 = clamp(b, ivec2(0), ms - 1);
+    const ivec2 t1 = clamp(b + ivec2(1, 0), ivec2(0), ms - 1);
+    const ivec2 t2 = clamp(b + ivec2(0, 1), ivec2(0), ms - 1);
+    const ivec2 t3 = clamp(b + ivec2(1, 1), ivec2(0), ms - 1);
+    const float c0 = texelFetch(uMbHalfCut, t0, 0).r;
+    const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
+    const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
+    const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
+    A = vec4(0.0); B = vec4(0.0);
+    if (min(min(c0, c1), min(c2, c3)) >= 2.25) return false;
+    const vec2 f = u - vec2(b);
+    const float w0 = (1.0 - f.x) * (1.0 - f.y);
+    const float w1 = f.x * (1.0 - f.y);
+    const float w2 = (1.0 - f.x) * f.y;
+    const float w3 = f.x * f.y;
+    if (c0 < 2.75) { A += w0 * texelFetch(uMbMomA, t0, 0); B += w0 * texelFetch(uMbMomB, t0, 0); }
+    if (c1 < 2.75) { A += w1 * texelFetch(uMbMomA, t1, 0); B += w1 * texelFetch(uMbMomB, t1, 0); }
+    if (c2 < 2.75) { A += w2 * texelFetch(uMbMomA, t2, 0); B += w2 * texelFetch(uMbMomB, t2, 0); }
+    if (c3 < 2.75) { A += w3 * texelFetch(uMbMomA, t3, 0); B += w3 * texelFetch(uMbMomB, t3, 0); }
+    return B.x > 1e-7;
+}
 void mbMomentsAt(ivec2 px, out vec4 A, out vec4 B)
 {
     if (mb.sizes.z == 0u)
@@ -1549,7 +1576,7 @@ vec4 bsShade(Material m, SurfaceLit s, float alpha)
         }
         else
         {
-            mbMomentsAt(px, A, B);
+            if (!mbMomentsHalfNeedSolve(px, A, B)) singleLayer = true;
         }
         if (singleLayer)
             g_mb_T = 1.0;
@@ -1637,11 +1664,27 @@ vec4 shade(Material m)
     // bound in the ray-query twin).
     {
         const ivec2 px = ivec2(gl_FragCoord.xy);
-        vec4 A, B;
-        mbMomentsAt(px, A, B);
-        const float Fn = texelFetch(uMbNearFn, px, 0).r;
-        const float z = mbWarpWith(dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), mb.warp);
-        g_mb_T = mbRelT(mb.sizes.w, A, B, Fn, z, mb.knobs.y);
+        vec4 A = vec4(0.0), B = vec4(0.0);
+        bool singleLayer = false;
+        if (mb.sizes.z == 0u)
+        {
+            B = texelFetch(uMbMomB, px, 0);
+            const float cnt = (mb.sizes.w == 2u) ? B.w : B.y;
+            if (!(cnt > 1.5) || !(B.x > 1e-7)) singleLayer = true;
+            else A = texelFetch(uMbMomA, px, 0);
+        }
+        else if (!mbMomentsHalfNeedSolve(px, A, B))
+        {
+            singleLayer = true;
+        }
+        if (singleLayer)
+            g_mb_T = 1.0;
+        else
+        {
+            const float Fn = texelFetch(uMbNearFn, px, 0).r;
+            const float z = mbWarpWith(dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), mb.warp);
+            g_mb_T = mbRelT(mb.sizes.w, A, B, Fn, z, mb.knobs.y);
+        }
     }
     const float mbW = clamp(alpha * rezfxFadeOpacity(v_flags), 0.0, 1.0) * g_mb_T;
     const float band = mb.knobs.w;

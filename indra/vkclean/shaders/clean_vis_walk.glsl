@@ -424,11 +424,16 @@ vec3 rtVisWalkFP(vec3 origin, vec3 dir, float tmin, float tmax, uint mask, uint 
     // starts pass 2 from its entry value (rt_block_dyn only ever turns on, and pass 2 meets those casters
     // again). The ray was sanitised once (no second rtRaySane: the query budget counts as before). A walk
     // whose owner is known (0 or resolved) or a foliage walk (no self rules) takes one pass.
+#ifndef RT_NO_SELF_PROBE
     const float bt0 = rt_block_t;
     [[dont_unroll]] for (uint pass = 0u; pass < (probeOut ? 1u : 2u); ++pass)   // (probeOut: one pass, no ray kept for a second)
     {
         bool probe = false;
         rtDiagRay(dir, pass == 0u ? RTDS_Q_WALK : RTDS_Q_WALK2);   // (RenderVKRTCandidateDiag)
+#else
+    {
+        rtDiagRay(dir, RTDS_Q_WALK);   // (RenderVKRTCandidateDiag)
+#endif
         rayQueryInitializeEXT(rq, uTLAS, flags, mask & 0xFFu, origin, tmin, dir, tmax);
 #ifdef CLEAN_SHADOW_LOOP_GUARD
         uint querySteps = 0u;
@@ -489,7 +494,9 @@ vec3 rtVisWalkFP(vec3 origin, vec3 dir, float tmin, float tmax, uint mask, uint 
                 // No-self-shadow characters (rtSelfCandidate): the receiver's own stale geometry never
                 // occludes it; another throttled character's opaque face is solid at once.
                 const uint owner = RT_CAND_OWNER(rq);
+#ifndef RT_NO_SELF_PROBE
                 if (owner != 0u && rt_self_owner == RT_SELF_UNKNOWN) { probe = true; rayQueryTerminateEXT(rq); break; }
+#endif
                 const uint self_c = rtSelfCandidate(owner, id);
                 if (self_c == 1u) { RT_WHY(GLW_SELF); continue; }
                 if (self_c == 2u || opaque_walk) { rayQueryConfirmIntersectionEXT(rq); continue; }
@@ -518,6 +525,7 @@ vec3 rtVisWalkFP(vec3 origin, vec3 dir, float tmin, float tmax, uint mask, uint 
             }
             else RT_WHY(fol == RT_FOL_LEAF ? GLW_FACING : GLW_ALPHA);
         }
+#ifndef RT_NO_SELF_PROBE
         if (!probe) break;
         if (probeOut) { rt_walk_probe = true; return vec3(0.0); }   // (the caller probes and walks again)
         // (pass 2: the walk from its start, the owner resolved)
@@ -527,6 +535,7 @@ vec3 rtVisWalkFP(vec3 origin, vec3 dir, float tmin, float tmax, uint mask, uint 
         n_cand = 0u;
         n_skip = 0u;
         n_fol = 0u;
+#endif
     }
     if (fol_walk) return trans;
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return trans;

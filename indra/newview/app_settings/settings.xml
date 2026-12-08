@@ -11384,7 +11384,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
-    <integer>8</integer>
+    <integer>30</integer>
   </map>
   <key>RenderVKRTRigPlanCache</key>
   <map>
@@ -12522,6 +12522,28 @@ newui:upload</string></map>
     <key>Value</key>
     <integer>1</integer>
   </map>
+  <key>RenderVKSmallAttachCull</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan: screen-pixel culling for tiny non-self worn rigid attachments in main view, shadows, and mirrors, distant sub-pixel static clutter in main view, and RT TLAS exclusion for micro-accessories (under 20 cm beyond 4 m). Own avatar, HUDs, and objects within close inspection range are unaffected.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
+  <key>RenderVKProtectBadMeshLODs</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan: protect against degenerate low/medium mesh LOD cliffs (assets whose LOD 1 or LOD 2 collapses to tiny geometry compared to LOD 3). When enabled, LOD 1 and LOD 2 promote to the lowest non-degenerate higher LOD during fetch and GPU culling, keeping RenderVolumeLODFactor 2.5 to 3.0 usable without global LOD inflation. LOD 0 (lowest) is left unchanged.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
   <key>RenderVKClusterLOD</key>
   <map>
     <key>Comment</key>
@@ -13295,13 +13317,13 @@ newui:upload</string></map>
   <key>RenderVKNoVsyncPresentMode</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan, diagnostic: the present mode used with vsync off (RenderVSyncEnable 0). 0 = MAILBOX (no tearing; falls back to IMMEDIATE, then FIFO), 1 = IMMEDIATE (may tear; falls back to MAILBOX, then FIFO). For uneven frame pacing under a compositor that paces MAILBOX on its own cadence (seen on Windows). Live (recreates the swapchain); the chosen mode is logged as 'Swapchain recreated'</string>
+    <string>Vulkan, diagnostic: the present mode used with vsync off (RenderVSyncEnable 0). 0 = MAILBOX (no tearing; falls back to IMMEDIATE, then FIFO), 1 = IMMEDIATE (may tear; falls back to MAILBOX, then FIFO). Defaults to 1 so Windows DWM does not pace MAILBOX unevenly. Live (recreates the swapchain); the chosen mode is logged as 'Swapchain recreated'</string>
     <key>Persist</key>
     <integer>0</integer>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
-    <integer>0</integer>
+    <integer>1</integer>
   </map>
   <key>RenderVKFramePipelining</key>
   <map>
@@ -18590,7 +18612,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>15.0</real>
+    <real>5.0</real>
   </map>
   <key>RenderVKWeatherAvatarNearCoverRange</key>
   <map>
@@ -19012,7 +19034,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>32.0</real>
+    <real>24.0</real>
   </map>
   <key>RenderVKVolumetricFogSunRT</key>
   <map>
@@ -19034,7 +19056,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>128.0</real>
+    <real>64.0</real>
   </map>
   <key>RenderVKVolumetricFogLocalVolumes</key>
   <map>
@@ -22557,13 +22579,13 @@ newui:upload</string></map>
   <key>RenderVKGICacheSlotsLog2</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan GI radiance cache: the table's size as a power of two (12 .. 22; 18 = 262144 cells, 12 MB). Live (re-created on change).</string>
+    <string>Vulkan GI radiance cache: the table's size as a power of two (12 .. 22; 19 = 524288 cells, 40 MB). Live (re-created on change).</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
-    <integer>18</integer>
+    <integer>19</integer>
   </map>
   <key>RenderVKGICacheCellSize</key>
   <map>
@@ -22706,7 +22728,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>Boolean</string>
     <key>Value</key>
-    <boolean>0</boolean>
+    <boolean>1</boolean>
   </map>
   <key>RenderVKRTWave32</key>
   <map>
@@ -22769,7 +22791,7 @@ newui:upload</string></map>
     <string>ASTRA opt-in experiment: skip avatar depth allocation/copy/prepass only when both the incremental CPU classification and last successful GPU instance publication prove no avatar faces. Unknown, nonempty or pending full uploads keep the original path. No ray-budget or history-filter change.</string>
     <key>Persist</key><integer>0</integer>
     <key>Type</key><string>Boolean</string>
-    <key>Value</key><integer>0</integer>
+    <key>Value</key><integer>1</integer>
   </map>
   <key>RenderVKPerfGiHardPrefix</key>
   <map>
@@ -22782,10 +22804,10 @@ newui:upload</string></map>
   <key>RenderVKPerfRadianceLightMask</key>
   <map>
     <key>Comment</key>
-    <string>ASTRA experiment: omit point lights already wholly carried by the active pass15 radiance image from the deferred local-light walk. Does not change shadow/GI/reflection proposals, visibility, ray budget, projectors or forward lighting. Nonpersistent, default off; compare total cost and images.</string>
+    <string>Omit point lights already wholly carried by the active pass15 radiance image from the deferred local-light walk. Does not change shadow/GI/reflection proposals, visibility, ray budget, projectors or forward lighting. Nonpersistent, default on.</string>
     <key>Persist</key><integer>0</integer>
     <key>Type</key><string>Boolean</string>
-    <key>Value</key><integer>0</integer>
+    <key>Value</key><integer>1</integer>
   </map>
   <key>RenderVKPerfLvcStages</key>
   <map>
@@ -23824,7 +23846,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>Boolean</string>
     <key>Value</key>
-    <integer>0</integer>
+    <integer>1</integer>
   </map>
   <key>RenderVKAOHistory</key>
   <map>
@@ -26146,24 +26168,24 @@ newui:upload</string></map>
 		<key>ReportBugRelayURL</key>
 		<map>
 			<key>Comment</key>
-			<string>Report relay endpoint for Help &gt; Report Bug (files the report as an issue on the tracker)</string>
+			<string>Report relay endpoint for Help &gt; Report Bug (disabled by default in fork builds)</string>
 			<key>Persist</key>
 			<integer>0</integer>
 			<key>Type</key>
 			<string>String</string>
 			<key>Value</key>
-			<string>https://slipstreamviewer.org/api/report/viewer</string>
+			<string />
 		</map>
 		<key>ReportTrackEnabled</key>
 		<map>
 			<key>Comment</key>
-			<string>Watch the bug reports you filed: poll the report relay (not the tracker) at a low rate and notify you when we reply or the status changes. Only reports with a stored receipt are polled; turn off to stop all polling.</string>
+			<string>Watch the bug reports you filed: poll the report relay at a low rate when configured.</string>
 			<key>Persist</key>
 			<integer>1</integer>
 			<key>Type</key>
 			<string>Boolean</string>
 			<key>Value</key>
-			<integer>1</integer>
+			<integer>0</integer>
 		</map>
 		<key>ReportTrackPollMinutes</key>
 		<map>
@@ -27691,13 +27713,13 @@ newui:upload</string></map>
     <key>RenderVKGpuBreadcrumbs</key>
     <map>
       <key>Comment</key>
-      <string>GPU breadcrumbs for crash diagnosis (NVIDIA diagnostic checkpoints / AMD buffer markers): when the graphics device is lost, the log names the last render passes the GPU reached. Small per-frame cost. Takes effect after restart.</string>
+      <string>GPU breadcrumbs for crash diagnosis (NVIDIA diagnostic checkpoints / AMD buffer markers): when the graphics device is lost, the log names the last render passes the GPU reached. Disabled by default to avoid per-pass marker overhead; enable when diagnosing GPU hangs. Takes effect after restart.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <integer>0</integer>
     </map>
     <key>RenderVKDebugLabels</key>
     <map>
@@ -27746,13 +27768,13 @@ newui:upload</string></map>
     <key>RenderVKRTLostAudit</key>
     <map>
       <key>Comment</key>
-      <string>Ray tracing crash diagnosis (#874): every frame the TLAS instance records just built are copied to host memory (about 80 bytes per scene instance), so when the graphics device is lost the report checks every BLAS reference, the slot-address tables and the fault address against the GPU address registry and names a bad reference. Small per-frame cost.</string>
+      <string>Ray tracing crash diagnosis (#874): every frame the TLAS instance records just built are copied to host memory (about 80 bytes per scene instance), so when the graphics device is lost the report checks every BLAS reference, the slot-address tables and the fault address against the GPU address registry and names a bad reference. Off by default to avoid per-frame PCIe readback overhead on the async queue; enable when diagnosing VK_ERROR_DEVICE_LOST.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <integer>0</integer>
     </map>
     <key>RenderVKRTAuditNow</key>
     <map>
@@ -29817,13 +29839,13 @@ newui:upload</string></map>
     <key>UpdateCheckEnabled</key>
     <map>
       <key>Comment</key>
-      <string>Check slipstreamviewer.org for a newer Slipstream once a day while logged in (#293). Test builds never check on their own.</string>
+      <string>Daily update check while logged in (disabled by default in fork builds).</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>Boolean</string>
       <key>Value</key>
-      <integer>1</integer>
+      <integer>0</integer>
     </map>
     <key>UpdateAutoInstall</key>
     <map>
@@ -29850,35 +29872,35 @@ newui:upload</string></map>
     <key>UpdateCheckURLRelease</key>
     <map>
       <key>Comment</key>
-      <string>Update feed read by Release builds (#293). Must be https; blank turns the update check off.</string>
+      <string>Update feed read by Release builds. Must be https; blank turns the update check off.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://slipstreamviewer.org/update/release.json</string>
+      <string />
     </map>
     <key>UpdateCheckURLBeta</key>
     <map>
       <key>Comment</key>
-      <string>Update feed read by Beta and Test builds (#293; it also lists final releases). Must be https; blank turns the update check off.</string>
+      <string>Update feed read by Beta and Test builds. Must be https; blank turns the update check off.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://slipstreamviewer.org/update/beta.json</string>
+      <string />
     </map>
     <key>UpdateCheckURLJetstream</key>
     <map>
       <key>Comment</key>
-      <string>Update feed read by Jetstream builds (built every 6 hours from the development branch). Must be https; blank turns the update check off.</string>
+      <string>Update feed read by development builds. Must be https; blank turns the update check off.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>https://slipstreamviewer.org/update/jetstream.json</string>
+      <string />
     </map>
     <key>UpdateCheckFakeVersion</key>
     <map>
@@ -29905,13 +29927,13 @@ newui:upload</string></map>
     <key>UpdaterShowReleaseNotes</key>
     <map>
         <key>Comment</key>
-        <string>On the first launch of a new version, open its release notes in a web floater: the update feed's notes_url when the feed describes the running build, else https://slipstreamviewer.org/releases.html (#423).</string>
+        <string>On the first launch of a new version, open its release notes in a web floater when an update feed is configured.</string>
         <key>Persist</key>
         <integer>1</integer>
         <key>Type</key>
         <string>Boolean</string>
         <key>Value</key>
-        <integer>1</integer>
+        <integer>0</integer>
     </map>
     <key>UploadBakedTexOld</key>
     <map>
@@ -39386,6 +39408,6 @@ newui:upload</string></map>
   <key>SLTelemetryPurgePending</key>
   <map><key>Comment</key><string>Internal privacy revocation latch; cleared only after confirmed queue removal.</string><key>Persist</key><integer>1</integer><key>HideFromEditor</key><integer>1</integer><key>Type</key><string>Boolean</string><key>Value</key><integer>0</integer></map>
   <key>SLTelemetryURL</key>
-  <map><key>Comment</key><string>Usage-statistics endpoint; loopback override for offline tests only.</string><key>Persist</key><integer>0</integer><key>Type</key><string>String</string><key>Value</key><string>https://slipstreamviewer.org/api/telemetry/v1</string></map>
+  <map><key>Comment</key><string>Usage-statistics endpoint (disabled by default in fork builds).</string><key>Persist</key><integer>0</integer><key>Type</key><string>String</string><key>Value</key><string /></map>
 </map>
 </llsd>

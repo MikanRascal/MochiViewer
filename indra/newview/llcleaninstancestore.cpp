@@ -1962,15 +1962,18 @@ void LLCleanInstanceStore::copyDirtyVK(std::vector<U8>& mirror, std::vector<std:
     }
     mDirtyMin = 0xFFFFFFFFu; mDirtyMax = 0;
 
-    // Rolling self-heal slice (C8: every row it covers is re-streamed, re-copied to the
-    // previous-instance store and re-visited by demand / material refs / RT downstream).
+    // Rolling self-heal slice: only stream rows that actually differ from the CPU mirror
+    // instead of forcing ~400 unchanged rows through PCIe staging, prev-instance copy, and RT every frame.
     static U32 s_cursor = 0;
     if (n && heal_mode != 0)
     {
         const U32 slice = heal_mode >= 2 ? std::max<U32>(64u, n / 64u) : std::max<U32>(16u, n / 256u);
         if (s_cursor >= n) s_cursor = 0;
         const U32 b = std::min(n, s_cursor + slice);
-        copyRun(s_cursor, b);
+        const size_t off = (size_t)s_cursor * sizeof(Instance);
+        const size_t len = (size_t)(b - s_cursor) * sizeof(Instance);
+        if (std::memcmp(mirror.data() + off, &mInstances[s_cursor], len) != 0)
+            copyRun(s_cursor, b);
         s_cursor = b;
     }
 }

@@ -574,6 +574,8 @@ uint detailFromTan(float tan_angle)
 // attachments on head points (instance bit 18 with bits 9 + 13) and keep every own rigged row's
 // weight base in its state word RC_WBASE (clean_headless_self.glsl, the rigged VS's head test).
 #define HEADLESS_SELF        2097152u
+#define PROTECT_BAD_LOD      4194304u   // u_flags bit 22 (C++ kCullProtectBadLod; pass 0 only)
+#define SMALL_ATTACH_CULL    8388608u   // u_flags bit 23 (C++ kCullSmallAttach)
 #define SELF_HEAD_FLAG       262144u   // instance bit 18 (LLCleanInstanceStore::kSelfHeadFlag)
 bool vegIsGrass(uint id) { return instances[id].uv_matrix[3][3] < 0.0; }
 // LL's LLVOTree::idleUpdate trunk LOD (0 best) as a group level (3 best): the apparent
@@ -1383,6 +1385,33 @@ uint cullOne(uint id, out DrawCmd c)
         _av = av;
     }
 
+    // Screen-pixel culling for tiny non-self worn rigid attachments (earrings, rings, nails)
+    // in main view (< 3 px), shadows (< 10 px or < 16 cm past 4 m), and mirrors (< 6 px).
+    // Rigged meshes are excluded: SL body parts often use a 0.01 m prim scale and rely on
+    // the skin bind-shape matrix / joint weights for actual world size.
+    if ((pc.u_flags & SMALL_ATTACH_CULL) != 0u && !_is_hud && (_flags & 8192u) == 0u
+        && _attach && !_rigged && !_bounds_unknown
+        && (pc.u_hud_pass == 0u || pc.u_hud_pass == 3u || pc.u_hud_pass == 4u)
+        && _av < AV_VIS_SLOTS && AV_DEM_BASE + 2u * _av < uint(av_vis.length()))
+    {
+        const float adist = uintBitsToFloat(av_vis[AV_DEM_BASE + 2u * _av]);
+        if (adist > 3.0)
+        {
+            const mat4 mm = instances[id].model_matrix;
+            const vec3 e = abs(instances[id].aabb_max.xyz - instances[id].aabb_min.xyz)
+                         * vec3(length(mm[0].xyz), length(mm[1].xyz), length(mm[2].xyz));
+            const float diam = length(e);
+            if (diam > 0.0)
+            {
+                const float proj_px = diam * pc.u_lod_cam_pos.w / ((pc.u_flags & CULL_ORTHO) != 0u ? 1.0 : adist);
+                const bool drop = pc.u_hud_pass == 0u ? (proj_px < 3.0)
+                                : pc.u_hud_pass == 3u ? (proj_px < 10.0 || (diam < 0.16 && adist > 4.0))
+                                                      : (proj_px < 6.0);
+                if (drop) { dbgAdd(R_FRUSTUM, 1u); return 0xFFu; }
+            }
+        }
+    }
+
     // Rigged / bounds-unknown / attach: skip the frustum test (draw always).
     g_face_mask = 0x3Fu;
     if (pc.u_hud_pass == 2u && !_rigged && !_bounds_unknown && !_attach)
@@ -1449,6 +1478,15 @@ uint cullOne(uint id, out DrawCmd c)
         // Shadow cascades: only casters whose shadow can land in the visible slice.
         if (pc.u_hud_pass == 3u && !degenerate && !casterOk(pc.u_cascade, wmin, wmax))
         { dbgAdd(R_FRUSTUM, 1u); return 0xFFu; }
+        // Distant sub-pixel static clutter in main perspective view (non-emissive, non-terrain/water/veg).
+        if (pc.u_hud_pass == 0u && (pc.u_flags & (SMALL_ATTACH_CULL | CULL_ORTHO)) == SMALL_ATTACH_CULL
+            && !_flexi && !degenerate && (_flags & (32u | 2048u | 4096u | VEG_FLAG | EXCL_FLAG)) == 0u)
+        {
+            const float sr = instances[id].aabb_min.w;
+            const float sd = length(0.5 * (wmin + wmax) - pc.u_lod_cam_pos.xyz);
+            if (sr > 0.0 && sd > 16.0 && (2.0 * sr * pc.u_lod_cam_pos.w) < 1.25 * sd)
+            { dbgAdd(R_FRUSTUM, 1u); return 0xFFu; }
+        }
     }
     else if (pc.u_hud_pass == 0u && !_is_hud)
     {
@@ -1477,7 +1515,6 @@ uint cullOne(uint id, out DrawCmd c)
             const float scale = (av_vis[av] & AVV_MAIN) != 0u ? 1.0 : 0.25;   // off-screen avatars softer
             if (_rigged)
             {
-                // The skin palette places (and scales) rigged geometry: no density.
                 // orthographic (CULL_ORTHO): the same px per metre at every depth
                 const float texels = adiam * pc.u_lod_cam_pos.w / ((pc.u_flags & CULL_ORTHO) != 0u ? 1.0 : adist) / uvSpan(id) * scale
                                    * texDemandParams().x;
@@ -1615,6 +1652,27 @@ uint cullOne(uint id, out DrawCmd c)
         // An EMPTY level (zeroed / not-resident slot) counts as ABSENT, not as "draw
         // nothing": fall back like a SENTINEL level (#88).
         if (!slotOk(slot_id)) slot_id = LOD_SENTINEL;
+        // Bad-LOD cliff guard: if a static main-view mesh drops to <= 16 triangles at LOD 1 or 2
+        // while a higher resident LOD has >= 12x indices, promote to the lowest non-degenerate LOD.
+        if ((pc.u_flags & PROTECT_BAD_LOD) != 0u && pc.u_hud_pass == 0u && !_rigged
+            && (_flags & VEG_FLAG) == 0u && (_level == 1u || _level == 2u)
+            && slotOk(slot_id) && slots[slot_id].index_count <= 48u)
+        {
+            const uint base_idx = slots[slot_id].index_count;
+            uint best = LOD_SENTINEL;
+            bool cliff = false;
+            for (uint _H = _level + 1u; _H <= 3u; ++_H)
+            {
+                const uint _hs = lod_groups[group_id].slot[_H];
+                if (slotOk(_hs))
+                {
+                    const uint hi_idx = slots[_hs].index_count;
+                    if (best == LOD_SENTINEL && hi_idx > 48u) best = _hs;
+                    if (hi_idx >= base_idx * 12u) cliff = true;
+                }
+            }
+            if (cliff && best != LOD_SENTINEL) slot_id = best;
+        }
         // RESIDENCY FALLBACK: the upload-once ingest captures only the ONE LOD level
         // LL currently has per object, so the distance-derived _level usually != the
         // resident level -> without this nearly every static prim drops. If the
@@ -2398,48 +2456,78 @@ void main()
     }
     if (g_cull_push.phase == 7u)
     {
+        // O(1) bitmask ranking in s_scan[0..71] (0 extra shared memory):
+        //   [0..59]:   (f * MV_NBK + ka) * 2 + word   (6 faces x 5 buckets x 2 words)
+        //   [60..61]:  union alpha (ka == 2 && fm != 0)
+        //   [62..71]:  scheduled face (kb * 2 + word, 5 buckets x 2 words)
         const uint meta = id < mvInstanceCount() ? cand_meta[id] : MV_NONE;
-        s_bucket[lid] = meta;
+        const bool valid = id < mvInstanceCount() && meta != MV_NONE;
+        const uint ka = valid ? (meta & 7u) : 7u;
+        const uint fm = valid ? ((meta >> 3u) & 0x3Fu) : 0u;
+        const uint kb = valid ? ((meta >> 9u) & 7u) : 7u;
+        const uint loBit = lid < 32u ? (1u << lid) : 0u;
+        const uint hiBit = lid >= 32u ? (1u << (lid - 32u)) : 0u;
+        const uint loMask = lid < 32u ? ((1u << lid) - 1u) : 0xFFFFFFFFu;
+        const uint hiMask = lid > 32u ? ((1u << (lid - 32u)) - 1u) : 0u;
+        if (lid < 36u) { s_scan[lid * 2u] = 0u; s_scan[lid * 2u + 1u] = 0u; }
         barrier();
-        if (id >= mvInstanceCount() || meta == MV_NONE) return;
-        const uint R = pc.u_bucket_cap;
-        const uint ka = meta & 7u, fm = (meta >> 3u) & 0x3Fu, kb = (meta >> 9u) & 7u;
-        // The scheduled face (view 7): its own bucket, ranked among its own.
-        if (kb != 7u)
+        if (valid)
         {
-            uint rb = 0u;
-            for (uint j = 0u; j < lid; ++j) if (((s_bucket[j] >> 9u) & 7u) == kb) ++rb;
+            if (kb < MV_NBK)
+            {
+                const uint base = (31u + kb) * 2u;
+                if (loBit != 0u) atomicOr(s_scan[base], loBit);
+                if (hiBit != 0u) atomicOr(s_scan[base + 1u], hiBit);
+            }
+            if (ka < MV_NBK && fm != 0u)
+            {
+                if (ka == 2u)
+                {
+                    if (loBit != 0u) atomicOr(s_scan[60u], loBit);
+                    if (hiBit != 0u) atomicOr(s_scan[61u], hiBit);
+                }
+                else
+                {
+                    uint m = fm;
+                    while (m != 0u)
+                    {
+                        const uint f = uint(findLSB(m));
+                        m &= m - 1u;
+                        const uint base = (f * MV_NBK + ka) * 2u;
+                        if (loBit != 0u) atomicOr(s_scan[base], loBit);
+                        if (hiBit != 0u) atomicOr(s_scan[base + 1u], hiBit);
+                    }
+                }
+            }
+        }
+        barrier();
+        if (!valid) return;
+        const uint R = pc.u_bucket_cap;
+        if (kb < MV_NBK)
+        {
+            const uint base = (31u + kb) * 2u;
+            const uint rb = bitCount(s_scan[base] & loMask) + bitCount(s_scan[base + 1u] & hiMask);
             const uint o = wg_counts[wg * MV_WG_STRIDE + MV_COL_SCHED + kb] + rb;
             if (o < R) mvStore(kb, 7u * R + o, cand_b[id]);
         }
         if (ka == 7u) return;
-        // Ranks within the workgroup (instance order), per face and in the union list.
-        uint rk[MV_FACES];
-        for (uint f = 0u; f < MV_FACES; ++f) rk[f] = 0u;
-        uint ru = 0u;
-        for (uint j = 0u; j < lid; ++j)
-        {
-            const uint m = s_bucket[j];
-            if ((m & 7u) != ka) continue;
-            const uint mfm = (m >> 3u) & 0x3Fu;
-            for (uint f = 0u; f < MV_FACES; ++f) rk[f] += (mfm >> f) & 1u;
-            if (mfm != 0u) ++ru;
-        }
         const DrawCmd c = cand[id];
-        // (alpha: the faces' lists come from the sorted union list, mode 4)
         if (ka != 2u)
         {
-            for (uint f = 0u; f < MV_FACES; ++f)
+            uint m = fm;
+            while (m != 0u)
             {
-                if (((fm >> f) & 1u) == 0u) continue;
-                const uint o = wg_counts[wg * MV_WG_STRIDE + f * MV_NBK + ka] + rk[f];
+                const uint f = uint(findLSB(m));
+                m &= m - 1u;
+                const uint base = (f * MV_NBK + ka) * 2u;
+                const uint rf = bitCount(s_scan[base] & loMask) + bitCount(s_scan[base + 1u] & hiMask);
+                const uint o = wg_counts[wg * MV_WG_STRIDE + f * MV_NBK + ka] + rf;
                 if (o < R) mvStore(ka, f * R + o, c);
             }
         }
-        // The union alpha list: the draw with its face mask in instanceCount (sorted and
-        // split per face by clean_alpha_sort.comp mode 4; never drawn from here).
         if (ka == 2u && fm != 0u)
         {
+            const uint ru = bitCount(s_scan[60u] & loMask) + bitCount(s_scan[61u] & hiMask);
             const uint o = wg_counts[wg * MV_WG_STRIDE + MV_COL_UNION] + ru;
             DrawCmd u = c;
             u.instanceCount = fm;
@@ -2515,27 +2603,42 @@ void main()
     }
     if (g_cull_push.phase == 10u)
     {
+        // O(1) bitmask ranking in s_scan[0..79] (8 views x 5 buckets x 2 words, 0 extra shared memory).
         const uint meta = id < pc.u_instance_count ? cand_meta[id] : MV_NONE;
-        s_bucket[lid] = meta;
-        barrier();
-        if (id >= pc.u_instance_count || meta == MV_NONE) return;
-        const uint R = pc.u_bucket_cap;
+        const bool valid = id < pc.u_instance_count && meta != MV_NONE;
         const uint n = tlViews();
-        const uint ka = meta & 7u, vm = (meta >> 3u) & 0xFFu;
-        uint rk[TL_MAX_VIEWS];
-        for (uint v = 0u; v < TL_MAX_VIEWS; ++v) rk[v] = 0u;
-        for (uint j = 0u; j < lid; ++j)
+        const uint ka = valid ? (meta & 7u) : 7u;
+        const uint vm = valid ? (((meta >> 3u) & 0xFFu) & ((1u << n) - 1u)) : 0u;
+        const uint loBit = lid < 32u ? (1u << lid) : 0u;
+        const uint hiBit = lid >= 32u ? (1u << (lid - 32u)) : 0u;
+        const uint loMask = lid < 32u ? ((1u << lid) - 1u) : 0xFFFFFFFFu;
+        const uint hiMask = lid > 32u ? ((1u << (lid - 32u)) - 1u) : 0u;
+        if (lid < TL_MAX_VIEWS * TL_NBK) { s_scan[lid * 2u] = 0u; s_scan[lid * 2u + 1u] = 0u; }
+        barrier();
+        if (valid && ka < TL_NBK && vm != 0u)
         {
-            const uint m = s_bucket[j];
-            if (m == MV_NONE || (m & 7u) != ka) continue;
-            const uint mvm = (m >> 3u) & 0xFFu;
-            for (uint v = 0u; v < TL_MAX_VIEWS; ++v) rk[v] += (mvm >> v) & 1u;
+            uint m = vm;
+            while (m != 0u)
+            {
+                const uint v = uint(findLSB(m));
+                m &= m - 1u;
+                const uint base = (v * TL_NBK + ka) * 2u;
+                if (loBit != 0u) atomicOr(s_scan[base], loBit);
+                if (hiBit != 0u) atomicOr(s_scan[base + 1u], hiBit);
+            }
         }
+        barrier();
+        if (!valid || ka >= TL_NBK || vm == 0u) return;
+        const uint R = pc.u_bucket_cap;
         const DrawCmd c = cand[id];
-        for (uint v = 0u; v < TL_MAX_VIEWS; ++v)
+        uint m = vm;
+        while (m != 0u)
         {
-            if (v >= n || ((vm >> v) & 1u) == 0u) continue;
-            const uint o = wg_counts[wg * WGS + v * TL_NBK + ka] + rk[v];
+            const uint v = uint(findLSB(m));
+            m &= m - 1u;
+            const uint base = (v * TL_NBK + ka) * 2u;
+            const uint rv = bitCount(s_scan[base] & loMask) + bitCount(s_scan[base + 1u] & hiMask);
+            const uint o = wg_counts[wg * WGS + v * TL_NBK + ka] + rv;
             if (o < R) mvStore(ka, v * R + o, c);
         }
         return;

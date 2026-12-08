@@ -92,14 +92,20 @@ bool matMayReflect(Material m)
 {
     if (((m.flags >> 8u) & 0xFFu) != 0u) return false;
     if ((m.flags & 64u) != 0u)
-        return m.metallic_factor > 0.05 || m.roughness_factor < 0.7 || (m.flags & 4u) != 0u;
-    return m.spec_color_gloss.a > 0.0 || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0)
-        || ((m.flags & 2u) != 0u && (m.flags & 128u) == 0u);
+        return m.metallic_factor > 0.5 || m.roughness_factor < 0.5 || (m.flags & 4u) != 0u;
+    const float maxSpec = max(m.spec_color_gloss.r, max(m.spec_color_gloss.g, m.spec_color_gloss.b));
+    return (m.spec_color_gloss.a > 0.0 && maxSpec > 0.14)
+        || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0);
 }
 bool drawMayReflect(uint instId)
 {
     const uint mid = instances[instId].material_id;
     return mid < uint(materials.length()) && matMayReflect(materials[mid]);
+}
+bool frontDropRiggedFar(uint instId, uint k0)
+{
+    if ((instances[instId].flags & 8192u) != 0u) return false;
+    return (0x7FFFFFFFu - (k0 & 0x7FFFFFFFu)) > (floatBitsToUint(36.0) >> 1u);
 }
 const uint WATER_SLOT = 17u;   // = LLCleanRendererVK::WATER_LIST_SLOT
 const uint EXCL_SLOT  = 18u;   // = LLCleanRendererVK::EXCL_LIST_SLOT
@@ -336,12 +342,14 @@ void main()
     // the in-place writes (i < pre <= ns) never alias the tail reads below (i >= ns).
     for (uint i = gl_GlobalInvocationID.x; i < ns; i += stride)
     {
-        const DrawCmd c = cand[keys[kb + i].y];
+        const uvec2 kv = keys[kb + i];
+        const DrawCmd c = cand[kv.y];
         if (i < pre)
         {
             if (rigged) cmd_r_alpha[i] = c; else cmd_alpha[i] = c;
             DrawCmd cf = c;
-            if (refl_only && !drawMayReflect(c.firstInstance)) cf.instanceCount = 0u;
+            if (refl_only && (!drawMayReflect(c.firstInstance) || (rigged && frontDropRiggedFar(c.firstInstance, kv.x))))
+                cf.instanceCount = 0u;
             cmd_alpha_pick[pick_pre_base + (pre - 1u - i)] = cf;
             if (refl_only) cmd_alpha_front[pick_pre_base + i] = cf;
         }
@@ -349,7 +357,8 @@ void main()
         {
             if (rigged) cmd_r_alpha_post[i - pre] = c; else cmd_alpha_post[i - pre] = c;
             DrawCmd cf = c;
-            if (refl_only && !drawMayReflect(c.firstInstance)) cf.instanceCount = 0u;
+            if (refl_only && (!drawMayReflect(c.firstInstance) || (rigged && frontDropRiggedFar(c.firstInstance, kv.x))))
+                cf.instanceCount = 0u;
             cmd_alpha_pick[pick_post_base + (wbeg - 1u - i)] = cf;
             if (refl_only) cmd_alpha_front[pick_post_base + (i - pre)] = cf;
         }

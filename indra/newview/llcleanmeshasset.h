@@ -29,10 +29,12 @@
 #include <deque>
 #include <iosfwd>
 #include <list>
+#include <memory>
 #include <set>
 #include <tuple>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -714,6 +716,13 @@ public:
     void pumpCaptures(std::vector<CaptureDone>& out);
     U32  capturesInFlight() const { return (U32)mCapJobs.size(); }
 
+    // Async meshopt static bad-LOD synthesis: when RenderVKProtectBadMeshLODs promotes a
+    // degenerate LOD 1 or 2 to a high-poly LOD 3 (>= 2000 tris), simplify asynchronously with
+    // locked borders and publish the compact synthetic slot into the LOD group.
+    void requestSyntheticLod(const LLUUID& mesh_id, S32 face_idx, S32 target_lod, U32 src_slot_id);
+    void pumpSyntheticLods();
+    void stopSyntheticLods();
+
     // ---- LOD GROUP (upload-once / GPU LOD select) ----
     // Ensure a LOD group exists for (mesh_id, face_idx) and record `slot_id` as
     // its level-`lod` slot. Returns the stable lod_group_id the instance stores.
@@ -764,7 +773,8 @@ public:
     // of the first renderFrame pass, before any draw binds the mega-VBO).
 
 private:
-    LLCleanMeshAsset() = default;
+    LLCleanMeshAsset();
+    ~LLCleanMeshAsset();
     std::atomic<bool> mVramTrim{false};   // setVramPressureTrim
     std::atomic<U32>  mGcRecaptures{0};   // takeGcRecaptures
     LLCleanMeshAsset(const LLCleanMeshAsset&) = delete;
@@ -1077,8 +1087,9 @@ private:
     U32 mCanaryBase[NUM_CANARIES] = {0};          // index offsets; 0 = not planted
     bool mCanariesPlanted = false;
 
-
-
+    struct SynthWorker;
+    std::unique_ptr<SynthWorker> mSynthWorker;
+    std::unordered_set<Key, KeyHash, KeyEq> mSynthAttempted;
 };
 
 // Sizes of the clean-ingest negative / throttle caches that live in llvovolume.cpp

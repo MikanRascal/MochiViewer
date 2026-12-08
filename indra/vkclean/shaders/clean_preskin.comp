@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 // vkclean — GPU pre-skinning compute kernel (Vulkan port of cleanSkinPreC.glsl).
 //
 // One workgroup per rigged WORK ITEM (= one visible rigged instance-face, emitted
@@ -17,7 +19,7 @@
 // joint world matrices carry shape-slider scale by design). Normal and tangent are
 // skinned, then stored as unit octahedral directions (+ the bitangent sign).
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 #define MAX_JOINTS 110
 
@@ -475,6 +477,8 @@ void main()
 
     // The source slot's decode header (2 pseudo-vertices before its first real vertex).
     const QvHeader qh = QV_LOAD_HEADER(src_q, max(item.src_vert_base, QV_HEADER_VERTS));
+    vec3 t_lo = vec3(0.0), t_hi = vec3(0.0);
+    bool t_any = false;
     for (uint v = gl_LocalInvocationID.x; v < item.vert_count; v += gl_WorkGroupSize.x)
     {
         uint src_idx = item.src_vert_base + v;
@@ -501,6 +505,7 @@ void main()
         if (ws > 0.0) weights *= (1.0 / ws);
         else          weights = vec4(1.0, 0.0, 0.0, 0.0);
 
+#ifdef PRESKIN_COR
         mat3 r1, r2, r3, r4;
         vec3 t1, t2, t3, t4;
         fetchJoint(skin_id, int(index.x), r1, t1);
@@ -510,7 +515,6 @@ void main()
 
         mat3 rot   = r1*weights.x + r2*weights.y + r3*weights.z + r4*weights.w;
         vec3 trans = t1*weights.x + t2*weights.y + t3*weights.z + t4*weights.w;
-#ifdef PRESKIN_COR
         // #1581: this vertex's centre (bind space) replaces the blend (prevSkin
         // reads g_cor_* for the previous position).
         g_cor_v = false;
@@ -521,6 +525,16 @@ void main()
             g_cor_v = !any(isnan(g_cor_c)) && !any(isinf(g_cor_c));
             if (g_cor_v) corBlend(false, index, weights, g_cor_c, r1, r2, r3, r4, t1, t2, t3, t4, rot, trans);
         }
+#else
+        // Skip zero-weight influences (most avatar vertices carry 1-2 active bones).
+        mat3 rj;
+        vec3 tj;
+        fetchJoint(skin_id, int(index.x), rj, tj);
+        mat3 rot   = rj * weights.x;
+        vec3 trans = tj * weights.x;
+        if (weights.y > 0.0) { fetchJoint(skin_id, int(index.y), rj, tj); rot += rj * weights.y; trans += tj * weights.y; }
+        if (weights.z > 0.0) { fetchJoint(skin_id, int(index.z), rj, tj); rot += rj * weights.z; trans += tj * weights.z; }
+        if (weights.w > 0.0) { fetchJoint(skin_id, int(index.w), rj, tj); rot += rj * weights.w; trans += tj * weights.w; }
 #endif
 
         // NO re-orthonormalization (LL bakes shape-slider scale into the palette).
@@ -528,7 +542,8 @@ void main()
         vec3 world_nrm = rot * bind_nrm;
         // Tangent: LL skins it with the palette rotation after the bind-shape 3x3
         // (no cofactor -- a tangent is a direction in the surface, not a normal).
-        vec3 world_tan = rot * (mat3(bind_shape) * tan.xyz);
+        const vec3 bind_tan = _bsm * tan.xyz;
+        vec3 world_tan = rot * bind_tan;
 
         // Non-finite guard only (NaN/Inf -> collapse to the joint). A distance cap
         // here also collapsed LEGITIMATE vertices of meshes whose bind shape carries
@@ -539,16 +554,23 @@ void main()
         if (any(isnan(world_pos)) || any(isinf(world_pos)))
             world_pos = (any(isnan(trans)) || any(isinf(trans))) ? vec3(0.0) : trans;
 
+        // Pack eye-relative world normal/tangent once; reused by hist_pos, prev_v (miss), and !to_local dst_v.
+        const uint w_nrm_u = receiverPackSkinnedNormal(world_nrm);
+        const uint w_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
+
         if (pc.u_prev != 0u)
         {
-            vec3 prev_pos = world_pos, prev_nrm = world_nrm;
-            vec4 prev_tan = vec4(world_tan, tan.w);
+            vec3 prev_pos = world_pos;
+            uint prev_nrm_u = w_nrm_u;
+            uint prev_tan_u = w_tan_u;
             if (pc.u_prev == 1u)
             {
                 mat3 previousRot;
                 prev_pos = prevSkin(skin_id, bind_pos, index, weights, previousRot);
-                prev_nrm = previousRot * bind_nrm;
-                prev_tan.xyz = previousRot * (mat3(bind_shape) * tan.xyz);
+                const vec3 prev_nrm = previousRot * bind_nrm;
+                const vec3 prev_tan_xyz = previousRot * bind_tan;
+                prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
+                prev_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan_xyz, tan.w);
             }
             else if (hist_on)
             {
@@ -556,29 +578,33 @@ void main()
                 {
                     // (read before this thread overwrites it below)
                     prev_pos = pr_rot * SV_POS(dst_v, dst_idx) + pr_t;
-                    prev_nrm = pr_rot * SV_NRM(dst_v, dst_idx);
-                    prev_tan = SV_TAN(dst_v, dst_idx);
+                    const vec3 prev_nrm = pr_rot * SV_NRM(dst_v, dst_idx);
+                    vec4 prev_tan = SV_TAN(dst_v, dst_idx);
                     prev_tan.xyz = pr_rot * prev_tan.xyz;
+                    prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
+                    prev_tan_u = prev_tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan.xyz, prev_tan.w);
                 }
                 else if (hist_hit)
                 {
                     const uint hb = (hist_rd + v) * 5u;
                     prev_pos = uintBitsToFloat(uvec3(hist_pos[hb+0u], hist_pos[hb+1u], hist_pos[hb+2u])) + pc.u_eye_delta.xyz;
-                    prev_nrm = receiverUnpackSkinnedNormal(hist_pos[hb+3u]);
-                    prev_tan = svUnpackTangent(hist_pos[hb+4u]);
+                    prev_nrm_u = hist_pos[hb+3u];
+                    prev_tan_u = hist_pos[hb+4u];
                 }
                 const uint wb = (hist_wr + v) * 5u;
                 hist_pos[wb+0u] = floatBitsToUint(world_pos.x); hist_pos[wb+1u] = floatBitsToUint(world_pos.y); hist_pos[wb+2u] = floatBitsToUint(world_pos.z);
-                hist_pos[wb+3u] = receiverPackSkinnedNormal(world_nrm);
-                hist_pos[wb+4u] = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
+                hist_pos[wb+3u] = w_nrm_u;
+                hist_pos[wb+4u] = w_tan_u;
             }
             if (any(isnan(prev_pos)) || any(isinf(prev_pos))) prev_pos = world_pos;
             const uint pb = dst_idx * 5u;
             prev_v[pb+0u] = floatBitsToUint(prev_pos.x); prev_v[pb+1u] = floatBitsToUint(prev_pos.y); prev_v[pb+2u] = floatBitsToUint(prev_pos.z);
-            prev_v[pb+3u] = receiverPackSkinnedNormal(prev_nrm);
-            prev_v[pb+4u] = prev_tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan.xyz, prev_tan.w);
+            prev_v[pb+3u] = prev_nrm_u;
+            prev_v[pb+4u] = prev_tan_u;
         }
 
+        uint dst_nrm_u = w_nrm_u == 0x00008000u ? 0u : w_nrm_u;
+        uint dst_tan_u = w_tan_u;
         if (to_local)
         {
             world_pos = lrt * (world_pos - lt);
@@ -586,23 +612,35 @@ void main()
             world_tan = lrt * world_tan;
             // (a non-finite local frame: collapse to the local origin)
             if (any(isnan(world_pos)) || any(isinf(world_pos))) world_pos = vec3(0.0);
+            dst_nrm_u = svPackNormal(world_nrm);
+            dst_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
         }
 
-        // The posed box: the position exactly as stored (finite: both guards above ran).
-        atomicMin(s_box[0], psOrderEnc(world_pos.x));
-        atomicMin(s_box[1], psOrderEnc(world_pos.y));
-        atomicMin(s_box[2], psOrderEnc(world_pos.z));
-        atomicMax(s_box[3], psOrderEnc(world_pos.x));
-        atomicMax(s_box[4], psOrderEnc(world_pos.y));
-        atomicMax(s_box[5], psOrderEnc(world_pos.z));
+        // Accumulate posed box in thread-local registers, then reduce once after the loop.
+        if (!t_any) { t_lo = world_pos; t_hi = world_pos; t_any = true; }
+        else        { t_lo = min(t_lo, world_pos); t_hi = max(t_hi, world_pos); }
 
         // (a zero source tangent stays "none"; normal / tangent are stored as unit directions)
         const uint db = dst_idx * SV_WORDS;
         dst_v[db+0u] = floatBitsToUint(world_pos.x);
         dst_v[db+1u] = floatBitsToUint(world_pos.y);
         dst_v[db+2u] = floatBitsToUint(world_pos.z);
-        dst_v[db+3u] = svPackNormal(world_nrm);
-        dst_v[db+4u] = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
+        dst_v[db+3u] = dst_nrm_u;
+        dst_v[db+4u] = dst_tan_u;
+    }
+    if (subgroupAny(t_any))
+    {
+        const vec3 sg_lo = subgroupMin(t_any ? t_lo : vec3(3.4e38));
+        const vec3 sg_hi = subgroupMax(t_any ? t_hi : vec3(-3.4e38));
+        if (subgroupElect())
+        {
+            atomicMin(s_box[0], psOrderEnc(sg_lo.x));
+            atomicMin(s_box[1], psOrderEnc(sg_lo.y));
+            atomicMin(s_box[2], psOrderEnc(sg_lo.z));
+            atomicMax(s_box[3], psOrderEnc(sg_hi.x));
+            atomicMax(s_box[4], psOrderEnc(sg_hi.y));
+            atomicMax(s_box[5], psOrderEnc(sg_hi.z));
+        }
     }
     // Lane 0: the box centre + extent -> the item's instance row (one work item per instance
     // and frame: the main cull emits at most one rigged draw per instance). An empty item

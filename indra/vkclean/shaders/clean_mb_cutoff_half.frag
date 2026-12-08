@@ -6,10 +6,11 @@
 // Fullscreen pass at moment resolution (mMw x mMh = 1/4 render pixels): evaluates each half-res moment
 // texel's conservative cutoff warped depth ONCE instead of up to 16x redundantly across overlapping 2x2
 // neighbourhoods at full render resolution.
-// Encoded R32F output (uMbHalfCut, read by full-res clean_mb_cutoff.frag):
-//   3.0       : empty moment texel (Bt.x <= 1e-7) -- full-res skips MomA/MomB/Near fetches & cutoff
-//   2.0       : non-empty moment texel, no cutoff (cutoff off, absorbance below -ln(eps), or F(1,0) < need)
-//   [-1, 1]   : non-empty moment texel, conservative warped cutoff depth ct
+// Encoded R32F output (uMbHalfCut, read by full-res clean_mb_cutoff.frag and CLEAN_MB_SHADE):
+//   3.0       : empty moment texel (Bt.x <= 1e-7) - callers skip MomA/MomB/Near fetches & cutoff
+//   2.5       : single-layer moment texel (cnt <= 1.5, Bt.x > 1e-7) - T = 1.0 when all 4 neighbors >= 2.25
+//   2.0       : multi-layer moment texel, no cutoff (cutoff off, absorbance below -ln(eps), or F(1,0) < need)
+//   [-1, 1]   : multi-layer moment texel, conservative warped cutoff depth ct
 #include "clean_draw_view.glsl"
 #define MB_SET 2
 #include "clean_mboit.glsl"
@@ -26,9 +27,14 @@ void main()
         return;
     }
     const float cnt = (mb.sizes.w == 2u) ? Bt.w : Bt.y;
+    if (!(cnt > 1.5))
+    {
+        outMbHalfCut = 2.5;
+        return;
+    }
     const float kz = pc.u_inv_view_proj[2][3];
     const bool doCut = mb.flags.y != 0u && (mb.flags.x & MBD_NOCUT) == 0u && mb.flags.z == 0u && abs(kz) >= 1e-12;
-    if (!doCut || !(cnt > 1.5))
+    if (!doCut)
     {
         outMbHalfCut = 2.0;
         return;

@@ -138,9 +138,10 @@ bool LLFloaterAbout::postBuild()
     getChild<LLUICtrl>("update_btn")->setCommitCallback(
         boost::bind(&LLFloaterAbout::onClickUpdateCheck, this));
 
-    // The website redirects /discord/ to the current invite, so the invite can change without a release.
-    getChild<LLUICtrl>("discord_icon")->setMouseDownCallback(
-        [](LLUICtrl*, S32, S32, MASK) { LLWeb::loadURLExternal("https://slipstreamviewer.org/discord/"); });
+    if (auto* discord = findChild<LLUICtrl>("discord_icon"))
+    {
+        discord->setVisible(false);
+    }
 
     auto viewer_logo = getChild<LLIconCtrl>("viewer_logo");
 

@@ -10,13 +10,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <cstdio>
+#include <mutex>
 #include <system_error>
 #include <sstream>
+#include <thread>
 
 namespace
 {
@@ -965,8 +968,76 @@ void downFastUpSlow(double& sm, double& at, double target, double now, double ta
 }
 } // namespace
 
+struct LLVramShareVK::IoWorker
+{
+    std::string dir, key, file;
+    long pid = 0;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stop = false;
+    bool pending = false;
+    double req_wall = 0.0;
+    uint64_t req_usage = 0;
+    uint64_t req_claim = 0;
+    bool req_sweep = false;
+    uint32_t res_peers = 0;
+    uint64_t res_claims = 0;
+    std::thread worker;
+
+    IoWorker(std::string d, std::string k, std::string f, long p)
+        : dir(std::move(d)), key(std::move(k)), file(std::move(f)), pid(p)
+    {
+        worker = std::thread([this]()
+        {
+            for (;;)
+            {
+                double wall = 0.0;
+                uint64_t usage = 0, claim = 0;
+                bool sweep = false;
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [this]() { return stop || pending; });
+                    if (stop) break;
+                    wall = req_wall;
+                    usage = req_usage;
+                    claim = req_claim;
+                    sweep = req_sweep;
+                    pending = false;
+                }
+                uint32_t n = 0;
+                uint64_t claims = 0;
+                LLVramShareVK::runPublishAndScan(dir, key, file, pid, wall, usage, claim, sweep, n, claims);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    res_peers = n;
+                    res_claims = claims;
+                }
+            }
+        });
+    }
+
+    ~IoWorker()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv.notify_one();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+LLVramShareVK::LLVramShareVK() = default;
+LLVramShareVK::~LLVramShareVK() { stopIo(); }
+
+void LLVramShareVK::stopIo()
+{
+    mIo.reset();
+}
+
 void LLVramShareVK::init(const std::string& dir, const std::string& device_key, uint64_t heap_size, long pid)
 {
+    stopIo();
     mInit = true;
     mDir = dir;
     mKey = device_key;
@@ -989,38 +1060,38 @@ uint64_t LLVramShareVK::shareOf(uint64_t pool, uint32_t n, uint64_t others)
     return std::min(pool, std::max(fair, borrow));
 }
 
-void LLVramShareVK::publishAndScan(double wall, uint64_t usage, uint64_t claim)
+void LLVramShareVK::runPublishAndScan(const std::string& dir, const std::string& key, const std::string& file,
+                                      long pid, double wall, uint64_t usage, uint64_t claim, bool sweep,
+                                      uint32_t& out_peers, uint64_t& out_claims)
 {
     namespace fs = std::filesystem;
     std::error_code ec;
     // ---- publish (temp + rename: a reader never sees half a line) ----
-    if (!mFile.empty())
+    if (!file.empty())
     {
-        const std::string tmp = mFile + ".tmp";
+        const std::string tmp = file + ".tmp";
         {
             std::ofstream f(upath(tmp), std::ios::out | std::ios::trunc);
             if (f)
             {
                 char buf[160];
-                std::snprintf(buf, sizeof(buf), "%s %d %ld %llu %llu %llu end\n", kPeerMagic, kPeerVersion, mPid,
+                std::snprintf(buf, sizeof(buf), "%s %d %ld %llu %llu %llu end\n", kPeerMagic, kPeerVersion, pid,
                               (unsigned long long)usage, (unsigned long long)claim,
                               (unsigned long long)(wall * 1000.0));   // ms: integers only (locale-proof)
                 f << buf;
             }
         }
-        fs::rename(upath(tmp), upath(mFile), ec);   // (replaces the old file: POSIX and MSVC STL)
+        fs::rename(upath(tmp), upath(file), ec);   // (replaces the old file: POSIX and MSVC STL)
         if (ec) { std::error_code rec; fs::remove(upath(tmp), rec); }
     }
     // ---- scan the other viewers on this GPU ----
     uint32_t n = 0;
     uint64_t claims = 0;
-    if (!mDir.empty())
+    if (!dir.empty())
     {
-        const bool sweep = wall >= mNextSweep;
-        if (sweep) mNextSweep = wall + 30.0;
-        const std::string prefix = mKey + "-";
+        const std::string prefix = key + "-";
         std::error_code iec;
-        fs::directory_iterator it(upath(mDir), iec), end;
+        fs::directory_iterator it(upath(dir), iec), end;
         uint32_t seen = 0;
         for (; !iec && it != end && seen < 64; it.increment(iec), ++seen)
         {
@@ -1035,9 +1106,9 @@ void LLVramShareVK::publishAndScan(double wall, uint64_t usage, uint64_t claim)
             }
             char magic[32] = {}, tail[8] = {};
             int ver = 0;
-            long pid = 0;
+            long fpid = 0;
             unsigned long long u = 0, c = 0, t_ms = 0;
-            const bool ok = std::sscanf(line.c_str(), "%31s %d %ld %llu %llu %llu %7s", magic, &ver, &pid, &u, &c, &t_ms, tail) == 7
+            const bool ok = std::sscanf(line.c_str(), "%31s %d %ld %llu %llu %llu %7s", magic, &ver, &fpid, &u, &c, &t_ms, tail) == 7
                          && std::strcmp(magic, kPeerMagic) == 0 && ver == kPeerVersion && std::strcmp(tail, "end") == 0;
             const double age = ok ? std::fabs(wall - (double)t_ms / 1000.0) : 1.0e9;   // (clock stepped back: stale too)
             if (age > kPeerRemove)
@@ -1045,14 +1116,14 @@ void LLVramShareVK::publishAndScan(double wall, uint64_t usage, uint64_t claim)
                 if (sweep) { std::error_code rec; fs::remove(p, rec); }   // a crashed / killed viewer
                 continue;
             }
-            if (!ok || age > kPeerStale || pid == mPid) continue;
+            if (!ok || age > kPeerStale || fpid == pid) continue;
             if (name.compare(0, prefix.size(), prefix) != 0) continue;   // another GPU
             ++n;
             claims += std::max(u, c);
         }
     }
-    mPeers = n;
-    mPeerClaims = claims;
+    out_peers = n;
+    out_claims = claims;
 }
 
 uint64_t LLVramShareVK::update(const Input& in)
@@ -1084,10 +1155,24 @@ uint64_t LLVramShareVK::update(const Input& in)
             if (in.ownCeil) want = std::min(want, in.ownCeil);
             claim = std::max(claim, want);
         }
-        if (in.now >= mNextIo)
+        if (!mIo) mIo = std::make_unique<IoWorker>(mDir, mKey, mFile, mPid);
         {
-            mNextIo = in.now + kShareIoPeriod;
-            publishAndScan(wallSeconds(), in.usage, claim);
+            std::lock_guard<std::mutex> lk(mIo->mtx);
+            mPeers = mIo->res_peers;
+            mPeerClaims = mIo->res_claims;
+            if (in.now >= mNextIo)
+            {
+                mNextIo = in.now + kShareIoPeriod;
+                const double wall = wallSeconds();
+                const bool sweep = wall >= mNextSweep;
+                if (sweep) mNextSweep = wall + 30.0;
+                mIo->req_wall = wall;
+                mIo->req_usage = in.usage;
+                mIo->req_claim = claim;
+                mIo->req_sweep = sweep;
+                mIo->pending = true;
+                mIo->cv.notify_one();
+            }
         }
         if (mPeers)
         {
@@ -1123,10 +1208,27 @@ uint64_t LLVramShareVK::update(const Input& in)
 
 void LLVramShareVK::shutdown()
 {
+    stopIo();
     if (!mFile.empty())
     {
         std::error_code ec;
         std::filesystem::remove(upath(mFile), ec);
     }
-    *this = LLVramShareVK{};
+    mInit = false;
+    mDir.clear();
+    mKey.clear();
+    mFile.clear();
+    mPid = 0;
+    mHeap = 0;
+    mOsSm = 0.0;
+    mOsAt = 0.0;
+    mOsSnap = false;
+    mOsDropAt = 0.0;
+    mPeerSm = 0.0;
+    mPeerAt = 0.0;
+    mPeers = 0;
+    mPeerClaims = 0;
+    mNextIo = 0.0;
+    mNextSweep = 0.0;
+    mCap = 0;
 }

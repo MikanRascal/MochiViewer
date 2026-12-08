@@ -1170,13 +1170,15 @@ void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, u
             GpuPassScope scope(*this, cmd, onAsync?"c_rs_em_blocks":"g_rs_em_blocks");
             vkCmdDispatch(cmd, 1u, 1u, 1u);
         }
-        memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kRW, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kRW);
+        memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kRW,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                   kRW | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
         gpuSubMark(cmd,onAsync?"c_rs_em_blocks":"g_rs_em_blocks");
         ep.rtr3[2] = 2u;   // mode 2: the triangle records, one invocation per record (grid-stride)
         vkCmdPushConstants(cmd, mRtReflLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
         {
             GpuPassScope scope(*this, cmd, onAsync?"c_rs_em_records":"g_rs_em_records");
-            vkCmdDispatch(cmd, kRsEmCap / 64u, 1u, 1u);
+            vkCmdDispatchIndirect(cmd, mRegir.buffer, kRsEmCchRecArgsOffset);
         }
         memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kRW, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kRW);
         gpuSubMark(cmd,onAsync?"c_rs_em_records":"g_rs_em_records");
@@ -1191,7 +1193,10 @@ void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, u
             vkCmdPushConstants(cmd,mRtReflLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(ep),&ep);
             {
                 GpuPassScope scope(*this, cmd, marks[onAsync?1:0][i]);
-                vkCmdDispatch(cmd,groups[i],1u,1u);
+                if (i == 0u || i == 3u)
+                    vkCmdDispatchIndirect(cmd, mRegir.buffer, kRsEmCchPairArgsOffset);
+                else
+                    vkCmdDispatch(cmd, groups[i], 1u, 1u);
             }
             memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,kRW,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,kRW);
             gpuSubMark(cmd,marks[onAsync?1:0][i]);
@@ -2418,11 +2423,16 @@ bool LLCleanRendererVK::rtScratchLayout(VkDeviceSize giBytes, VkDeviceSize giKee
         VkMemScope memcat(VKMEM_DENOISE);
         VkDeviceContext::SoftAllocScope soft(mCtx);
         if (mRtScratchFixedMax) mRtScratchFixedTried = true;
+        // Only retain the old arena across createBuffer when RT-only growth can fall back to clamping rays;
+        // shrinking or layout changes release first (device is already idle above) to avoid a 2x VRAM spike.
+        const bool keepFallback = mRtScratch.buffer && total > mRtScratch.size
+                               && mRtScrGiBytes == giBytes && mRtScrGiKeep == giKeep
+                               && mPdnSelBytes == selBytes && mPdnVisBytes == visBytes;
+        if (mRtScratch.buffer && !keepFallback) { mCtx->destroyBuffer(mRtScratch); mRtScratch = GpuBuffer{}; }
         GpuBuffer next=mCtx->createBuffer(total,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
             |VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,true);
         if (next.buffer && !next.address) { mCtx->destroyBuffer(next); next = GpuBuffer{}; }
-        if (!next.buffer && mRtScratch.buffer && mRtScrGiBytes==giBytes && mRtScrGiKeep==giKeep
-            && mPdnSelBytes==selBytes && mPdnVisBytes==visBytes)
+        if (!next.buffer && keepFallback)
         {
             mRtRecRetryAt=pdnClock()+30.0;mRtRecWantedCap=mRtScrRayCap;
             LL_WARNS("Vulkan") << "RT shared arena: refused " << total << " bytes; clamp " << mRtRecCap

@@ -769,19 +769,17 @@ void LLCleanPartFogVK::classifyAll(const Frame& f, double now, float dt)
         const float maxScale = std::max(std::max(std::fabs(d->start_scale[0]), std::fabs(d->start_scale[1])),
                                         std::max(std::fabs(d->end_scale[0]), std::fabs(d->end_scale[1])));
         const float spd = std::max(std::fabs(d->speed_min), std::fabs(d->speed_max));
+        const float acc = std::sqrt(d->accel[0] * d->accel[0] + d->accel[1] * d->accel[1] + d->accel[2] * d->accel[2]);
+        const float spread = d->burst_radius + spd * d->part_age + 0.5f * acc * d->part_age * d->part_age
+                           + ((d->flags & LLPartData::LL_PART_WIND_MASK) ? d->part_age : 0.f);
         const uint32_t dst = d->blend_pair % LLCleanParticleStore::NUM_BLEND_FACTORS;
         uint8_t reason = R_NONE;
         if (d->hud) reason = R_HUD;
         else if (d->attachment && !s_att) reason = R_ATTACH;
         // (LL_PART_EMISSIVE_MASK is SL's "fullbright", not light: fog machines set it so the fog
-        //  shows at night -- the converted medium is lit properly instead. Additive blending and
-        //  real glow stay particles.)
-        // Additive ONE,ONE (sparks, fire cores) and real glow stay particles. SRC_ALPHA,ONE on a big,
-        // slow, long-lived system is a creator's "glowy fog": it converts (scored lower below).
-        else if (d->glow[0] > 0.02f || d->glow[1] > 0.02f
-                 || (dst == LLCleanParticleStore::BLEND_FACTOR_ONE
-                     && !(d->blend_pair / LLCleanParticleStore::NUM_BLEND_FACTORS == LLCleanParticleStore::BLEND_FACTOR_SOURCE_ALPHA
-                          && d->part_age >= 4.f && maxScale >= 1.f)))
+        //  shows at night; the converted medium is lit properly instead. Additive blending and
+        //  real glow stay particles: additive lamp halos/coronas must not become an occluding volume.)
+        else if (d->glow[0] > 0.02f || d->glow[1] > 0.02f || dst == LLCleanParticleStore::BLEND_FACTOR_ONE)
             reason = R_BLEND;
         else if (d->flags & (LLPartData::LL_PART_RIBBON_MASK | LLPartData::LL_PART_TARGET_POS_MASK
                              | LLPartData::LL_PART_TARGET_LINEAR_MASK | LLPartData::LL_PART_FOLLOW_VELOCITY_MASK
@@ -790,6 +788,9 @@ void LLCleanPartFogVK::classifyAll(const Frame& f, double now, float dt)
         else if (maxScale < 0.5f) reason = R_SMALL;
         else if (spd > 1.f) reason = R_FAST;
         else if (d->part_age < 1.f) reason = R_SHORT;
+        // Single-point stationary sprite stacks (lamp halos/coronas with zero volume spread) must
+        // stay billboards rather than stacking optical depth into an opaque blob at the emitter.
+        else if (spread < std::max(0.25f, 0.25f * maxScale)) reason = R_SMALL;
 
         // ---- texture stats (queued only for systems past the cheap tests) ----
         float softTex = 0.f;
@@ -837,13 +838,11 @@ void LLCleanPartFogVK::classifyAll(const Frame& f, double now, float dt)
             const float peakA = std::max(d->start_color[3], d->end_color[3]);
             const float cover = pfClamp01(peakA) * std::min(1.f, s.texA * 2.f);
             const float faint = 1.f - pfStep(0.35f, 0.8f, cover);
-            const float acc = std::sqrt(d->accel[0] * d->accel[0] + d->accel[1] * d->accel[1] + d->accel[2] * d->accel[2]);
             // (acceleration only counts past a strong push: rising smoke / settling fog is still fog)
             const float veff = std::max(spd, 0.25f * acc * d->part_age);
             const float slow = 1.f - pfStep(0.6f, 1.2f, veff);
             const float longLived = pfStep(0.9f, 2.f, d->part_age);
-            const float blendOK = d->blend_pair == LLCleanParticleStore::BLEND_PAIR_ALPHA ? 1.f
-                                : (dst == LLCleanParticleStore::BLEND_FACTOR_ONE ? 1.f : 0.f);   // (SRC_ALPHA,ONE glowy fog: gated above)
+            const float blendOK = d->blend_pair == LLCleanParticleStore::BLEND_PAIR_ALPHA ? 1.f : 0.f;
             const float alive = (float)d->burst_count * d->part_age / std::max(d->burst_rate, 1.f / 30.f);
             const float enough = pfStep(5.f, 20.f, alive);
             score = big * faint * slow * longLived * blendOK * softTex * enough;
@@ -887,7 +886,6 @@ void LLCleanPartFogVK::classifyAll(const Frame& f, double now, float dt)
         // ---- bounds: the particles' real extent (GPU readback) or a CPU estimate ----
         {
             const float age = std::max(d->part_age, 0.f);
-            const float acc = std::sqrt(d->accel[0] * d->accel[0] + d->accel[1] * d->accel[1] + d->accel[2] * d->accel[2]);
             float r = d->burst_radius + spd * age + 0.5f * acc * age * age
                     + ((d->flags & LLPartData::LL_PART_WIND_MASK) ? age : 0.f) + 0.5f * maxScale * (1.f + kSpread);
             const float roll = s.settleV * age * kRollGain;   // (settled fog rolls out this far)

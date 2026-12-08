@@ -127,9 +127,10 @@ bool matMayReflect(Material m)
 {
     if (((m.flags >> 8u) & 0xFFu) != 0u) return false;
     if ((m.flags & 64u) != 0u)
-        return m.metallic_factor > 0.05 || m.roughness_factor < 0.7 || (m.flags & 4u) != 0u;
-    return m.spec_color_gloss.a > 0.0 || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0)
-        || ((m.flags & 2u) != 0u && (m.flags & 128u) == 0u);
+        return m.metallic_factor > 0.5 || m.roughness_factor < 0.5 || (m.flags & 4u) != 0u;
+    const float maxSpec = max(m.spec_color_gloss.r, max(m.spec_color_gloss.g, m.spec_color_gloss.b));
+    return (m.spec_color_gloss.a > 0.0 && maxSpec > 0.14)
+        || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0);
 }
 bool drawMayReflect(uint instId)
 {

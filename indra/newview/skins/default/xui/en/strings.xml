@@ -7,8 +7,8 @@
 
 	<!-- Default Args - these arguments will be replaced in all strings -->
 	<string name="SECOND_LIFE">Second Life</string>
-    <string name="APP_NAME">Slipstream</string>
-	<string name="CAPITALIZED_APP_NAME">SLIPSTREAM</string>
+    <string name="APP_NAME">Mochi</string>
+	<string name="CAPITALIZED_APP_NAME">MOCHI</string>
 	<string name="SECOND_LIFE_GRID">Second Life Grid</string>
 	<string name="SUPPORT_SITE">Second Life Support Portal</string>
 
@@ -20,12 +20,11 @@
 
 	<!-- about dialog/support string-->
 	<string name="AboutHeader">
-Brought to you by Sky Line. Copyright (C) 2026 Bluefast Studios.
+Mochi Viewer by ReiWorks. Copyright (C) 2026 ReiWorks.
+Based on Slipstream Viewer (C) 2026 Bluefast Studios, Alchemy Viewer (C) 2013-2025 Alchemy Development Group, and the Second Life viewer (C) Linden Research, Inc.
 
 [CHANNEL] [VIEWER_VERSION_0].[VIEWER_VERSION_1].[VIEWER_VERSION_2].[VIEWER_VERSION_3] ([ADDRESS_SIZE]bit) ([ARCHITECTURE])
-[[VIEWER_RELEASE_NOTES_URL] [ReleaseNotes]]
-Source code: https://git.slipstreamviewer.org/sky_line/Slipstream
-Privacy: https://slipstreamviewer.org/privacy.html
+Upstream Slipstream source: https://git.slipstreamviewer.org/sky_line/Slipstream
 
 This software is not provided or supported by Linden Lab, the makers of Second Life.
 	</string>
@@ -465,7 +464,7 @@ http://secondlife.com/support for help fixing this problem.
 	<string name="PreparingShadersCount">Preparing shaders... [DONE] of [TOTAL]</string>
 	<string name="GraphicsRecovering">Graphics driver reset -- recovering...</string>
 	<string name="GraphicsRecoveringWait">Graphics driver reset. Recovering, please wait (this can take up to 30 seconds; you are still connected).</string>
-	<string name="GraphicsRecovered">Slipstream prevented a graphics crash: the graphics driver reset and the display was rebuilt. Scenery may take a moment to reload. Details: Help > Report Bug.</string>
+	<string name="GraphicsRecovered">Mochi prevented a graphics crash: the graphics driver reset and the display was rebuilt. Scenery may take a moment to reload.</string>
 	<string name="AvatarEditingAppearance">Editing appearance</string>
 	<string name="AvatarLoading">Loading</string>
 	<string name="AvatarAway">Away</string>
@@ -3203,8 +3202,7 @@ Do you wish to continue?
 	</string>
 	<string name="MBWarning">Warning</string>
 	<string name="MBNoAutoUpdate">
-		Automatic updating is not yet implemented for Linux.
-Please download the latest version from https://git.slipstreamviewer.org/sky_line/Slipstream/releases
+		Automatic updating is disabled in this build.
 	</string>
 	<string name="MBRegClassFailed">RegisterClass failed</string>
 	<string name="MBError">Error</string>
@@ -3229,12 +3227,12 @@ If you continue to receive this message, contact the [SUPPORT_SITE].
     <string name="MBOutOfMemoryErr">
         [APP_NAME]'s request for memory failed. Application can't proceed and will be closed.
 
-If your computer's RAM is low, quit any heavy applications before running Slipstream, allocate a page file or reduce graphical settings like draw distance.
+If your computer's RAM is low, quit any heavy applications before running [APP_NAME], allocate a page file or reduce graphical settings like draw distance.
     </string>
     <string name="MBMissingFile">
         [APP_NAME] couldn't access or find some of the files it needs and will be closed.
 
-Please reinstall viewer from https://git.slipstreamviewer.org/sky_line/Slipstream/releases and contact the Slipstream Viewer team if issue persists after reinstall.
+Please reinstall [APP_NAME] if the issue persists.
     </string>
 
     <!-- Avatar Shape Information -->
@@ -3848,7 +3846,7 @@ Please reinstall viewer from https://git.slipstreamviewer.org/sky_line/Slipstrea
 	  Failed to download update
 	</string>
 	<string name="UpdaterFailUpdateDescriptive">
-	  An error occurred while updating [APP_NAME]. Please download the latest version from https://git.slipstreamviewer.org/sky_line/Slipstream/releases
+	  An error occurred while updating [APP_NAME].
 	</string>
 	<string name="UpdaterFailInstallTitle">
 	  Failed to install update
@@ -5815,7 +5813,7 @@ Sections not recognised (skipped): [SECTIONS]</string>
   <string name="NewUIPinUpload">Upload</string>
   <string name="NewUIPinPath">Top bar</string>
   <!-- #703 the login card (ssnewuilogincard.cpp) -->
-  <string name="NewUILoginTitle">Slipstream</string>
+  <string name="NewUILoginTitle">Mochi</string>
   <string name="NewUILoginUsername">Username</string>
   <string name="NewUILoginPassword">Password</string>
   <string name="NewUILoginShow">Show</string>

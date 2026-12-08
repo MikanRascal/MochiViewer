@@ -334,6 +334,12 @@ public:
     // rigid attachments on head points (instance bit 18), keep each own rigged row's weight base
     // in its rig_cache state (RC_WBASE) for the rigged VS's head test.
     static constexpr uint32_t kCullHeadlessSelf = 2097152u;
+    // Main cull (pass 0) u_flags bit 22 (clean_cull.comp PROTECT_BAD_LOD): promote degenerate
+    // static LOD 1/2 slots (<= 16 triangles) when a higher resident LOD has >= 12x indices.
+    static constexpr uint32_t kCullProtectBadLod = 4194304u;
+    // u_flags bit 23 (clean_cull.comp SMALL_ATTACH_CULL): screen-pixel cull for tiny non-self
+    // worn rigid attachments and distant sub-pixel static clutter.
+    static constexpr uint32_t kCullSmallAttach = 8388608u;
     // The live orthographic view (LLVKWorldFrame::ortho_view; ported from GunMetal-DX, squeedledorf,
     // LGPL 2.1, v0.3.0 cf5f1f4): the orthographic cull / LOD (clean_cull.comp CULL_ORTHO =
     // kCullOrtho: px per metre at every depth, every LOD at its finest) in the main view; the
@@ -1994,6 +2000,10 @@ public:
         // #1517 Reflex: the frame's id on EVERY submission of the frame, both queues and the #697 empty one
         // (VkLatencySubmissionPresentIdNV; 0: untagged -- LLVKFrameGen::latencySubmitId).
         uint64_t latencyPresentId = 0;
+        // RmlUi surface completion timeline semaphore folded into the final graphics submit
+        // to avoid a separate standalone vkQueueSubmit2 per frame.
+        VkSemaphore surfaceCompletion = VK_NULL_HANDLE;
+        uint64_t surfaceSerial = 0;
     };
     bool asyncAvailable() const { return mAsyncAvail; }
     void asyncBeginFrame(VkCommandBuffer cmd);
@@ -5571,6 +5581,8 @@ private:
     static constexpr VkDeviceSize kRsEmCchFrameBytes = 48u * 8u;
     static constexpr VkDeviceSize kRsEmCchStatOffset = kRsEmXOffset + 20u * 8u;     // (EM_CCH_STAT: 4 x 8 B)
     static constexpr VkDeviceSize kRsEmCchArgsOffset = kRsEmXOffset + 18u * 8u;     // (mode 7's indirect dispatch)
+    static constexpr VkDeviceSize kRsEmCchRecArgsOffset = kRsEmXOffset + 24u * 8u;  // (mode 2 indirect dispatch)
+    static constexpr VkDeviceSize kRsEmCchPairArgsOffset = kRsEmXOffset + 26u * 8u; // (modes 3/6 indirect dispatch)
     static constexpr VkDeviceSize kRsEmCchClusterOffset = kRsEmXOffset + 41u * 8u;  // (#1009 EM_CCH_CLUSTER + the skip
                                                                                     //  diagnostic [42..44] + EM_CCH_OUT [45]: 40 B, stats)
     static constexpr VkDeviceSize kRsEmFwdOffset = kRsEmXOffset + 64u * 8u;
@@ -5594,7 +5606,7 @@ private:
     // (LVC stage 3, RenderVKShadowReachMap: clean_regir.glsl LVC_HDR_BASE .. LVC_END) the reach maps after the statistics:
     // a 16 x 8 B header, 256 slots x 32 B, 256 light words x 8 B, 131072 instance records x 32 B, 2 builds' raw texels
     // (6144 x 4 B each), 256 maps x 6144 half floats = 7.05 MiB, fixed; zeroed once when the maps come on
-    static constexpr uint32_t kLvcSlots = 256u, kLvcInstCap = 131072u, kLvcTexels = 6144u, kLvcBuildMax = 8u;
+    static constexpr uint32_t kLvcSlots = 256u, kLvcInstCap = 131072u, kLvcTexels = 6144u, kLvcBuildMax = 4u;
     static constexpr VkDeviceSize kRegirLvcMapOffset = kRegirLvcOffset + kRegirLvcBytes;   // (= LVC_HDR_BASE x 8 + header)
     static constexpr VkDeviceSize kRegirLvcMapBytes
         = (VkDeviceSize)(16u + kLvcSlots * 4u + 256u + kLvcInstCap * 4u + kLvcBuildMax * kLvcTexels / 2u
@@ -7419,6 +7431,7 @@ private:
     uint32_t    mPartMax = 0;            // pool size (particles)
     uint32_t    mPartEmitN = 0;          // emitter slots streamed this frame
     uint32_t    mPartCap = 0;            // live cap this frame (RenderMaxPartCount; 0 = off)
+    uint32_t    mPartEmptyStreak = 0;    // consecutive frames with 0 live particles and 0 emitters
     // Particle compute push (clean_particle_compute_common.glsl PartPush).
     struct PartCompPush { float dt; uint32_t frame, maxp, nbuckets; float shift[4]; float cam[4]; uint32_t ctl[4];
                           uint32_t cull[4]; };   // x: list bits (CULL_MIRROR 1, cascade c 2 << c), y: sort length
@@ -7886,6 +7899,7 @@ private:
     struct FgSelection;
     FgSelection* mFgSelection = nullptr;
     void destroyFrameGenSelection();
+    void retireIdleFrameGenSelection();
     uint32_t pushSelectionView(VkCommandBuffer cmd, VkPipelineLayout layout, const VKDrawPush& push);
     VkDeviceAddress selectionGuideAddress() const;
     // hdr-late: allow the admitted selection target format, specialized by each selection builder
@@ -8163,6 +8177,9 @@ private:
     // Alpha-blend depth pass (RenderVKAlphaDepthPrepass): near-opaque blend texels
     // write depth at the end of pass 1. [0] static (mVbo), [1] rigged (mSkinVbo).
     VkPipeline       mPreBlendPipe[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    // Depth-only twin of mPreBlendPipe (0 color attachments) for overlapping g_av_alpha_depth
+    // with async deferred lighting while sceneHdr/mGlowTarget are in GENERAL.
+    VkPipeline       mAvPreBlendPipe[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     // RenderVKBlendOpaqueGBuffer (mBlendGbufNow): the same lists draw in the DEPTH PRE-PASS
     // instead, through the blend flavour of the attachment variant in force (depth + normal /
     // + motion / motion only: clean_prepass_normal.frag / clean_prepass_motion.frag
@@ -8694,6 +8711,8 @@ private:
     // mCpuMaterials, so comparing a fresh raw fill against the mutated copy was always
     // unequal -> every-frame full rebuild. Compare raw-to-raw against this instead.
     std::vector<uint8_t> mPrevRawMaterials;
+    // Last resolved material bytes uploaded to mMaterialSSBO for dirty-span streamRuns diffing.
+    std::vector<uint8_t> mPrevUploadedMaterials;
     // Cached RESOLVED material bytes (bindless indices rewritten by
     // uploadRealMaterialTextures). fillFromCleanStores overwrites mCpuMaterials with
     // RAW bytes every frame; on frames where the raw UUIDs didn't change we restore
@@ -8746,7 +8765,7 @@ private:
     bool mTexMatPending = false;
     // VRAM pressure stopgap (see uploadRealMaterialTextures): pressure mode pauses
     // non-priority texture uploads and evicts LRU unreferenced slots.
-    void measureTexVram();
+    void measureTexVram(const VkDeviceContext::MemStats* ms_in = nullptr);
     bool     mTexPressure = false;
     // TEXTURE STEP (#282): ONE owner (texStepTick) sets the texture pool's reduction from
     // the residency lap's per-step sums, whether the trigger is the texture budget

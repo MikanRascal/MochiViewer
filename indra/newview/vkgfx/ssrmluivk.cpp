@@ -19,6 +19,7 @@
 #include <png.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -245,6 +246,8 @@ struct SSRmlUiVK::State
     CpuCalls cpuCalls;
 
     std::array<Geometry, kGeometry>                      geometry{};
+    std::array<uint16_t, kDraws>                         retainedGeom{};
+    uint32_t                                             retainedGeomCount = 0;
     std::array<Hole, kHoles>                             holes{};
     std::array<Texture, kTextures>                       textures{};
     std::array<Filter, kFilters>                         filters{};
@@ -257,7 +260,7 @@ struct SSRmlUiVK::State
     std::array<uint64_t, kDraws>                         drawTextures{};
     std::array<VkDrawIndexedIndirectCommand, kDraws>     draws{};
     std::array<Action, kActions>                         actions{};
-    std::array<std::array<uint8_t, kTextures>, kActions> actionSamples{};
+    std::array<std::array<uint64_t, 2>, kActions>        actionSamples{};
     std::array<uint8_t, kActions>                        actionMasks{};
     std::array<ListBuffer, 4>                            lists{};
     std::array<Snapshot, 4>                              snapshots{};
@@ -1713,6 +1716,7 @@ void SSRmlUiVK::hide() noexcept
         g.retained = false;
         g.use      = m->serial;
     }
+    m->retainedGeomCount = 0;
     for (auto& t : m->textures)
     {
         t.live     = false;
@@ -1756,12 +1760,18 @@ try
     // The current CPU display list owns its resources independently of RmlUi's
     // handles. A temporary released immediately after RenderGeometry must still
     // survive its first submission and every unchanged replay.
-    for (auto& g : m->geometry)
+    // Only reset geometries actually retained by the previous display list instead of
+    // scanning all kGeometry (32768) slots on every UI update.
+    for (uint32_t i = 0; i < m->retainedGeomCount; ++i)
+    {
+        auto& g = m->geometry[m->retainedGeom[i]];
         if (g.retained)
         {
             g.retained = false;
             g.use      = (std::max)(g.use, m->serial);
         }
+    }
+    m->retainedGeomCount = 0;
     for (auto& t : m->textures)
         if (t.retained)
         {
@@ -1822,7 +1832,7 @@ bool SSRmlUiVK::end() noexcept
     bool maskRead = false;
     for (uint32_t i = 0; i < m->actionCount; ++i)
     {
-        m->actionSamples[i].fill(0);
+        m->actionSamples[i] = { 0, 0 };
         m->actionMasks[i]  = 0;
         const auto& action = m->actions[i];
         if (action.kind == State::Kind::Draw || action.kind == State::Kind::Mask)
@@ -1830,7 +1840,14 @@ bool SSRmlUiVK::end() noexcept
             {
                 const auto& record = m->records[j];
                 if (auto* geometry = m->geom(record.reserved))
-                    geometry->retained = true;
+                {
+                    if (!geometry->retained)
+                    {
+                        geometry->retained = true;
+                        if (m->retainedGeomCount < kDraws)
+                            m->retainedGeom[m->retainedGeomCount++] = uint16_t(geometry - m->geometry.data());
+                    }
+                }
                 if (record.textures[2])
                     m->shaders[record.textures[2] - 1].retained = true;
                 auto* texture = m->tex(m->drawTextures[j]);
@@ -1846,7 +1863,8 @@ bool SSRmlUiVK::end() noexcept
                         return false;
                     }
                 }
-                m->actionSamples[i][handleSlot(m->drawTextures[j])] = 1;
+                const uint32_t texSlot = handleSlot(m->drawTextures[j]);
+                m->actionSamples[i][texSlot >> 6] |= 1ull << (texSlot & 63u);
                 texture->retained = true;
                 const uint32_t mask = record.textures[3] & 3u;
                 if (mask)
@@ -2741,7 +2759,7 @@ try
         // A later z slot of the same frame: only its actions, with segment 0's frame state.
         if (segment >= m->segmentCount || !m->visible)
             return true; // nothing captured there
-        if (m->frameSegmentSerial != surface.frameSerial || !m->frameSet || !m->frameTimers || m->failed)
+        if (m->frameSegmentSerial != surface.frameSerial || !m->frameSet || m->failed)
             return m->recordFail(__LINE__, "the frame's first segment was not recorded");
     }
     else
@@ -2807,25 +2825,26 @@ try
     m->frameSegmentSerial = surface.frameSerial;
     list.use        = m->serial;
     m->activeTimers = nullptr;
-    for (auto& t : m->timers)
-        if (t.use <= m->completed)
-        {
-            if (!t.pool)
+    if (LLVKHitch::state().ui_detail)
+    {
+        for (auto& t : m->timers)
+            if (t.use <= m->completed)
             {
-                VkQueryPoolCreateInfo ci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-                ci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-                ci.queryCount = kActions * 4u;
-                if (vkCreateQueryPool(m->ctx.device(), &ci, nullptr, &t.pool) != VK_SUCCESS)
-                    break;
+                if (!t.pool)
+                {
+                    VkQueryPoolCreateInfo ci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+                    ci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+                    ci.queryCount = kActions * 4u;
+                    if (vkCreateQueryPool(m->ctx.device(), &ci, nullptr, &t.pool) != VK_SUCCESS)
+                        break;
+                }
+                t.count         = 0;
+                t.use           = m->serial;
+                m->activeTimers = &t;
+                vkCmdResetQueryPool(surface.cmd, t.pool, 0, kActions * 4u);
+                break;
             }
-            t.count         = 0;
-            t.use           = m->serial;
-            m->activeTimers = &t;
-            vkCmdResetQueryPool(surface.cmd, t.pool, 0, kActions * 4u);
-            break;
-        }
-    if (!m->activeTimers)
-        return m->recordFail(__LINE__, "no timestamp pool");
+    }
     m->frameTimers = m->activeTimers;
     m->upload(surface.cmd);
     // #703 the frame's one blur of the world, when a glass surface is in the list (any segment).
@@ -2984,14 +3003,19 @@ try
                     beginBase(); // (its clear pass first: no pass is recorded inside another's timer)
                 // All resources sampled in the batch are made readable before
                 // entering dynamic rendering; an attachment is never self-sampled.
-                for (uint32_t t = 0; t < kTextures; ++t)
-                    if (m->actionSamples[i][t])
+                for (uint32_t w = 0; w < 2; ++w)
+                {
+                    uint64_t bits = m->actionSamples[i][w];
+                    while (bits)
                     {
+                        const uint32_t t = (w << 6) + uint32_t(std::countr_zero(bits));
+                        bits &= bits - 1;
                         auto& texture = m->textures[t];
                         if (&texture == destination)
                             return m->recordFail(__LINE__, "a draw samples its own target");
                         m->sample(cmd, texture);
                     }
+                }
                 for (uint32_t maskIndex = 0; maskIndex < 2; ++maskIndex)
                     if (m->actionMasks[i] & (1u << maskIndex))
                     {

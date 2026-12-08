@@ -12,7 +12,7 @@ inline const char* settingsDestination(std::string_view name)
     if (name == "stats") return "perf:Frame pacing";
     if (name == "scene_load_stats") return "perf:Streaming / loading";
     if (name == "lagmeter") return "perf:Lag diagnostics";
-    if (name == "about" || name == "sl_about") return "area:About Slipstream";
+    if (name == "about" || name == "sl_about") return "area:About Mochi";
     if (name == "settings_debug") return "area:Debug settings";
     if (name == "report_bug") return "group:Report a problem|Report a problem";
     if (name == "sl_telemetry") return "group:Report a problem|Usage statistics";
