@@ -461,26 +461,6 @@ void bsSampleProbesDual(vec3 P, vec3 au, vec3 ad, inout vec3 Eu, inout vec3 Ed)
     Ed = lgFinite(isD, LG_PROBE);
 }
 
-// Single-cell GI radiance cache read for the temporally jittered volume (max 2 hash probes with
-// level+1 fallback instead of 8-16 trilinear probes per bucket across 344k mid-air cells).
-vec3 bsGiCacheRead(vec3 P, uint bucket, int level, float edge, out float wf)
-{
-    wf = 0.0;
-    vec3 E;
-    bool sp;
-    if (giCacheReadCell(giCacheFind(giCellKeyQ(ivec3(floor(P / edge)), level, bucket)), false, E, sp))
-    {
-        wf = 1.0;
-        return E;
-    }
-    if (level < 7 && giCacheReadCell(giCacheFind(giCellKeyQ(ivec3(floor(P / (edge * 2.0))), level + 1, bucket)), false, E, sp))
-    {
-        wf = 1.0;
-        return E;
-    }
-    return vec3(0.0);
-}
-
 // Prepare ambient irradiance (+Z, -Z) from probes and GI cache, deferring optional sky occlusion
 // ray to main()'s unified ray-query loop so BsVolumeRt keeps a single ray-query traversal site.
 void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 Ed,
@@ -496,12 +476,6 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
     Eu = au; Ed = ad;
     if ((bs.flags.y & BSF_PROBES) != 0u)
         bsSampleProbesDual(P, au, ad, Eu, Ed);
-    if (atmosClassic())
-    {
-        // Volume SH stores linear HDR alongside bsLocal; convert classic sRGB ambient once here.
-        Eu = atmosSrgbToLinear(Eu * 0.9);
-        Ed = atmosSrgbToLinear(Ed * 0.9);
-    }
     giOn = false;
     EgU = vec3(0.0); EgD = vec3(0.0);
     wfU = 0.0; wfD = 0.0;
@@ -515,20 +489,33 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
         giOn = true;
         floorA = clamp(gi.prm.y, 0.0, 1.0);
         const float giScale = max(gi.prm.x, 0.0);
-        float edge;
-        const int level = giCellLevel(P, linfo.cam_pos.xyz, edge);
-        // Bucket ids: 0 (+X), 1 (-X), 2 (+Y), 3 (-Y), 4 (+Z), 5 (-Z).
-        EgU = max(bsGiCacheRead(P, 4u, level, edge, wfU), vec3(0.0)) * giScale;
-        EgD = max(bsGiCacheRead(P, 5u, level, edge, wfD), vec3(0.0)) * giScale;
+        bool inSph;
+        EgU = max(giCacheForward(P, vec3(0.0, 0.0, 1.0), linfo.cam_pos.xyz, wfU, inSph), vec3(0.0)) * giScale;
+        EgD = max(giCacheForward(P, vec3(0.0, 0.0, -1.0), linfo.cam_pos.xyz, wfD, inSph), vec3(0.0)) * giScale;
+        // Vertical surfaces (walls, avatars, hair) populate +-X / +-Y cache buckets rather than +-Z.
+        // When either vertical bucket has low coverage, sample one stratified horizontal bucket to fill
+        // the missing share before falling back to sky-occluded ambient.
         if (wfU < 0.5 || wfD < 0.5)
         {
-            const uint hb = (nh.y + (accum ? frame : 0u)) & 3u;
+            const uint hi = (nh.y + (accum ? frame : 0u)) & 3u;
+            const vec3 Nh = hi == 0u ? vec3(1.0, 0.0, 0.0) : hi == 1u ? vec3(-1.0, 0.0, 0.0)
+                          : hi == 2u ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
             float wfH;
-            vec3 Eh = max(bsGiCacheRead(P, hb, level, edge, wfH), vec3(0.0)) * giScale;
+            vec3 Eh = max(giCacheForward(P, Nh, linfo.cam_pos.xyz, wfH, inSph), vec3(0.0)) * giScale;
             if (wfH > 0.0)
             {
-                if (wfU < 0.5) { EgU = Eh; wfU = wfH; }
-                if (wfD < 0.5) { EgD = Eh; wfD = wfH; }
+                if (wfU < 0.5)
+                {
+                    const float wNew = clamp(wfU + (1.0 - wfU) * wfH, 0.0, 1.0);
+                    EgU = (EgU * wfU + Eh * ((1.0 - wfU) * wfH)) / max(wNew, 1e-4);
+                    wfU = wNew;
+                }
+                if (wfD < 0.5)
+                {
+                    const float wNew = clamp(wfD + (1.0 - wfD) * wfH, 0.0, 1.0);
+                    EgD = (EgD * wfD + Eh * ((1.0 - wfD) * wfH)) / max(wNew, 1e-4);
+                    wfD = wNew;
+                }
             }
         }
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
@@ -544,6 +531,11 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
             wantSkyRay = true;
         }
 #endif
+        if (atmosClassic())
+        {
+            EgU = atmosLinearToSrgb(EgU);
+            EgD = atmosLinearToSrgb(EgD);
+        }
     }
 }
 
@@ -634,7 +626,7 @@ void main()
     // SUN / MOON (uniform sunlit term directly: no unused atmosScatterHaze per cell)
     const vec3 L = atmosLightDir();
     vec3 sunlit = ssr.atmos_k[5].rgb;
-    if (atmosClassic()) sunlit = atmosSrgbToLinear(sunlit * (1.35 * 0.7));
+    if (atmosClassic()) sunlit *= 1.35;
     float vis = 1.0;
     vec3 tint = vec3(1.0);
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
@@ -661,18 +653,17 @@ void main()
     bsAmbientPrep(P, nh, frame, accum, Eu, Ed, giOn, EgU, EgD, wfU, wfD, floorA, wantSkyRay, skyDir);
 
     // Unified single ray-query loop for sun, picked local light, and sky occlusion (1 traversal
-    // site instead of 4 inlined ray queries). Sun runs first so sunlit outdoor cells skip the sky ray.
+    // site instead of 4 inlined ray queries). Always trace the sky occlusion ray on cache misses
+    // so moving hair/translucency never snaps to unoccluded outdoor sky ambient.
     float localVis = 1.0;
-    float occSkyU = wfU > 0.0 ? floorA : 1.0;
-    float occSkyD = wfD > 0.0 ? floorA : 1.0;
-    bool skyTraced = false;
+    float occSky = 1.0;
     if (needSunRay || needLocalRay || wantSkyRay)
     {
         for (uint pass = 0u; pass < 3u; ++pass)
         {
             const bool runPass = (pass == 0u) ? needSunRay
                                : (pass == 1u) ? needLocalRay
-                               : (wantSkyRay && !(needSunRay && vis > 0.5));
+                               : wantSkyRay;
             if (!runPass) continue;
             const vec3 rdir = (pass == 0u) ? L : (pass == 1u) ? localDir : skyDir;
             const float rtmax = (pass == 0u) ? ssr.shadow_clip.w
@@ -683,7 +674,7 @@ void main()
             const float hitVis = traceShadowRayOpaque(P, rdir, 0.0, rtmax, rmask);
             if (pass == 0u) vis = mix(hitVis, 1.0, sunFade) * sunCloud;
             else if (pass == 1u) localVis = hitVis;
-            else { occSkyU = hitVis; skyTraced = true; }
+            else occSky = hitVis;
         }
     }
     if (needLocalRay && localVis < 1.0)
@@ -693,16 +684,8 @@ void main()
     }
     if (giOn)
     {
-        if (skyTraced)
-            occSkyD = wfD > 0.0 ? min(occSkyU * 0.25, floorA) : occSkyU * 0.5;
-        else if (wantSkyRay)
-        {
-            // Direct open sunlight reached P: treat upper hemisphere as open sky without extra ray.
-            occSkyU = 1.0;
-            occSkyD = wfD > 0.0 ? min(0.25, floorA) : 0.5;
-        }
-        Eu = max(mix(Eu * occSkyU, EgU, wfU), Eu * floorA);
-        Ed = max(mix(Ed * occSkyD, EgD, wfD), Ed * floorA);
+        Eu = max(mix(Eu * occSky, EgU, wfU), Eu * floorA);
+        Ed = max(mix(Ed * occSky, EgD, wfD), Ed * floorA);
     }
 #else
     if ((bs.flags.y & BSF_LOCAL) != 0u)
@@ -713,10 +696,8 @@ void main()
     bsAmbientPrep(P, nh, frame, accum, Eu, Ed, giOn, EgU, EgD, wfU, wfD, floorA);
     if (giOn)
     {
-        const float occSkyU = wfU > 0.0 ? floorA : 1.0;
-        const float occSkyD = wfD > 0.0 ? floorA : 1.0;
-        Eu = max(mix(Eu * occSkyU, EgU, wfU), Eu * floorA);
-        Ed = max(mix(Ed * occSkyD, EgD, wfD), Ed * floorA);
+        Eu = max(mix(Eu, EgU, wfU), Eu * floorA);
+        Ed = max(mix(Ed, EgD, wfD), Ed * floorA);
     }
 #endif
     vec4 sun = vec4(sunlit * tint * vis, vis);
