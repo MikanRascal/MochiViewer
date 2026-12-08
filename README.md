@@ -9,7 +9,8 @@ GPU/CPU frame-time optimization, native Windows x64 builds, and crowded-scene pe
 
 > This software is not provided or supported by Linden Lab, the makers of Second Life.
 
-> **Status:** beta. Windows x64 and Linux x86_64. Report issues on the
+> **Status:** beta. Windows x64 and Linux x86_64. See [CHANGELOG.md](CHANGELOG.md) for measured
+> Vulkan performance changes and bug fixes, and report issues on the
 > [GitHub issue tracker](https://github.com/MikanRascal/MochiViewer/issues).
 
 ## Render Engine

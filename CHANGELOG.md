@@ -1,0 +1,51 @@
+# Mochi Viewer Changelog
+
+## v1.7.0-mochi.1 (2026-12-09)
+
+Forked from Slipstream Viewer `1.7.0` (`8fbad18ce7`). Scope: 150+ files changed across the Vulkan C++ backend, GLSL compute/raster shaders, native Windows x64 build pipeline, and Mochi/ReiWorks branding.
+
+All GPU and CPU numbers below were measured on an NVIDIA GeForce RTX 4080 Laptop GPU (12 GB VRAM, Vulkan 1.4.351) + Intel Core i9-13900HX at `1920x1057` output (`1280x705` DLSS Quality internal render resolution) in crowded Second Life plazas (49-68 avatars, 61k+ instances, 135+ lights).
+
+### Measured Performance Impact Summary
+
+| Area | Primary Changes | Measured Delta |
+| :--- | :--- | :--- |
+| **Split Transparency Volume** (Wave 14) | `clean_bs_volume.frag`, `llcleanblendsplitvk.cpp` reduced per-cell probe/lighting work | `g_bs_volume`: `1.92 -> 0.33 ms` (`-1.59 ms`, `5.8x` faster) |
+| **GI Ray Walk & Cache** (Wave 15) | `clean_vis_walk.glsl`, `clean_gi_common.glsl`, `llcleangivk.cpp` 524k radiance cache + trimmed walk | `c_gi_walk`: `1.83 -> 0.77 ms` (`-1.06 ms`, `2.4x` faster); `c_gi_trace`: `1.71 -> 1.40 ms`; GI cache `table full` drops: `7,382 -> 0`; `q_gi_lag`: `4.23 -> 3.50 ms` |
+| **RT Build & Main-Thread CPU** (Waves 9-15) | Probe recapture throttling, texture residency lap time-slicing, incremental material/UV SSBO streaming, self-heal `memcmp` gate, ClusterLOD off | `q_rt_build`: `5.28 -> 1.57 ms`; CPU frame time: `22.9-28.9 -> 15.2-16.8 ms` |
+| **Async Overlap & MBOIT** (Wave 16) | `g_av_alpha_depth` overlapped into async lighting wait (`mAvPreBlendPipe`), half-res MBOIT early-Z depth prepass (`clean_mb_mom_depth.frag`, 0.9 MB) + single-layer cutoff fast path | `before_g_defer_base` stall: `3.75 -> 3.06 ms` (`-0.69 ms`); `q_defer_light_a`: `2.87 -> 2.40 ms` (`-0.47 ms`); `g_p2_mb_cutoff_post`: `0.058 -> 0.030 ms` (`2x` faster) |
+| **GPU Pre-Skinning & Rigged Raster** (Wave 17) | `clean_preskin.comp` `local_size_x` `64 -> 256`, subgroup box reduction, zero-weight bone skip, single octahedral encode; `clean_draw_rigged.vert` `f8=4` collapse, held-cache prev-pos skip, slim MBOIT/motion/normal variants (`-DCLEAN_NO_WEATHER`) | `c_preskin`: `2.19 -> 1.61 ms` (`-0.59 ms` raw, `-36%` per avatar at 68 vs 59 avatars); `g_pre_rigged`: `-20%` per avatar; `g_gbuf_rigged`: `1.52 -> 1.28 ms` (`-27%` per avatar); `compute` phase: `3.22 -> 2.49-2.82 ms` |
+| **Raster-Only & Submit Overhead** (Wave 4) | Removed phantom motion-vector redraws when TAA/upscaler/RT are off, fixed async deferred lighting gate (`p1aEarly`), merged RmlUi semaphore into main `vkQueueSubmit2`, empty-skip gates for particle compute/bitonic sort and empty avatar alpha depth | `1.5-3.5 ms` GPU saved on raster-only configs; `1.0-3.0 ms` async lighting bubble recovered; 1 fewer standalone Windows WDDM `vkQueueSubmit2` per frame |
+
+### Major Engineering Changes
+
+#### 1. Vulkan GPU Pipeline & Shader Optimizations (Waves 1-17)
+- **Pre-skinning & rigged geometry:**
+  - `clean_preskin.comp`: raised `local_size_x` from `64` to `256`, added subgroup AABB reduction, skipped zero-weight bone fetches, removed duplicate octahedral normal encoding, and added zero-copy history normal/tangent passthrough.
+  - `clean_draw_rigged.vert` & `llcleanrenderervk.cpp`: added `f8=4` (`VSI_BLEND_OPAQUE_SKIP`) vertex-stage collapse for rigged alpha lists in `g_pre_rigged`, `g_gbuf_rigged`, and `g_term_tri`; skipped `prev_skinned[]` loads/unpacks on held skin-cache avatars; stripped dead normal/tangent math from `kWorldRiggedVertMotionSpv`.
+  - `llcleanalphamboitvk.cpp` & `llcleanblendsplitvk.cpp`: switched rigged MBOIT moments to slim `kWorldRiggedVertMbMomentsSpv` and rigged MBOIT/split shade to `kWorldRiggedVertNormalSpv` with `-DCLEAN_NO_WEATHER` (eliminates per-vertex `cel_skin_meta` and bind-pose weather loads).
+- **MBOIT transparency & async compute overlap:**
+  - Added half-resolution conservative depth prepass (`clean_mb_mom_depth.frag`) with hardware `early_fragment_tests` and reversed-Z depth test on `P_MOMENTS` / `P_MOMENTS_RIG`, plus single-layer fast paths in `clean_mb_cutoff.frag` and `clean_mb_cutoff_half.frag`.
+  - Added depth-only `mAvPreBlendPipe[2]` so `mDepth -> mAvDepth` copies before `DEPTH_READ_ONLY` and `g_av_alpha_depth` overlaps with async deferred lighting inside `g_gi_fork`.
+- **Deferred lighting, denoiser, GI, ReGIR, and volumetric fog:**
+  - Register-pressure and occupancy reductions across `clean_deferred_light.comp`, `clean_dn_atrous.comp`, `clean_dn_temporal.comp`, `clean_vol_light.comp` (single unified ray-query loop and single `localLightsInscatter` call site), `clean_regir_build.comp`, `clean_alpha_sort.comp`, `clean_alpha_sort_large.comp`, `clean_ao.comp`, `clean_weather_accum.comp`, and `clean_weather_shelter.comp`.
+  - Expanded GI world radiance cache capacity (`llcleangivk.cpp`) to eliminate cache table overflow in dense plazas.
+- **Hostile-UGC protections:**
+  - `llmeshrepository.cpp` & `llcleanmeshasset.cpp`: `RenderVKProtectBadMeshLODs` plus async `meshopt` locked-border index-only LOD synthesis for high-poly static meshes with zeroed-out `LOD 1`/`LOD 2` cliffs.
+  - `clean_cull.comp` & `llcleanrtvk.cpp`: GPU projected-pixel culling for sub-pixel clutter and non-self micro-accessories, plus RT TLAS exclusion for tiny distant attachments while preserving own avatar and close-up views.
+- **CPU frame-pacing & VRAM management:**
+  - Incremental dirty-run streaming for material and material-UV SSBOs (`mPrevUploadedMaterials`, `mPrevMatUV`).
+  - `LLCleanInstanceStore::copyDirtyVK`: `memcmp` gate on rolling self-heal slices so unchanged rows skip PCIe staging and prev-instance copies.
+  - Throttled reflection probe recapture cadence, time-sliced texture residency laps (`llvktextureprepservice.cpp`), and tuned VRAM budget ladder thresholds (`llvrambudgetvk.cpp`).
+
+#### 2. Bug Fixes (Teleport, Rendering, Stability)
+- **Teleport parcel EEP race (`llenvironment.cpp`):** `LLEnvironment::onParcelChange()` now defers onto `LLViewerRegion::setCapabilitiesReceivedCallback` when capabilities have not arrived yet (matching `onRegionChange()`), and both callbacks verify `gAgent.getRegion() == regionp`. Prevents parcel environment settings from being silently dropped on region teleport (which left destination snow/fog lit by the wrong region sky).
+- **Teleport glTF PBR material fetch failures (`llgltfmateriallist.cpp`, `llgltfmateriallist.h`, `llfetchedgltfmaterial.h`):** Transient `AT_MATERIAL` fetch failures during teleport handoffs now execute up to 2 bounded retries (2 s, 6 s) gated on `capabilitiesReceived()` and live object references while keeping `mFetching` and completion callbacks active, instead of permanently caching an opaque single-sided default material until relog.
+- **Fresh material/UV SSBO rebuild reset (`llcleanrenderervk.cpp`):** `buildBuffers()` clears `mPrevUploadedMaterials` and `mPrevMatUV` and sets `mMatUVDirty = true` on non-copy fresh buffer allocations so incremental streaming cannot skip rows in a new device-local buffer.
+- **Particle fog additive sprite exclusion (`llcleanpartfogvk.cpp`):** Excluded `VK_BLEND_FACTOR_ONE` additive emissive sprites from volumetric particle-fog brick conversion.
+- **Static ClusterLOD stability & defaults (`clean_cluster_draw.task`, `settings.xml`):** Fixed static ClusterLOD alpha routing and kept `RenderVKClusterLOD` / `RenderVKClusterStatic` disabled by default after benchmarking showed `+3.0-5.4 ms` GPU, `+2.0 GB` VRAM, and static BLAS `VK_ERROR_DEVICE_LOST` faults under dense SL avatar crowds.
+
+#### 3. Native Windows Build & Branding
+- Added `scripts/winbuild.ps1` and the `windows-native` preset in `indra/CMakePresets.json` (`clang-cl` + `lld-link` + Ninja + Vulkan SDK, no WSL2 required).
+- Rebranded application metadata, data directories (`%APPDATA%\MochiViewer`, `%LOCALAPPDATA%\MochiViewer`), installer manifests, and vector/raster icon assets to **Mochi Viewer** (**ReiWorks**), preserving upstream LGPL 2.1 copyright and attribution notices.
+- Fixed `indra/newview/CMakeLists.txt` `OBJECT_DEPENDS` on `viewerRes.rc` so Ninja recompiles `viewerRes.rc.res` whenever `.ico` files change, and updated the Windows splash resource string in `indra/newview/res/viewerRes.rc`.
