@@ -1,0 +1,157 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+#include <iostream>
+#include <cstdlib>
+static bool denyAllocation=false;
+void* operator new(std::size_t bytes){if(denyAllocation)throw std::bad_alloc();if(auto* p=std::malloc(bytes?bytes:1))return p;throw std::bad_alloc();}
+void operator delete(void* p)noexcept{std::free(p);}void operator delete(void* p,std::size_t)noexcept{std::free(p);}
+using U8=unsigned char;using S32=int;using F64=double;
+struct LLUUID{unsigned n=0;unsigned char padding[12]{};LLUUID(unsigned value=0):n(value){}static const LLUUID null;
+    bool isNull()const{return !n;}bool notNull()const{return n!=0;}bool operator==(LLUUID id)const{return n==id.n;}bool operator!=(LLUUID id)const{return n!=id.n;}bool operator<(LLUUID id)const{return n<id.n;}};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+namespace LLFolderType{@FOLDERTYPES@}
+struct LLTimer{static inline F64 now=0;static F64 getTotalSeconds(){return now;}};
+static bool gDisconnected=false;
+struct Log{template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_ENDL 0
+namespace LLInvCreateLog{struct Site{explicit Site(const char*){}};}
+struct LLStringUtil{static inline std::string null;};
+using inventory_func_type=std::function<void(const LLUUID&)>;using nullary_func_type=std::function<void()>;
+static void no_op(){}
+struct LLInventoryCallback{virtual ~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+template<class T>struct LLPointer{std::shared_ptr<T> p;LLPointer()=default;LLPointer(T* value):p(value){}T* operator->()const{return p.get();}operator bool()const{return bool(p);}};
+@BOOSTCALLBACK@
+struct LLSD{LLSD&operator[](const char*){return *this;}template<class T>LLSD&operator=(const T&){return *this;}};
+namespace boost{template<class F,class... T>int bind(F,T...){return 0;}}
+static constexpr int _1=1,_2=2;
+struct LLNotificationsUtil{static inline unsigned alerts=0;static int getSelectedOption(const LLSD&,const LLSD&){return 0;}
+    template<class...T>static void add(const char*,T...){++alerts;}
+    template<class...T>static void add(const std::string&,T...){++alerts;}};
+static unsigned refusals=0;
+static bool inventory_operation_admitted(const LLAdmission& a){if(!a.accepted())++refusals;return a.accepted();}
+struct LLViewerInventoryCategory{
+    LLUUID id,parent;int type=0;
+    LLUUID getUUID()const{return id;}int getPreferredType()const{return type;}
+};
+using LLViewerInventoryItem=LLViewerInventoryCategory;
+static unsigned httpDeletes=0;
+LLAdmission remove_inventory_category(LLUUID,LLPointer<LLInventoryCallback>){++httpDeletes;return LLAdmission::admitted();}
+class LLInventoryModel{
+public:
+    @FIELDS@
+    static inline S32 sPendingSystemFolders=0;
+    static constexpr int INCLUDE_TRASH=0;
+    enum EHasChildren{CHILDREN_NO,CHILDREN_YES};
+    using cat_map_t=std::map<LLUUID,LLViewerInventoryCategory*>;
+    using cat_array_t=std::vector<LLViewerInventoryCategory*>;
+    using item_array_t=std::vector<LLViewerInventoryItem*>;
+    cat_map_t mCategoryMap,itemMap;
+    std::list<LLViewerInventoryCategory> ownedObjects;
+    std::map<LLUUID,std::pair<cat_array_t,item_array_t>> children;
+    unsigned moves=0;
+    LLViewerInventoryCategory* add(LLUUID id,LLUUID parent,int type,bool item=false){
+        ownedObjects.push_back({id,parent,type});auto* value=&ownedObjects.back();
+        if(item){itemMap[id]=value;children[parent].second.push_back(value);}
+        else{mCategoryMap[id]=value;children[parent].first.push_back(value);}return value;
+    }
+    void getDirectDescendentsOf(LLUUID id,cat_array_t*&cats,item_array_t*&items){cats=&children[id].first;items=&children[id].second;}
+    LLViewerInventoryItem* getItem(LLUUID id){auto i=itemMap.find(id);return i==itemMap.end()?nullptr:i->second;}
+    void changeItemParent(LLViewerInventoryItem* value,LLUUID parent,bool){
+        auto&old=children[value->parent].second;old.erase(std::remove(old.begin(),old.end(),value),old.end());
+        value->parent=parent;children[parent].second.push_back(value);++moves;
+    }
+    void changeCategoryParent(LLViewerInventoryCategory* value,LLUUID parent,bool){
+        auto&old=children[value->parent].first;old.erase(std::remove(old.begin(),old.end(),value),old.end());
+        value->parent=parent;children[parent].first.push_back(value);++moves;
+    }
+    void consolidateForType(const LLUUID&,LLFolderType::EType);
+    std::map<int,LLUUID> existing;
+    LLUUID root{1};bool usable=true;unsigned creates=0,purges=0;
+    LLAdmission::Code next=LLAdmission::Code::Busy;
+    inventory_func_type heldCreate;LLPointer<LLInventoryCallback> heldPurge;
+    static inline LLInventoryModel* active=nullptr;
+    LLInventoryModel(){active=this;}
+    const LLUUID&getRootFolderID()const{return root;}bool isInventoryUsable()const{return usable;}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type)const{auto f=existing.find(type);return f==existing.end()?LLUUID{}:f->second;}
+    LLViewerInventoryCategory*getCategory(LLUUID id){
+        auto f=mCategoryMap.find(id);if(f!=mCategoryMap.end())return f->second;
+        static LLViewerInventoryCategory cat;for(auto& entry:existing)if(entry.second==id&&id.notNull())return &cat;
+        return nullptr;}
+    EHasChildren categoryHasChildren(LLUUID)const{return CHILDREN_YES;}
+    void countDescendents(LLUUID,int,S32& cats,S32& items){cats=items=1;}
+    LLAdmission createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const inventory_func_type& cb){
+        ++creates;if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        heldCreate=cb;return LLAdmission::admitted();}
+    void ensureCategoryForTypeExists(LLFolderType::EType);
+    void createCommonSystemCategories();
+    bool callbackEmptyFolderType(const LLSD&,const LLSD&,LLFolderType::EType);
+    void emptyFolderType(std::string,LLFolderType::EType);
+};
+static LLAdmission purge_descendents_of(LLUUID,const LLPointer<LLInventoryCallback>&cb){
+    auto&model=*LLInventoryModel::active;++model.purges;
+    if(model.next!=LLAdmission::Code::Accepted)return LLAdmission::refused(model.next);
+    model.heldPurge=cb;return LLAdmission::admitted();}
+@METHODS@
+static void advance(LLInventoryModel&m){LLTimer::now+=1;for(int i=0;i<120;++i)m.serviceFolderWriteAdmission();}
+int main(){
+    using Model=LLInventoryModel;using Stage=Model::FolderSourceStage;using Code=LLAdmission::Code;
+    static_assert(LLFolderType::FT_COUNT==58);static_assert(sizeof(Model::FolderWriteSource)<=24);
+    {Model m;m.createCommonSystemCategories();assert(m.sPendingSystemFolders==9);
+     for(auto&source:m.mSystemFolderSource)assert(source.stage!=Stage::Live);
+     unsigned before=m.creates;advance(m);assert(m.creates>before&&m.sPendingSystemFolders==9);
+     m.next=Code::Accepted;m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);assert(m.heldCreate);
+     before=m.creates;m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);assert(m.creates==before);
+     auto callback=m.heldCreate;m.heldCreate={};callback({});callback({4}); // null is unknown; duplicate cannot change outcome
+     assert(m.mSystemFolderSource[LLFolderType::FT_TRASH].stage==Stage::Uncertain&&m.sPendingSystemFolders==9);
+     m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);assert(m.creates==before);
+     m.existing[LLFolderType::FT_TRASH]={4};m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);
+     assert(m.sPendingSystemFolders==8);m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);assert(m.sPendingSystemFolders==8);
+    }
+    {Model m;m.next=Code::AllocationDeferred;
+     m.ensureCategoryForTypeExists(LLFolderType::FT_CURRENT_OUTFIT);advance(m);advance(m);
+     assert(m.mSystemFolderSource[LLFolderType::FT_CURRENT_OUTFIT].stage==Stage::Paused);
+     unsigned before=m.creates;advance(m);assert(m.creates==before);
+     m.next=Code::Accepted;m.ensureCategoryForTypeExists(LLFolderType::FT_CURRENT_OUTFIT);assert(m.creates==before+1);
+     m.heldCreate({8});assert(m.mSystemFolderSource[LLFolderType::FT_CURRENT_OUTFIT].stage==Stage::Complete);
+    }
+    {Model m;m.existing[LLFolderType::FT_TRASH]={20};
+     m.callbackEmptyFolderType({}, {}, LLFolderType::FT_TRASH);
+     assert(m.purges==1&&refusals&&m.mEmptyFolderSource[LLFolderType::FT_TRASH].stage==Stage::Pending);
+     assert(m.mEmptyFolderSource[LLFolderType::FT_TRASH].id==LLUUID{20});
+     m.next=Code::Accepted;advance(m);assert(m.purges==2&&m.heldPurge);
+     unsigned before=m.purges;advance(m);assert(m.purges==before);
+     auto callback=m.heldPurge;m.heldPurge={};callback->fire({});callback->fire({9});
+     assert(m.mEmptyFolderSource[LLFolderType::FT_TRASH].stage==Stage::Uncertain);
+     advance(m);m.emptyFolderType({},LLFolderType::FT_TRASH);assert(m.purges==before);
+    }
+    {Model m;m.existing[LLFolderType::FT_TRASH]={20};
+     denyAllocation=true;m.requestEmptyFolder(LLFolderType::FT_TRASH);denyAllocation=false;
+     assert(m.purges==0&&m.mEmptyFolderSource[LLFolderType::FT_TRASH].stage==Stage::Pending);
+     m.next=Code::Accepted;advance(m);assert(m.purges==1);
+     m.heldPurge={};advance(m);assert(m.purges==1); // destructor never completes or authorizes replay
+    }
+    {Model m;m.next=Code::Accepted;m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);auto old=m.heldCreate;m.root={2};m.resetFolderWriteSources();
+     m.ensureCategoryForTypeExists(LLFolderType::FT_TRASH);old({55});assert(m.mSystemFolderSource[LLFolderType::FT_TRASH].stage==Stage::Live);
+    }
+    {Model m;m.existing[LLFolderType::FT_TRASH]={30};
+     m.add({10},{1},LLFolderType::FT_LANDMARK);auto* source=m.add({11},{1},LLFolderType::FT_LANDMARK);
+     auto* item=m.add({12},{11},0,true);auto* child=m.add({13},{11},0);
+     unsigned notices=LLNotificationsUtil::alerts;m.consolidateForType({10},LLFolderType::FT_LANDMARK);
+     assert(m.moves==3&&source->parent==LLUUID{30}&&item->parent==LLUUID{10}&&child->parent==LLUUID{10});
+     assert(m.getCategory({11})==source&&httpDeletes==0&&m.purges==0&&LLNotificationsUtil::alerts==notices+1);
+     // The fixture never delivers server move receipts. Optimistic emptiness
+     // cannot authorize even one HTTP category/child deletion.
+    }
+    std::cout<<"actual model source admission PASS\n";
+}

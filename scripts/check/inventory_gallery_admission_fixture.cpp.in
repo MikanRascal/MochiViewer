@@ -1,0 +1,92 @@
+// Actual gallery/caller bodies and actual bounded source. UI/model/backend
+// values are inert boundaries; this does not link a viewer or perform writes.
+@BRIDGE@
+struct LLPanel { virtual ~LLPanel() = default; };
+struct LLInventoryGalleryItem { void setSelected(bool) { ++selectionChanges; } };
+struct LLInventoryGallery : LLPanel
+{
+    std::vector<LLUUID> mSelectedItemIDs;
+    std::vector<LLUUID> mItemsToSelect;
+    LLUUID mFolderID{900};
+    LLInventoryGalleryItem item;
+    LLHandle<LLPanel> getHandle() { return {this}; }
+    LLInventoryGalleryItem* getItem(const LLUUID&) { return &item; }
+    void addItemSelection(const LLUUID&, bool) { ++selectionChanges; }
+    void paste();
+    void paste(const LLUUID&, std::vector<LLUUID>&, bool, const LLUUID&);
+    void pasteAsLink();
+    void pasteAsLink(const LLUUID&, std::vector<LLUUID>&, const LLUUID&, const LLUUID&, const LLUUID&);
+};
+struct LLMarketplaceData
+{
+    static LLMarketplaceData& instance() { static LLMarketplaceData value; return value; }
+    bool isInActiveFolder(const LLUUID&) { return false; }
+    bool isListedAndActive(const LLUUID&) { return false; }
+};
+struct LLStringUtil { static void trim(std::string&) {} };
+class LLBoostFuncInventoryCallback : public LLInventoryCallback
+{
+    inventory_func_type mCallback;
+public:
+    explicit LLBoostFuncInventoryCallback(const inventory_func_type& callback) : mCallback(callback) {}
+    void fire(const LLUUID& id) override { mCallback(id); }
+};
+struct LLInventoryGalleryContextMenu
+{
+    std::vector<LLUUID> mUUIDs;
+    void purge();
+    static void onRename(const LLSD&, const LLSD&);
+};
+struct LLOutfitListBase { void groupOutfitsByPrefix(); };
+bool isOutfitFolder(const LLPointer<LLViewerInventoryCategory>&) { return true; }
+@ENTRIES@
+int main()
+{
+    LLInventoryGallery gallery;
+    reset(); LLClipboard::instance().cut = false;
+    LLClipboard::instance().ids = {1, 700, 2}; gallery.mSelectedItemIDs = {900, 901};
+    replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    // Real category destinations. Both destinations and the folder entry are
+    // owned before a single copy write is admitted.
+    for (unsigned id : {900, 901}) { LLPointer<LLViewerInventoryCategory> cat = new LLViewerInventoryCategory; cat->id = id; gInventory.categories[id] = cat; }
+    gallery.paste(); tick(); tick(); tick();
+    assert(accepted.size() == 1 && Source::sources()[0]->cursor == 1);
+    assert(Source::sources()[0]->ids.size() == 6 && Source::sources()[0]->destinations[3] == LLUUID(901));
+    assert(gallery.mSelectedItemIDs.size() == 2 && selectionChanges == 0);
+    Source::respond(Source::sources()[0]->token, true); tick();
+    assert(accepted.size() == 6);
+    for (size_t i = 0; i < 6; ++i) assert(accepted[i][0] == (i % 3 == 1 ? 700u : i % 3 == 0 ? 1u : 2u));
+    reset(); LLClipboard::instance().cut = false; LLClipboard::instance().ids = {1, 2};
+    gallery.mSelectedItemIDs = {1};
+    replies.assign(100, Code::Busy);
+    for (unsigned i = 0; i < Source::MAX_SOURCES; ++i)
+    { Source::Draft draft; draft.target = 5000 + i; assert(Source::submit(std::move(draft))); }
+    const auto alerts = LLNotificationsUtil::alerts;
+    gallery.paste();
+    assert(accepted.empty() && gallery.mSelectedItemIDs.size() == 1 && selectionChanges == 0);
+    assert(LLClipboard::instance().ids.size() == 2 && LLNotificationsUtil::alerts > alerts);
+    reset(); LLClipboard::instance().cut = false; LLClipboard::instance().ids = {1, 2};
+    gallery.mSelectedItemIDs = {1}; gallery.pasteAsLink();
+    assert(accepted.size() == 1 && accepted[0].size() == 2 && selectionChanges == 0);
+    reset(); LLInventoryGalleryContextMenu menu; menu.mUUIDs = {1, 2, 3};
+    replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    menu.purge(); tick(); tick(); tick(); assert(accepted.size() == 1);
+    Source::respond(Source::sources()[0]->token, true); tick(); assert(accepted.size() == 3);
+    reset(); replies.assign(100, Code::Busy);
+    LLSD notification, response; notification["payload"]["id"] = LLUUID(1);
+    response = "resume"; response["new_name"] = "draft-name";
+    LLInventoryGalleryContextMenu::onRename(notification, response); tick(); tick(); tick();
+    assert(accepted.empty() && Source::sources()[0]->payload["name"].asString() == "draft-name");
+    assert(gInventory.getItem(1)->getName() == "original");
+    reset(); LLOutfitListBase outfits;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        LLPointer<LLViewerInventoryCategory> cat = new LLViewerInventoryCategory;
+        cat->id = 700 + i; cat->name = (i < 2 ? "first - " : "second - ") + std::to_string(i);
+        gInventory.categories[700+i] = cat; gInventory.childCategories.push_back(cat);
+    }
+    outfits.groupOutfitsByPrefix(); assert(accepted.empty() && Source::sources()[0]->groups.size() == 2);
+    assert(Source::sources()[0]->ids.size() == 4); // complete source precedes confirm/create
+    Source::respond(Source::sources()[0]->token, false); tick(); assert(accepted.empty());
+    std::cout << "actual gallery/cursor callers passed; inert UI/model/admission boundaries\n";
+}

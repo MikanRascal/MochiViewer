@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// vkclean -- SPLIT TRANSPARENCY, STAGE C SCAN (LLCleanBlendSplitVK::recordFrontScan):
+// Scans mFrontDepth (R32F, reversed-Z, 0 = empty) over 32x32 pixel blocks (4x4 tiles of 8x8,
+// 2x2 tiles of 16x16) and writes two VkDispatchIndirectCommands bounding the non-empty tiles
+// for g_bs_light's unified 2-pass split (AuxBase 8x8 at offset 0, AuxLocal 16x16 at offset 12):
+//   - Zero non-empty pixels: both commands stay {0, 0, 0} -> 0 workgroups dispatched.
+//   - Any non-empty pixels:  {maxTile8X + 1, maxTile8Y + 1, 1} and {maxTile16X + 1, maxTile16Y + 1, 1}.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform texture2D uFrontDepth;
+layout(std430, set = 0, binding = 1) buffer BsLightCmd
+{
+    uint x8;
+    uint y8;
+    uint z8;
+    uint x16;
+    uint y16;
+    uint z16;
+} out_cmd;
+
+layout(push_constant) uniform Push
+{
+    uint width;
+    uint height;
+} pc;
+
+shared uint s_mask;
+
+void main()
+{
+    const uint lid = gl_LocalInvocationIndex;
+    if (lid == 0u) s_mask = 0u;
+    barrier();
+
+    const ivec2 res = ivec2(int(pc.width), int(pc.height));
+    const ivec2 base = ivec2(gl_GlobalInvocationID.xy) * 2;
+    bool hit = false;
+    if (base.x < res.x && base.y < res.y)
+    {
+        if (texelFetch(uFrontDepth, base, 0).r > 0.0) hit = true;
+        if (!hit && base.x + 1 < res.x && texelFetch(uFrontDepth, base + ivec2(1, 0), 0).r > 0.0) hit = true;
+        if (!hit && base.y + 1 < res.y && texelFetch(uFrontDepth, base + ivec2(0, 1), 0).r > 0.0) hit = true;
+        if (!hit && base.x + 1 < res.x && base.y + 1 < res.y
+            && texelFetch(uFrontDepth, base + ivec2(1, 1), 0).r > 0.0) hit = true;
+    }
+    if (hit)
+    {
+        const uint q = ((gl_LocalInvocationID.y >> 2u) << 2u) | (gl_LocalInvocationID.x >> 2u);
+        atomicOr(s_mask, 1u << q);
+    }
+    barrier();
+
+    if (lid == 0u && s_mask != 0u)
+    {
+        const uint colMask = (s_mask | (s_mask >> 4u) | (s_mask >> 8u) | (s_mask >> 12u)) & 0xFu;
+        const uint maxQx = uint(findMSB(colMask));
+        const uint maxQy = uint(findMSB(s_mask)) >> 2u;
+        const uint maxTx8 = gl_WorkGroupID.x * 4u + maxQx;
+        const uint maxTy8 = gl_WorkGroupID.y * 4u + maxQy;
+        atomicMax(out_cmd.x8, maxTx8 + 1u);
+        atomicMax(out_cmd.y8, maxTy8 + 1u);
+        out_cmd.z8 = 1u;
+        atomicMax(out_cmd.x16, (maxTx8 >> 1u) + 1u);
+        atomicMax(out_cmd.y16, (maxTy8 >> 1u) + 1u);
+        out_cmd.z16 = 1u;
+    }
+}

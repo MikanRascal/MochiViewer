@@ -1,0 +1,357 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <new>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using S32 = std::int32_t;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using F32 = float;
+static bool denyHeap = false;
+static long failAllocation = -1;
+static size_t allocations = 0;
+void* operator new(size_t size)
+{
+    if (denyHeap || failAllocation == 0) throw std::bad_alloc();
+    if (failAllocation > 0) --failAllocation;
+    if (void* p = std::malloc(size ? size : 1)) { ++allocations; return p; }
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) Log{}
+#define LL_WARNS(...) Log{}
+#define LL_ENDL 0
+#define LL_COMMON_API
+#define LL_REFCOUNT_FREE 1234567890
+#define llassert(x) assert(x)
+static const S32 gMaxRefCount = 1000000;
+@REFCOUNT@
+LLRefCount::LLRefCount() : mRef(0) {}
+LLRefCount::~LLRefCount() = default;
+@POINTER@
+struct LLUUID
+{
+    U64 value = 0, spare = 0;
+    static const LLUUID null;
+    bool isNull() const { return value == 0; }
+    bool notNull() const { return value != 0; }
+    void setNull() { value = spare = 0; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+@PUBLIC@
+static float now = 0;
+struct LLTimer
+{
+    float began = now;
+    void reset() { began = now; }
+    float getElapsedTimeF32() const { return now - began; }
+};
+struct LLInventoryCallback : LLRefCount
+{
+    unsigned calls = 0;
+    bool throwOnFire = false;
+    std::function<void()> action;
+    void fire(const LLUUID&)
+    {
+        ++calls;
+        if (action) action();
+        if (throwOnFire) throw std::bad_alloc();
+    }
+};
+struct LLViewerInventoryCategory : LLRefCount
+{
+    LLUUID id, parent;
+    std::string name = "fixture";
+    bool protectedType = false;
+    std::vector<LLPointer<LLViewerInventoryCategory>> children;
+    std::vector<int> items;
+    LLUUID getUUID() const { return id; }
+    LLUUID getParentUUID() const { return parent; }
+    const std::string& getName() const { return name; }
+    int getPreferredType() const { return protectedType ? 1 : 0; }
+};
+struct LLInventoryModel
+{
+    using cat_array_t = std::vector<LLPointer<LLViewerInventoryCategory>>;
+    using item_array_t = std::vector<int>;
+    std::map<U64, LLPointer<LLViewerInventoryCategory>> categories;
+    LLViewerInventoryCategory* getCategory(const LLUUID& id)
+    {
+        const auto it = categories.find(id.value);
+        return it == categories.end() ? nullptr : it->second.get();
+    }
+    bool isObjectDescendentOf(LLUUID id, const LLUUID& parent)
+    {
+        for (unsigned i = 0; i < 65537; ++i)
+        {
+            if (id == parent) return true;
+            const auto* category = getCategory(id);
+            if (!category) return false;
+            id = category->parent;
+        }
+        return false;
+    }
+    void getDirectDescendentsOf(const LLUUID& id, cat_array_t*& cats, item_array_t*& items)
+    {
+        auto* category = getCategory(id);
+        cats = category ? &category->children : nullptr;
+        items = category ? &category->items : nullptr;
+    }
+} gInventory;
+namespace LLFolderType { bool lookupIsProtectedType(int value) { return value != 0; } }
+struct LLInventoryCopyPacer
+{
+    static inline LLUUID copied;
+    static bool hasPendingCopyFrom(const LLUUID& id) { return id == copied; }
+};
+struct LLInventoryModelBackgroundFetch
+{
+    static LLInventoryModelBackgroundFetch& instance() { static LLInventoryModelBackgroundFetch v; return v; }
+    void start(const LLUUID&, bool) {}
+    bool folderFetchActive() const { return false; }
+};
+static bool gDisconnected = false;
+struct LLApp { static bool isExiting() { return false; } };
+struct IdleList
+{
+    bool installed = false, fail = false;
+    void addFunction(void (*)(void*), void*)
+    { if (fail) throw std::bad_alloc(); installed = true; }
+    void deleteFunction(void (*)(void*), void*) { installed = false; }
+} gIdleCallbacks;
+struct LLSD
+{
+    LLSD& operator[](const char*) { return *this; }
+    template<class T> LLSD& operator=(const T&) { return *this; }
+};
+struct LLNotificationsUtil
+{
+    static inline bool fail = false;
+    static void add(const char*, const LLSD&) { if (fail) throw std::bad_alloc(); }
+};
+template<class T> T llmax(T a, T b) { return std::max(a, b); }
+template<class T> T llmin(T a, T b) { return std::min(a, b); }
+static bool inventory_operation_admitted(const LLAdmission& a) { return a.accepted(); }
+struct AISAPI
+{
+    using completion_t = std::function<void(const LLUUID&)>;
+    using failure_t = std::function<void(S32, const std::string&)>;
+    static inline LLAdmission::Code next = LLAdmission::Code::Busy;
+    static inline unsigned submissions = 0;
+    static inline completion_t success;
+    static inline failure_t failure;
+    static bool isAvailable() { return true; }
+    static bool isTooManySubcategories(S32 status, const std::string& error)
+    { return status == 403 && error == "too many subcategories"; }
+    static LLAdmission RemoveCategory(const LLUUID&, const completion_t& ok, const failure_t& failed)
+    {
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        success = ok; failure = failed; ++submissions;
+        return LLAdmission::admitted();
+    }
+    static LLAdmission PurgeDescendents(const LLUUID& id, const completion_t& ok, const failure_t& failed)
+    { return RemoveCategory(id, ok, failed); }
+};
+@PRODUCTION@
+static void reset()
+{
+    denyHeap = false; failAllocation = -1;
+    LLChunkedPurge::shutdown();
+    assert(!state().mLiveTokens);
+    gInventory.categories.clear();
+    AISAPI::success = {}; AISAPI::failure = {};
+    AISAPI::submissions = 0; AISAPI::next = LLAdmission::Code::Busy;
+    LLInventoryCopyPacer::copied.setNull();
+    LLNotificationsUtil::fail = gIdleCallbacks.fail = false;
+}
+static void category(U64 id, U64 parent = 0)
+{
+    LLPointer<LLViewerInventoryCategory> cat = new LLViewerInventoryCategory;
+    cat->id = {id}; cat->parent = {parent};
+    gInventory.categories.emplace(id, cat);
+    if (parent) gInventory.getCategory({parent})->children.push_back(cat);
+}
+using Token = LLChunkedPurge::reservation_t;
+static Token reserve(U64 root)
+{
+    Token token;
+    assert(LLChunkedPurge::reserve({root}, LLChunkedPurge::REMOVE_FOLDER, token).accepted());
+    return token;
+}
+int main()
+{
+    // Job and callback quota is occupied before any original mutation exists.
+    reset();
+    std::vector<Token> tokens;
+    for (unsigned i = 1; i <= CHUNK_JOB_LIMIT + 1; ++i) category(i);
+    for (unsigned i = 1; i <= CHUNK_JOB_LIMIT; ++i) tokens.push_back(reserve(i));
+    Token untouched = tokens.front();
+    const auto* original = untouched.get();
+    assert(LLChunkedPurge::reserve({33}, LLChunkedPurge::REMOVE_FOLDER, untouched).code() == LLAdmission::Code::Busy);
+    assert(untouched.get() == original && state().mJobs.size() == CHUNK_JOB_LIMIT && !AISAPI::submissions);
+    untouched = nullptr; tokens.clear();
+    assert(state().mJobs.empty() && !state().mLiveTokens && !gIdleCallbacks.installed);
+
+    reset(); category(1);
+    for (unsigned i = 0; i < CHUNK_CALLBACK_LIMIT; ++i) tokens.push_back(reserve(1));
+    Token refused;
+    assert(LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::Busy);
+    LLPointer<LLInventoryCallback> cb = new LLInventoryCallback;
+    const size_t before = allocations;
+    denyHeap = true;
+    for (const auto& token : tokens)
+    {
+        assert(LLChunkedPurge::start(token, cb).accepted());
+        assert(LLChunkedPurge::start(token, cb).accepted()); // no second consumer
+    }
+    assert(state().mJobs.front().mDoneCBs.size() == CHUNK_CALLBACK_LIMIT && allocations == before && !cb->calls);
+    state().mReplyOK = true; state().mRequest = REQ_FINAL_REMOVE_ROOT;
+    LLNotificationsUtil::fail = true;
+    finish_job("fixture terminal");
+    assert(cb->calls == CHUNK_CALLBACK_LIMIT && state().mJobs.empty());
+    denyHeap = false; tokens.clear(); cb = nullptr;
+
+    // Allocation fails before acceptance, output unchanged and no orphan slots.
+    reset(); category(1); category(2);
+    Token keep = reserve(2); original = keep.get();
+    for (long i = 0; i < 4; ++i)
+    {
+        failAllocation = i;
+        const auto a = LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, keep);
+        failAllocation = -1;
+        if (a.accepted()) { keep = nullptr; break; }
+        assert(a.code() == LLAdmission::Code::AllocationDeferred && keep.get() == original);
+        assert(state().mJobs.size() == 1 && state().mLiveTokens == 1);
+    }
+    keep = nullptr;
+    reset(); category(1); gIdleCallbacks.fail = true;
+    assert(LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::AllocationDeferred);
+    assert(state().mJobs.empty() && !state().mLiveTokens);
+    gIdleCallbacks.fail = false;
+
+    // Name bytes and snapshot cardinality must refuse before a mutation.
+    gInventory.getCategory({1})->name.assign(CHUNK_NAME_BYTES + 1, 'x');
+    assert(LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::TooLarge);
+    reset(); category(1);
+    for (unsigned i = 2; i <= CHUNK_SNAPSHOT_NODES; ++i) category(i, 1);
+    Token bounded = reserve(1);
+    const auto heapBeforeSnapshot = allocations;
+    denyHeap = true;
+    S32 items = 0;
+    snapshot_tree({1}, snapshot_nodes(), items);
+    assert(snapshot_nodes().size() == CHUNK_SNAPSHOT_NODES && allocations == heapBeforeSnapshot);
+    denyHeap = false;
+    bounded = nullptr;
+    category(CHUNK_SNAPSHOT_NODES + 1, 1);
+    assert(LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::TooLarge);
+    assert(state().mJobs.empty() && !AISAPI::submissions);
+
+    // Terminal callback reentrancy/throw and shutdown preserve once ownership.
+    reset(); category(1); category(2);
+    Token running = reserve(1);
+    cb = new LLInventoryCallback;
+    cb->throwOnFire = true;
+    cb->action = [&]()
+    {
+        assert(LLChunkedPurge::reserve({2}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::Busy);
+        LLChunkedPurge::shutdown(); // deferred while a Job& is held
+    };
+    assert(LLChunkedPurge::start(running, cb).accepted());
+    denyHeap = true;
+    state().mPhase = PHASE_WAIT_REPLY;
+    state().mReplyOK = false; state().mReplyTooMany = false;
+    handle_reply(state().mJobs.front());
+    assert(cb->calls == 1 && state().mJobs.empty() && !AISAPI::submissions);
+    denyHeap = false;
+    LLChunkedPurge::shutdown();
+    assert(LLChunkedPurge::start(running, cb).accepted()); // consumed token cannot replay
+    assert(cb->calls == 1 && !AISAPI::submissions);
+    running = nullptr; cb = nullptr;
+
+    // Unused original token cannot activate a reused slot after shutdown.
+    reset(); category(1); category(2);
+    Token late = reserve(1);
+    LLChunkedPurge::shutdown();
+    Token fresh = reserve(2);
+    assert(LLChunkedPurge::start(late, nullptr).code() == LLAdmission::Code::Closed);
+    const auto id = state().mJobs.front().mJobID;
+    late = nullptr;
+    assert(state().mJobs.front().mJobID == id && state().mLiveTokens == 1);
+    fresh = nullptr;
+    reset();
+
+    // All tokens, including ones whose original callback still owns them after
+    // shutdown, retain their count/byte credit until the last intrusive owner.
+    for (unsigned i = 1; i <= CHUNK_JOB_LIMIT; ++i) category(i);
+    for (unsigned i = 1; i <= CHUNK_JOB_LIMIT; ++i)
+        for (unsigned j = 0; j < CHUNK_CALLBACK_LIMIT; ++j) tokens.push_back(reserve(i));
+    assert(state().mLiveTokens == CHUNK_TOKEN_LIMIT);
+    LLChunkedPurge::shutdown();
+    assert(LLChunkedPurge::reserve({1}, LLChunkedPurge::REMOVE_FOLDER, refused).code() == LLAdmission::Code::Busy);
+    tokens.clear();
+    assert(!state().mLiveTokens);
+    reset();
+
+    // Exercise the actual idle/plan/submit/reply path. A pending original root
+    // does not block an activated root; Busy never completes a callback or
+    // advances to another mutation, and accepted requests stay single-flight.
+    category(1); category(2); category(3, 2);
+    Token pendingOriginal = reserve(1);
+    running = reserve(2);
+    cb = new LLInventoryCallback;
+    assert(LLChunkedPurge::start(running, cb).accepted());
+    denyHeap = true;
+    for (unsigned i = 0; i < 4; ++i) { now += 1; idle_pump(nullptr); }
+    assert(!AISAPI::submissions && !cb->calls && state().mPhase == PHASE_WAIT_ADMISSION);
+    assert(state().mJobs.front().mRoot.value == 2 && !state().mRequestsOK);
+    AISAPI::next = LLAdmission::Code::Accepted;
+    now += 1; idle_pump(nullptr);
+    assert(AISAPI::submissions == 1 && state().mPhase == PHASE_WAIT_REPLY && !cb->calls);
+    for (unsigned i = 0; i < 4; ++i) { now += 1; idle_pump(nullptr); }
+    assert(AISAPI::submissions == 1 && !state().mRequestsOK);
+    gInventory.getCategory({2})->children.clear();
+    gInventory.categories.erase(3); // inert AISUpdate completed before callback
+    AISAPI::success(LLUUID::null);
+    idle_pump(nullptr);
+    assert(state().mRequestsOK == 1 && !cb->calls && AISAPI::submissions == 1);
+    idle_pump(nullptr);
+    assert(AISAPI::submissions == 2 && state().mPhase == PHASE_WAIT_REPLY);
+    gInventory.categories.erase(2);
+    AISAPI::success(LLUUID::null);
+    idle_pump(nullptr);
+    assert(cb->calls == 1 && AISAPI::submissions == 2);
+    denyHeap = false;
+    pendingOriginal = nullptr; running = nullptr; cb = nullptr;
+    reset();
+
+    category(1); category(2, 1); category(3);
+    pendingOriginal = reserve(3);
+    running = reserve(1); cb = new LLInventoryCallback;
+    assert(LLChunkedPurge::start(running, cb).accepted());
+    AISAPI::next = LLAdmission::Code::Accepted;
+    idle_pump(nullptr);
+    assert(AISAPI::submissions == 1);
+    AISAPI::failure(503, "uncertain");
+    denyHeap = true;
+    for (unsigned i = 0; i < 4; ++i) idle_pump(nullptr);
+    assert(AISAPI::submissions == 1 && cb->calls == 1 && state().mJobs.size() == 1);
+    assert(!state().mJobs.front().mTerminal && state().mJobs.front().mRoot.value == 3);
+    denyHeap = false;
+    pendingOriginal = nullptr; running = nullptr; cb = nullptr;
+    reset();
+    std::cout << "purge capacity/ownership PASS; inert model, HTTP and UI; actual production controller/header/pointer\n";
+}

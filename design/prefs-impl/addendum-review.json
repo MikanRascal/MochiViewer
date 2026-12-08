@@ -1,0 +1,232 @@
+{
+  "base": "abbe3bb7d6d11652a387b2125e7c970b384c0c22",
+  "implementation_sha": "111675a3c9fa7ad24e08b3d705767dfe302713ef",
+  "model_assignment": "gpt-6.1-sol / high (assigned; runtime identity not introspectable)",
+  "coverage": {
+    "current_placements": 1311,
+    "bound_keys": 667,
+    "baseline_placements": 958,
+    "baseline_keys": 656,
+    "perfstats_frozen_placements": 170,
+    "gpu_registry_ids": 524,
+    "trace_views": 127
+  },
+  "source_checks": {
+    "command": "nice -n 19 python3 scripts/check/run.py --only newui-prefs --only newui-metrics --only newui-kit --only newui-windows --only win-macros --only camera-rml",
+    "passed": [
+      "newui-prefs",
+      "newui-metrics",
+      "newui-kit",
+      "newui-windows",
+      "win-macros",
+      "camera-rml"
+    ]
+  },
+  "syntax_checks": [
+    {
+      "source": "llnewuimetrics.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuimetrics.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuimetrics.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llnewuimetricsexplorer.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuimetricsexplorer.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuimetricsexplorer.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llnewuiprefs.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiprefs.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiprefs.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llnewuiprefsadapter.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiprefsadapter.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiprefsadapter.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llnewuiwindow.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiwindow.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llnewuiwindow.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llfloaterperformance.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llfloaterperformance.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llfloaterperformance.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "source": "llfloaterreportbug.cpp",
+      "command": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llfloaterreportbug.cpp-command.json",
+      "log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/addendum/llfloaterreportbug.cpp.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "software_render": {
+    "renderer": "existing executable read-only, llvmpipe",
+    "command_record": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/render-command.json",
+    "images": [
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/about-system_1920x1080_1.png",
+        "sha256": "01c10e36227a5bf14ce0f4532b987b98a4629276bd19aa811334756e302917fb",
+        "input_sha256": "3b175171485d9a07d1a926b8a692a65867290cc96bae94cb3de237a6e1965c13",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/account-search_1920x1080_1.png",
+        "sha256": "32ef31d28464c0d953fbf181cb815418f040d3e3d115c803a8ef2012c3ca3913",
+        "input_sha256": "b5b73116867fa0b37e0d267c819833000979259a61a3d01eb72090850ad3dbf2",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-0_1920x1080_1.png",
+        "sha256": "d4a6837efb2e06f1ef12f3cf96d204fa538984a5d39417e4057831363e016875",
+        "input_sha256": "9632e24e47c405afd339aba0583164aee521dd0f648380e4afc544fde1d27fdc",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-10_1920x1080_1.png",
+        "sha256": "334e540ac5d8495d3d27c6b4143462d99131e0ceb885cc98b4d27a88c85cc1e4",
+        "input_sha256": "00a10586806aa55bbb754d6f23b59be8107bb55cdfd6c98c87300c868568a4cd",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-11_1920x1080_1.png",
+        "sha256": "50009ecde4f195373a2e5e3269725a8f2f093cac89f3e4fae683b50a9bbeded2",
+        "input_sha256": "a6c26d46fda20927e8da95c35bcbd49e907e23565048a92ab81d140bdd410dbb",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-12_1920x1080_1.png",
+        "sha256": "8c3df56c3beae15f3b0cd1300932531fef0e6043fa90c0cf00a401f46b1b211c",
+        "input_sha256": "d03dabe7da5f70aaa0b2207cb6f9596cb9294bcedb89d86751edccf85661820c",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-1_1920x1080_1.png",
+        "sha256": "0f93f3f09e292bee0bcb0d28a7769f5afc5c5e1fb158d0112836bb497611ec6e",
+        "input_sha256": "7d4028f3a11f484f1bd8f41574462ac59f8225924a7fe47201fd3ed2c6b8d1cd",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-2_1920x1080_1.png",
+        "sha256": "78bc22ace53f753a16c629f5c730042fefbe23d8f7bfed9565e2849642b7030b",
+        "input_sha256": "1c397a28fc763e3a8f5d52855f27cd03469f6af102774e71b490bc7b1a736568",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-3_1920x1080_1.png",
+        "sha256": "6c692b5810532c432e04ebbdf24d2db549fc5f249ffcae256d341440ff7726a2",
+        "input_sha256": "093225de90bf63c7850a4ba611db72761124765dac956b20d837a91f7ac99863",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-4_1920x1080_1.png",
+        "sha256": "5cb25553788a5479c36a2d4357bfe73c4e24a8ea9810f73b079c75b3366b0f89",
+        "input_sha256": "f7e0d386e4e687108562b14f5911e4fa39a5965e69bc675bd7809c131472f056",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-5_1920x1080_1.png",
+        "sha256": "5bc16c588db1d618a3dc4efccd1b343b3bc09a66ba0fa302b43faeaf65708709",
+        "input_sha256": "cabaf40ebc935aa097a3bdd4cd5348839fb334e9a6338f161201305048d4505b",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-6_1920x1080_1.png",
+        "sha256": "5fe813aa6d9d693c95279d23fa2c4ef7eb1273954d1751dd0adce280eed9cfc5",
+        "input_sha256": "9012420c4978c5eb1ff1c2edf03c3c1a5319de851adc469697d675217768ca7d",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-7_1920x1080_1.png",
+        "sha256": "16cd977395e8699da691b423d282cdac46914cd5fdbc59f0eb92cb377d22ad83",
+        "input_sha256": "f741c2088946b455c532345f4146b85bbf5c2ec83d706c019cd508c847e090e6",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-8_1920x1080_1.png",
+        "sha256": "d08b3cf30547215db5766c3fb630fec99ab6430f6d6798baa6a63971a9221b6b",
+        "input_sha256": "997247ab0d2d11b2a7cacf53ab86724af73023ac8e1595f374350f226e0c2846",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/area-9_1920x1080_1.png",
+        "sha256": "bc428933cfdb0df0764571d427c7ab718bba3796f773f7f369996deed26af99b",
+        "input_sha256": "968189a4ea83ee670097d165793772c5a4ada84430f35308d86c3b72fb1b365f",
+        "inspected": false
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/changed_1920x1080_1.png",
+        "sha256": "08d9a99c8095f511e8aa3cd405ebe19a39341b190a19f8565c74c276d5c992b6",
+        "input_sha256": "43208bd625bcde3a6e35ba39717cbec235c8c43a00be8df60c0f8329177a77f6",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/debug-settings_1920x1080_1.png",
+        "sha256": "5cfa41d9b206f6f12c1f4dcd5545e75c1fa8a970d8dfa9e68d56d4c6fa1958bf",
+        "input_sha256": "eb31301f7852a5c8ec35f38a82989b67b7d0d56ca56b8aae584a042431be11d5",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/monitor-gpu-tree_1920x1080_1.png",
+        "sha256": "ca28d25e6e6000c03a0e05602d5ee25ad03eb48a900c3fd90ddf8649d6dfaff9",
+        "input_sha256": "f168ca17ae1606c42088878f114a37351c80c10d8cf27889cc2ab463771d048a",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/monitor-vram_1920x1080_1.png",
+        "sha256": "50c97093e54111814837e01eaeef273405155209066130aba2a94f943cef3096",
+        "input_sha256": "3f5511f0064d4123dbea127df36f426b81ee7ab79204bbbba2d263dcaa74dd41",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/perf-gpu-search_1920x1080_1.png",
+        "sha256": "c9ca85aa5dd703c095c7744ae3ef8041cea10316f8153060236b5beb5b3db50e",
+        "input_sha256": "8aaeeba06ef1aa06cec9ed01fd0915c279a690e4e2e7131bf5d2062fe2488945",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/perf-memory_1920x1080_1.png",
+        "sha256": "877754b51dfb5d529d40ccd02bc32c5c08637d736d3070bbbaf5a46c3f868cfe",
+        "input_sha256": "06bd81d989254efeacd9147e7dc510b9f247c4b84e2606240163fd6723a41d2e",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/perf-overview_1920x1080_1.png",
+        "sha256": "953de0cb4f2a92bb3a1c955866696d4ff3bb1dea8a5b10d9a150cc210541fd19",
+        "input_sha256": "8ef1aec73517528afaa46b5f5da8bd5db7395e40069f4e4d10f12fd33fbc41ca",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/perf-quick-settings_1920x1080_1.png",
+        "sha256": "033b08357ee5921074e38721a8514878ba443794efad019c0d222e5c0c419d99",
+        "input_sha256": "6321c7d2e50cce40f80e2ae9d0d46837265795f8be38283eb91083ab538ffc62",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/perf-tuning_1920x1080_1.png",
+        "sha256": "f80daeb14eb3af5aaa548aba6f935c248dd3793089a3ff483da1caf2e456553d",
+        "input_sha256": "17f799022829076b3124c8cebb4163cba63eb4a83cfdb7c497ec9b49cb0ee0d8",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/report-composer_1920x1080_1.png",
+        "sha256": "2c368072e4fde0234120e39d9e0b94f2e5fe6ebf8a62ef86e0838358415d14f3",
+        "input_sha256": "0f769dac7b2da9f4f86f2be5eb42b34de25c70f0c84487551c16e81f7f7c1fff",
+        "inspected": true
+      },
+      {
+        "file": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-addendum-renders/search-shadow_1920x1080_1.png",
+        "sha256": "ce6816d4ec0304aeb54b3801c27e8f4fb44a068528763d11fa6a8aa957de3569",
+        "input_sha256": "19cd22a3e6a6662b7b59046a41cdc918796b7951f1a6d054806ed6d1c2e963a2",
+        "inspected": true
+      }
+    ]
+  },
+  "runtime_scope": "No viewer/object builds, GPU/viewer/test-box runs, shared Rml lab edits, pushes or tags. Numeric visual samples are synthetic and inert. Live viewer integration belongs to primary validation."
+}

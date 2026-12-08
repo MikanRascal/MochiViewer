@@ -1,0 +1,108 @@
+// Fake-only sinks; the inserted functions are extracted from production or the
+// exact pending integration patch, never a rewritten implementation (#1738).
+#include "llsafeurldisplay.h"
+#include <cstdio>
+#include <limits>
+#include <new>
+#include <sstream>
+#include <string>
+
+static std::ostringstream output;
+#define LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK do {} while (0)
+// Only logging and the recovery counter are boundary doubles. The exact
+// production callback, including its function-try-block, is inserted below.
+static bool failLog = false;
+struct LogSink
+{
+    template<class T> LogSink& operator<<(const T& value)
+    {
+        if (failLog) throw std::bad_alloc();
+        output << value;
+        return *this;
+    }
+};
+#define LL_INFOS(...) LogSink{}
+namespace LLCore
+{
+struct HttpService
+{
+    inline static unsigned allocationFailures = 0;
+    static void noteAllocationFailure() noexcept { ++allocationFailures; }
+};
+}
+#define LL_ENDL '\n'
+using CURL = void;
+enum curl_infotype { CURLINFO_TEXT, CURLINFO_HEADER_IN, CURLINFO_HEADER_OUT,
+                     CURLINFO_DATA_IN, CURLINFO_DATA_OUT, CURLINFO_SSL_DATA_IN };
+constexpr int HTTP_TRACE_CURL_HEADERS = 2;
+class HttpOpRequest
+{
+public:
+    using ptr_t = HttpOpRequest*;
+    template<class T> static T* fromHandle(void* value) { return static_cast<T*>(value); }
+    unsigned getHandle() const { return 42; }
+    int mTracing = 0;
+    static int debugCallback(CURL*, curl_infotype, char*, std::size_t, void*);
+};
+
+/* PRODUCTION_TRACE_CALLBACK */
+/* PRODUCTION_LOG_MESSAGE_SUCCESS */
+/* PRODUCTION_LOG_MESSAGE_FAIL */
+
+int main()
+{
+    unsigned failures = 0;
+    unsigned cases = 0;
+    HttpOpRequest request;
+    std::string fake = "GET /cap/FAKE_PATH HTTP/1.1\r\n"
+        "Authorization: Bearer FAKE_AUTH\r\n  FAKE_FOLDED_AUTH\r\n"
+        "Proxy-Authorization: Basic FAKE_PROXY\r\nCookie: FAKE_COOKIE\r\n"
+        "Set-Cookie: FAKE_SET_COOKIE\r\nLocation: /relative/FAKE_LOCATION?x=FAKE_QUERY#FAKE_FRAGMENT\r\n";
+    for (int level : {0, 1, 2, 3})
+    {
+        request.mTracing = level;
+        for (auto info : {CURLINFO_TEXT, CURLINFO_HEADER_IN, CURLINFO_HEADER_OUT,
+                          CURLINFO_DATA_IN, CURLINFO_DATA_OUT, CURLINFO_SSL_DATA_IN})
+        {
+            output.str(""); output.clear();
+            const auto result = HttpOpRequest::debugCallback(nullptr, info, fake.data(), fake.size(), &request);
+            const auto text = output.str();
+            const bool enabled = level >= 2 && info != CURLINFO_SSL_DATA_IN;
+            if (result || text.find("FAKE_") != std::string::npos || enabled == text.empty()) ++failures;
+            if (enabled && (text.find("[redacted]") == std::string::npos ||
+                            text.find("Bytes: " + std::to_string(fake.size())) == std::string::npos)) ++failures;
+            ++cases;
+        }
+    }
+    // No data buffer is read, scanned or copied; size is metadata only.
+    output.str(""); output.clear();
+    HttpOpRequest::debugCallback(nullptr, CURLINFO_HEADER_OUT, nullptr,
+                                 (std::numeric_limits<std::size_t>::max)(), &request);
+    if (output.str().find("[redacted]") == std::string::npos) ++failures;
+    ++cases;
+    for (auto callback : {logMessageSuccess, logMessageFail})
+    {
+        output.str(""); output.clear();
+        callback("HttpCoroutineAdapter", "https://caps.example.invalid/cap/FAKE_PATH?x=FAKE_QUERY#FAKE_FRAGMENT",
+                 "message with FAKE_PII and https://caps.example.invalid/FAKE_BEARER");
+        if (output.str().find("FAKE_") != std::string::npos ||
+            output.str().find("caps.example.invalid") == std::string::npos) ++failures;
+        ++cases;
+        output.str(""); output.clear();
+        callback("https://caps.example.invalid/FAKE_LABEL", "https://FAKE_USER:FAKE_PASS@caps.invalid/FAKE_PATH", "FAKE_PII");
+        if (output.str().find("FAKE_") != std::string::npos) ++failures;
+        ++cases;
+    }
+    // The real allocation barrier must remain present after extraction. A log
+    // allocation failure records recovery without printing payload or escaping.
+    output.str(""); output.clear();
+    const auto before = LLCore::HttpService::allocationFailures;
+    failLog = true;
+    const auto allocationResult = HttpOpRequest::debugCallback(nullptr, CURLINFO_HEADER_OUT,
+        fake.data(), fake.size(), &request);
+    failLog = false;
+    if (allocationResult || !output.str().empty() || LLCore::HttpService::allocationFailures != before + 1) ++failures;
+    ++cases;
+    std::printf("%u fake production logging sink fixtures; %u failures\n", cases, failures);
+    return failures ? 1 : 0;
+}

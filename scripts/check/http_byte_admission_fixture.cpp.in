@@ -1,0 +1,233 @@
+// Actual BufferArray/HttpHeaders source and budget allocator; no viewer or I/O.
+#include "httpbytebudget.h"
+#include <algorithm>
+#include <cassert>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+static long failAfter = -1;
+void* operator new(size_t bytes)
+{
+    if (failAfter == 0) throw std::bad_alloc();
+    if (failAfter > 0) --failAfter;
+    if (auto* allocation = std::malloc(bytes ? bytes : 1)) return allocation;
+    throw std::bad_alloc();
+}
+void operator delete(void* allocation) noexcept { std::free(allocation); }
+void operator delete(void* allocation, size_t) noexcept { std::free(allocation); }
+using S64 = std::int64_t;
+#define llassert_always(value) assert(value)
+template<class T> int narrow(size_t value) { return static_cast<int>(value); }
+struct LLMemoryGovernor { enum { SUB_HTTP }; static void noteBytes(int, S64) {} };
+namespace boost { class noncopyable { protected: noncopyable() = default; }; }
+namespace LLCoreInt
+{
+class RefCounted
+{
+    unsigned refs = 1;
+protected:
+    virtual ~RefCounted() = default;
+public:
+    explicit RefCounted(bool) {}
+    void addRef() { ++refs; }
+    void release() { assert(refs); if (!--refs) delete this; }
+};
+template<class T> using IntrusivePtr = std::shared_ptr<T>;
+}
+namespace LLCore { struct HttpService { static void noteAllocationFailure() {} }; }
+struct LLStringUtil
+{
+    static void toLower(std::string& value)
+    { for (auto& letter : value) letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter))); }
+    static void trimHead(std::string& value) { value.erase(0, value.find_first_not_of(" \t\r\n")); }
+    static void trim(std::string& value)
+    {
+        trimHead(value);
+        const auto last = value.find_last_not_of(" \t\r\n");
+        if (last != std::string::npos) value.erase(last + 1);
+    }
+};
+@BUFFER_HEADER@
+@BUFFER_SOURCE@
+@HEADERS_HEADER@
+@HEADERS_SOURCE@
+
+// Only the status/options hosts and class layout are reduced here. The request
+// admission methods inserted below are production code; queues/terminal owners
+// are separately exercised with their complete actual classes in http-allocation.
+namespace LLCore
+{
+@ERRORS@
+struct HttpStatus
+{
+    static constexpr int LLCORE = 2;
+    int code;
+    static HttpStatus fromCodeNoAlloc(int, int code) { return {code}; }
+    explicit operator bool() const { return code == HE_SUCCESS; }
+};
+struct HttpOptions { bool option = false; };
+struct HttpOperation
+{
+    HttpByteCredit mPayloadBytes;
+    virtual ~HttpOperation() = default;
+    virtual size_t retainedBytes() const noexcept { return sizeof(*this) + 1024; }
+    unsigned admissionLane() const { return 0; }
+    HttpStatus reservePayloadBytes();
+};
+struct HttpOpRequest : HttpOperation
+{
+    static constexpr size_t MAX_CONTENT_TYPE_BYTES = 4096;
+    std::string mReqURL;
+    BufferArray* mReqBody = nullptr;
+    HttpHeaders::ptr_t mReqHeaders;
+    std::shared_ptr<HttpOptions> mReqOptions;
+    size_t retainedBytes() const noexcept override;
+    HttpStatus reservePayloadBytes();
+};
+@BASE_RESERVE@
+@REQUEST_BYTES@
+@REQUEST_RESERVE@
+}
+
+int main()
+{
+    using namespace LLCore;
+    using Lane = HttpByteCredit::Lane;
+    const std::vector<char> payload(9 * BufferArray::BLOCK_ALLOC_SIZE, 'x');
+    assert(HttpByteCredit::used() == 0);
+    {
+        auto* body = new BufferArray;
+        assert(body->append(payload.data(), 1) == 1);
+        assert(HttpByteCredit::used() == 0 && body->allocatedBytes() > body->size());
+        assert(body->enableNetworkCharge());
+        assert(HttpByteCredit::used() == body->allocatedBytes());
+        const auto charged = HttpByteCredit::used();
+        body->addRef(); // parser owns the same body after operation releases it
+        assert(body->enableNetworkCharge() && HttpByteCredit::used() == charged);
+        body->release();
+        assert(HttpByteCredit::used() == charged);
+        body->release();
+        assert(HttpByteCredit::used() == 0);
+    }
+    for (long fault = 0; fault < 16; ++fault)
+    {
+        auto* body = new BufferArray;
+        assert(body->enableNetworkCharge());
+        failAfter = fault;
+        try { body->append(payload.data(), payload.size()); }
+        catch (const std::bad_alloc&) {}
+        failAfter = -1;
+        assert(HttpByteCredit::used() == body->allocatedBytes());
+        body->release();
+        assert(HttpByteCredit::used() == 0);
+    }
+    {
+        auto* body = new BufferArray;
+        assert(body->append(payload.data(), BufferArray::BLOCK_ALLOC_SIZE) == BufferArray::BLOCK_ALLOC_SIZE);
+        assert(body->enableNetworkCharge());
+        const auto oldSize = body->size(), oldCharge = body->allocatedBytes();
+        HttpByteCredit blocker;
+        assert(blocker.grow(HttpByteCredit::DATA_BYTES - HttpByteCredit::used()));
+        bool refused = false;
+        try { body->append(payload.data(), 1); }
+        catch (const HttpBudgetExhausted&) { refused = true; }
+        assert(refused && body->size() == oldSize && body->allocatedBytes() == oldCharge);
+        char first = 0;
+        assert(body->read(0, &first, 1) == 1 && first == 'x');
+        assert(HttpByteCredit::used() == HttpByteCredit::DATA_BYTES);
+        HttpByteCredit cancel(Lane::Control), stop(Lane::Shutdown);
+        assert(cancel.grow(HttpByteCredit::CONTROL_BYTES) && stop.grow(HttpByteCredit::SHUTDOWN_BYTES));
+        assert(!cancel.grow(1) && !stop.grow(1));
+        blocker.resize(0);
+        assert(body->append(payload.data(), 1) == 1);
+        assert(HttpByteCredit::used() == body->allocatedBytes());
+        body->release();
+    }
+    assert(HttpByteCredit::used() == 0 && HttpByteCredit::used(Lane::Control) == 0 && HttpByteCredit::used(Lane::Shutdown) == 0);
+    {
+        HttpHeaders headers;
+        headers.append("name", std::string(200, 'v'));
+        assert(headers.enableNetworkCharge());
+        assert(HttpByteCredit::used() == headers.allocatedBytes());
+        const auto charged = HttpByteCredit::used();
+        assert(headers.enableNetworkCharge() && HttpByteCredit::used() == charged);
+        headers.appendNormal(" OTHER : value ", 15);
+        assert(HttpByteCredit::used() == headers.allocatedBytes());
+        headers.remove("name");
+        assert(HttpByteCredit::used() == headers.allocatedBytes());
+        headers.clear();
+        assert(HttpByteCredit::used() == headers.allocatedBytes()); // spare vector is still allocated
+    }
+    assert(HttpByteCredit::used() == 0);
+    for (long fault = 0; fault < 6; ++fault)
+    {
+        HttpHeaders headers;
+        assert(headers.enableNetworkCharge());
+        failAfter = fault;
+        try { headers.append("header", std::string(400, 'v')); }
+        catch (const std::bad_alloc&) {}
+        failAfter = -1;
+        assert(HttpByteCredit::used() == headers.allocatedBytes());
+    }
+    {
+        HttpHeaders headers;
+        assert(headers.enableNetworkCharge());
+        for (unsigned index = 0; index < HttpHeaders::MAX_NETWORK_HEADERS; ++index) headers.append("n", "v");
+        const auto bytes = headers.allocatedBytes();
+        bool refused = false;
+        try { headers.append("n", "v"); } catch (const HttpBudgetExhausted&) { refused = true; }
+        assert(refused && headers.size() == HttpHeaders::MAX_NETWORK_HEADERS && headers.allocatedBytes() == bytes);
+        assert(HttpByteCredit::used() == bytes);
+    }
+    {
+        HttpHeaders legacy;
+        for (unsigned index = 0; index <= HttpHeaders::MAX_NETWORK_HEADERS; ++index) legacy.append("n", "v");
+        assert(!legacy.enableNetworkCharge() && HttpByteCredit::used() == 0);
+    }
+    {
+        auto* originalBody = new BufferArray;
+        assert(originalBody->append(payload.data(), 7) == 7);
+        auto headers = std::make_shared<HttpHeaders>();
+        headers->append("source-header", "source-value");
+        {
+            HttpOpRequest operation;
+            operation.mReqURL = "https://invalid.example/fixture";
+            operation.mReqBody = originalBody;
+            operation.mReqHeaders = headers;
+            operation.mReqOptions = std::make_shared<HttpOptions>();
+            HttpByteCredit full;
+            assert(full.grow(HttpByteCredit::DATA_BYTES));
+            const auto refused = operation.reservePayloadBytes();
+            assert(!refused && refused.code == HE_QUEUE_FULL);
+            assert(operation.mReqBody == originalBody && originalBody->size() == 7 && headers->size() == 1);
+            full.resize(0);
+            failAfter = 0; // all byte/owner reservations use existing source storage
+            const auto accepted = operation.reservePayloadBytes();
+            failAfter = -1;
+            assert(accepted);
+            assert(HttpByteCredit::used() == operation.retainedBytes() + originalBody->allocatedBytes() + headers->allocatedBytes());
+        }
+        // Dropping the operation cannot reopen bytes held by original/model or
+        // parser owners. These are not copied into another pending list.
+        assert(HttpByteCredit::used() == originalBody->allocatedBytes() + headers->allocatedBytes());
+        originalBody->release();
+        headers.reset();
+        assert(HttpByteCredit::used() == 0);
+    }
+    {
+        HttpOpRequest operation;
+        auto headers = std::make_shared<HttpHeaders>();
+        for (unsigned index = 0; index <= HttpHeaders::MAX_NETWORK_HEADERS; ++index) headers->append("n", "v");
+        operation.mReqHeaders = headers;
+        assert(operation.reservePayloadBytes().code == HE_INVALID_ARG);
+        assert(headers->size() == HttpHeaders::MAX_NETWORK_HEADERS + 1 && HttpByteCredit::used() == 0);
+    }
+    assert(HttpByteCredit::used() == 0);
+    std::puts("actual allocated body/header capacities and last-owner credits: PASS saturation, fault rollback, recovery and reserved control bytes");
+}

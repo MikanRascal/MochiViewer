@@ -1,0 +1,280 @@
+#include "httppolicyrole.h"
+#include "_httpwait.h"
+// Only viewer/log/curl/queue boundaries are faked. Implementations below are
+// extracted verbatim from production; this fixture never sends any request.
+#include "llnetworkmetrics.h"
+#include "httpbytebudget.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <new>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #value); std::abort(); } } while (false)
+#define LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK
+#define LL_PROFILER_SET_THREAD_NAME(name)
+#define LL_ENDL '\n'
+#define LL_NEWLINE '\n'
+#define U64L(value) value##ULL
+static std::ostringstream output;
+static bool failLog = false;
+struct Log
+{
+    template<class T> Log& operator<<(const T& value)
+    { if (failLog) throw std::bad_alloc(); output << value; return *this; }
+};
+#define LL_INFOS(tag) ((void)(tag), Log())
+#define LL_DEBUGS(tag) ((void)(tag), Log())
+#define LL_WARNS(tag) ((void)(tag), Log())
+#define LL_ERRS() Log()
+#define LOG_UNHANDLED_EXCEPTION(tag) ((void)0)
+#define CRASH_ON_UNHANDLED_EXCEPTION(tag) std::abort()
+using U32 = uint32_t;
+using U64 = uint64_t;
+using S32 = int32_t;
+using F64 = double;
+using HttpTime = uint64_t;
+constexpr int CURLM_OK=0;
+static HttpTime policyTime = 10000000;
+static HttpTime totalTime() { return policyTime; }
+template<class T> static T llmin(T a, T b) { return (std::min)(a,b); }
+namespace boost { namespace this_thread { struct disable_interruption { disable_interruption() {} }; } }
+struct LLThread { static void registerThreadID() {} };
+struct LLContinueError {};
+struct LLMemory { static void logMemoryInfo(bool) {} };
+namespace LLError {
+struct LLUserWarningMsg { static void showOutOfMemory() {} };
+struct LLCallStacks { static void print() {} };
+}
+namespace LLCoreInt { struct HttpThread {}; }
+// Optional status payload is inert. The full production HttpStatus declaration
+// and terse formatter are extracted below, matching the status-allocation check.
+struct LLSD {};
+#define llassert(value) CHECK(value)
+static unsigned sleeps = 0;
+
+static void curl_slist_free_all(void*) {}
+namespace LLCore
+{
+static constexpr const char* LOG_CORE = "test";
+namespace AssetTrial { inline const char* label() { return "A_H1_BASELINE"; } inline bool enabled() { return false; } }
+struct HttpRequest { using policy_t = unsigned; static void getConnectionStats(unsigned, U64& requests, U64& connections) { requests = connections = 0; } };
+static constexpr int HTTP_TRACE_OFF = 0, HTTP_SERVICE_LOOP_SLEEP_NORMAL_MS = 2;
+// ACTUAL_HTTP_ERROR_ENUM
+// ACTUAL_HTTP_STATUS
+struct Body { unsigned size() const { return 7; } };
+struct HttpService;
+struct HttpOpRequest
+{
+    using ptr_t = std::shared_ptr<HttpOpRequest>;
+    enum EMethod { HOR_GET, HOR_POST, HOR_PUT, HOR_DELETE, HOR_PATCH, HOR_COPY, HOR_MOVE };
+    int mReqPolicy = 0, mTracing = 0;
+    EMethod mReqMethod = HOR_POST;
+    bool mRequestMayHaveBeenSent = false, mRequestResultRecorded = false, mConfirmedNoRequest = false;
+    int mPolicyRetries = 0, mPolicy503Retries = 0, mReplyRetryAfter = 0;
+    HttpTime mPolicyMinRetryBackoff = 1000, mPolicyMaxRetryBackoff = 100000, mPolicyRetryAt = 0;
+    uint64_t mMetricsEnqueuedUsec = 0;
+    bool mPolicyReadyRejected = false;
+    HttpByteCredit mScratchBytes;
+    HttpStatus mStatus;
+    unsigned mReplyLength = 0;
+    Body* mReplyBody = nullptr;
+    void* mCurlHeaders = nullptr;
+    char* mCurlTemp = nullptr;
+    unsigned mCurlTempLen = 0, starts = 0, replies = 0;
+    unsigned getHandle() const { return 1; }
+    void stageFromReady(HttpService*) { ++starts; }
+    void stageFromActive(HttpService*);
+    HttpStatus cancel();
+    void addAsReply() { ++replies; }
+};
+struct Queue
+{
+    using op = HttpOpRequest::ptr_t;
+    std::deque<op> values;
+    bool failPush = false;
+    bool rejectPush = false;
+    bool push(const op& value)
+    {
+        if (failPush) throw std::bad_alloc();
+        if (rejectPush) return false;
+        values.push_back(value);
+        return true;
+    }
+    bool empty() const { return values.empty(); }
+    const op& top() const { return values.front(); }
+    void pop() { values.pop_front(); }
+};
+using HttpReadyQueue = Queue;
+using HttpRetryQueue = Queue;
+struct HttpPolicyClass { long mThrottleRate = 0, mConnectionLimit = 1, mBusyBackoffMaxMs = 0; };
+struct HttpLibcurl;
+struct HttpPolicy;
+// Recovery/queue/native-launch boundaries are doubles in this metrics check;
+// actual ownership/fault behavior is exercised by http-service-allocation.
+static unsigned allocationNotes = 0, allocationFlushes = 0;
+static void flushAllocationFailures() { ++allocationFlushes; }
+struct HttpService
+{
+    enum ELoopSpeed { NORMAL = 0, REQUEST_SLEEP = 1 };
+    HttpPolicy* mPolicy = nullptr;
+    HttpLibcurl* mTransport = nullptr;
+    HttpOpRequest::ptr_t mIngressOp, mControlOp, mShutdownOp;
+    struct WaitQueue {
+        uint64_t wakeGeneration() { return 0; }
+        bool hasWork(bool,bool,bool) { return false; }
+        bool stopped() { return false; }
+        void stopQueue() {}
+        void waitForWake(unsigned,uint64_t) {}
+        uint64_t takeWakeFailures() { return 0; }
+    } queue;
+    WaitQueue* mRequestQueue = &queue;
+    enum class AllocationFailure { Delivery };
+    static void noteAllocationFailure(AllocationFailure = AllocationFailure::Delivery) noexcept { ++allocationNotes; }
+    unsigned mExitRequested = 0, mLastPolicy = 0, turns = 0, stops = 0;
+    HttpLibcurl& getTransport() { return *mTransport; }
+    bool processControlQueue() { return false; }
+    ELoopSpeed processRequestQueue(ELoopSpeed) { if (++turns == 2) mExitRequested = 1; return NORMAL; }
+    void shutdown() { ++stops; }
+    static constexpr int STOPPED = 2;
+    static int sState;
+    void threadRun(LLCoreInt::HttpThread* thread);
+};
+int HttpService::sState = 0;
+struct HttpLibcurl
+{
+    int active = 0;
+    unsigned blockedResumes = 0, resumeCalls = 0;
+    bool retained = false;
+    bool resumePending()
+    {
+        ++resumeCalls;
+        retained = blockedResumes != 0;
+        if (blockedResumes) --blockedResumes;
+        return !retained;
+    }
+    bool hasPending() const noexcept { return retained; }
+    HttpTime pendingDelay() const { return retained ? 10000 : HTTP_NO_DEADLINE; }
+    long nativeTimeout() const { return -1; }
+    int wait(unsigned,int& descriptors) { descriptors=0; ++sleeps; return 0; }
+    int getActiveCountInClass(unsigned) const { return active; }
+    static void countRetry(int) {}
+    HttpService::ELoopSpeed processTransport() { return HttpService::NORMAL; }
+};
+struct HttpPolicy
+{
+    struct ClassState;
+    std::vector<ClassState*> mClasses;
+    HttpService* mService = nullptr;
+    HttpTime nextStartDelay() const { return HTTP_NO_DEADLINE; } // separate production policy timer fixture
+    void addOp(const HttpOpRequest::ptr_t&);
+    bool retryOp(const HttpOpRequest::ptr_t&);
+    HttpService::ELoopSpeed processReadyQueue();
+};
+struct HTTPStats { static void dumpNetworkMetrics(uint64_t elapsedUsec) noexcept; };
+// ACTUAL_CLASS_STATE
+// ACTUAL_ADD_OP
+// ACTUAL_RETRY_OP
+// ACTUAL_PROCESS_READY
+// ACTUAL_FINAL_REPLY
+// ACTUAL_CANCEL
+// ACTUAL_SERVICE_LOOP
+}
+// ACTUAL_SUMMARY
+
+int main()
+{
+    using namespace LLCore;
+    using namespace LLNetworkMetrics;
+    HttpService service; HttpLibcurl transport; HttpPolicy policy;
+    HttpPolicy::ClassState state;
+    service.mPolicy = &policy; service.mTransport = &transport;
+    policy.mService = &service; policy.mClasses.push_back(&state);
+    auto op = std::make_shared<HttpOpRequest>();
+    policy.addOp(op); CHECK(op->mMetricsEnqueuedUsec && op->mPolicyRetries == 0);
+    transport.active = 1;
+    CHECK(policy.processReadyQueue() == HttpService::NORMAL && op->starts == 0);
+    transport.active = 0;
+    CHECK(policy.processReadyQueue() == HttpService::REQUEST_SLEEP && op->starts == 1);
+    CHECK(registry().classes[0].queueWait.take().count == 1);
+    op->mStatus = HttpStatus(504);
+    policy.retryOp(op); CHECK(op->mPolicyRetries == 1);
+    CHECK(methodStatus(1, 504, HE_REPLY_ERROR).entries.load() == 1);
+    CHECK(registry().classes[0].retryEntries.load() == 1);
+    CHECK(policy.processReadyQueue() == HttpService::NORMAL && op->starts == 1);
+    policyTime = op->mPolicyRetryAt;
+    CHECK(policy.processReadyQueue() == HttpService::REQUEST_SLEEP && op->starts == 2);
+    CHECK(registry().classes[0].retryWait.take().count == 1);
+    op->mStatus = HttpStatus(200);
+    op->stageFromActive(&service); CHECK(op->replies == 1);
+    CHECK(methodStatus(1, 200, 0).finalRequests.load() == 1);
+    op->mPolicyRetries = 3; op->cancel();
+    CHECK(op->replies == 2 && methodStatus(1, HttpStatus::LLCORE, HE_OP_CANCELED).finalRetries.load() == 3);
+    Body body; op->mReplyLength = 10; op->mReplyBody = &body;
+    op->mStatus = HttpStatus(200); op->stageFromActive(&service);
+    CHECK(methodStatus(1, HttpStatus::LLCORE, HE_INV_CONTENT_RANGE_HDR).finalRequests.load() == 1);
+    // Current ready admission returns explicit no-send backpressure; its
+    // rejected operation records no accepted enqueue or retry entry.
+    state.mReadyQueue.rejectPush = true;
+    auto refused = std::make_shared<HttpOpRequest>();
+    policy.addOp(refused);
+    CHECK(refused->mMetricsEnqueuedUsec == 0);
+    CHECK(refused->mPolicyReadyRejected && refused->replies == 1 && refused->mStatus.getStatus() == HE_QUEUE_FULL);
+    state.mReadyQueue.rejectPush = false;
+    state.mRetryQueue.failPush = true;
+    const auto retries = registry().classes[0].retryEntries.load();
+    const auto retryCount = refused->mPolicyRetries;
+    const auto retryAt = refused->mPolicyRetryAt;
+    try { policy.retryOp(refused); CHECK(false); } catch (const std::bad_alloc&) {}
+    CHECK(registry().classes[0].retryEntries.load() == retries);
+    CHECK(refused->mPolicyRetries == retryCount && refused->mPolicyRetryAt == retryAt);
+    state.mRetryQueue.failPush = false;
+    state.mRetryQueue.rejectPush = true;
+    refused->mStatus.markMayHaveBeenSent();
+    CHECK(!policy.retryOp(refused));
+    CHECK(refused->mStatus.getStatus() == HE_QUEUE_FULL && refused->mStatus.mayHaveBeenSent());
+    CHECK(refused->mPolicyRetries == retryCount && refused->mPolicyRetryAt == retryAt);
+    CHECK(registry().classes[0].retryEntries.load() == retries);
+    state.mRetryQueue.rejectPush = false;
+    failLog = true;
+    CHECK(policy.retryOp(refused)); // throwing diagnostics after commit cannot escape
+    failLog = false;
+    CHECK(refused->mPolicyRetries == retryCount + 1);
+    service.threadRun(nullptr);
+    // The final turn observes exit immediately after ingress, before sleeping.
+    CHECK(service.turns == 2 && service.stops == 1 && sleeps == 1);
+    CHECK(transport.resumeCalls == 2 && allocationFlushes == 1 && allocationNotes == 0);
+    CHECK(registry().serviceWakes.load() == 2 && registry().classes[0].inFlight.load() == 0);
+    // A blocked retained handoff is a real service-loop turn/wake too; it
+    // must not fetch ingress or promote policy work until resume succeeds.
+    const auto wakesBeforeBlocked = registry().serviceWakes.load();
+    service.turns = 0; service.stops = 0; service.mExitRequested = 0;
+    transport.resumeCalls = 0; transport.blockedResumes = 1; sleeps = 0;
+    service.threadRun(nullptr);
+    CHECK(service.turns == 2 && service.stops == 1 && sleeps == 2);
+    CHECK(transport.resumeCalls == 3 && transport.blockedResumes == 0);
+    CHECK(registry().serviceWakes.load() == wakesBeforeBlocked + 3);
+    CHECK(allocationFlushes == 3 && allocationNotes == 0);
+    output.str("");
+    retry(0, 1, 0, 28); finalRetry(1, 200, 0, 2);
+    queueStart(0, 0, 190000); queueStart(0, 0, 200001);
+    HTTPStats::dumpNetworkMetrics(60000000);
+    const auto log = output.str();
+    CHECK(log.find("http_service_turns_per_s=") != std::string::npos);
+    CHECK(log.find("status_type=0 status_code=28") != std::string::npos);
+    CHECK(log.find("queue_le_200ms=2 queue_gt_200ms=1") != std::string::npos);
+    CHECK(log.find("interval_cut=approximate") != std::string::npos);
+    CHECK(log.find("poll_gap_n=") != std::string::npos);
+    const auto failures = registry().summaryAllocationFailures.load();
+    failLog = true; HTTPStats::dumpNetworkMetrics(60000000); failLog = false;
+    CHECK(registry().summaryAllocationFailures.load() == failures + 1);
+    HTTPStats::dumpNetworkMetrics(60000000); // bounded retry at next scheduled emission
+    CHECK(registry().summaryAllocationFailures.load() == 0);
+    std::puts("production HTTP policy, final-reply, service and summary hooks PASS");
+}

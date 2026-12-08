@@ -1,0 +1,871 @@
+// Exact production seed callbacks and assignment/replacement boundaries with
+// in-memory HTTP/LLSD/poll/viewer doubles. No transport or viewer is linked.
+#include "llseedcapabilities.h"
+#include "llsafeurldisplay.h"
+#include <boost/signals2.hpp>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <list>
+#include <set>
+#include <chrono>
+#include <thread>
+#include <memory>
+#include <new>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+using U64 = std::uint64_t;
+using S32 = int;
+using F32 = float;
+using F64 = double;
+static U64 fakeNow = 0;
+static bool mainThread = true, appExiting = false, worldExists = true;
+static bool inWorldIteration = false, inChecker = false;
+static unsigned worldLookups = 0, pacedWaits = 0, peerServices = 0;
+static bool on_main_thread() { return mainThread; }
+#define LL_PROFILE_ZONE_SCOPED
+#define VK_HITCH_SCOPE(...)
+struct LLTimer { float getElapsedTimeF32() const { return 0; } };
+
+static unsigned failures = 0, checks = 0, posts = 0, notifications = 0;
+static unsigned gets = 0, featureNotifications = 0;
+static unsigned setupFaults = 0, publicationFaults = 0, readyFaults = 0, launchFaults = 0;
+static bool launchUnavailable = false;
+static unsigned featureSetupFaults = 0, featureStatusFaults = 0, featurePublicationFaults = 0;
+static std::function<void()> onSleep;
+static bool lateFault = false, allocationReply = false, subsetUnsupported = false, missingCritical = false;
+static std::function<void()> onPost, onPoll, onReady, onCancel;
+static std::function<void()> onGet;
+static std::ostringstream logs;
+#define LL_INFOS(...) logs
+#define LL_WARNS(...) logs
+#define LL_DEBUGS(...) logs
+#define LL_ENDL '\n'
+#define CHECK(c) do { ++checks; if (!(c)) { ++failures; std::fprintf(stderr, "FAIL line %d: %s\n",__LINE__,#c); } } while (0)
+struct LLSD
+{
+    enum Kind { Undefined, String, Map, Array, Integer } kind = Undefined;
+    std::string text;
+    int number = 0;
+    std::map<std::string, LLSD> map;
+    std::vector<LLSD> array;
+    LLSD() = default;
+    LLSD(const std::string& value) : kind(String), text(value) {}
+    LLSD(const char* value) : LLSD(std::string(value)) {}
+    LLSD(int value) : kind(Integer), number(value) {}
+    bool isMap() const { return kind == Map; }
+    bool isString() const { return kind == String; }
+    bool has(const std::string& key) const { return map.count(key); }
+    unsigned size() const { return kind == Map ? map.size() : kind == Array ? array.size() : 0; }
+    const std::string& asStringRef() const { return text; }
+    LLSD& operator[](const std::string& key) { kind = Map; return map[key]; }
+    const LLSD& operator[](const std::string& key) const
+    {
+        static LLSD empty;
+        const auto found = map.find(key);
+        return found == map.end() ? empty : found->second;
+    }
+    void append(const std::string& value) { kind = Array; array.emplace_back(value); }
+    auto beginArray() const { return array.begin(); }
+    auto endArray() const { return array.end(); }
+};
+struct AISAPI
+{
+    static const std::string INVENTORY_CAP_NAME, LIBRARY_CAP_NAME;
+    static void getCapNames(LLSD&);
+};
+/* PRODUCTION_AIS_NAMES */
+namespace LLNetworkMetrics { U64 nowUsec() noexcept { return fakeNow; } }
+namespace llcoro { void suspendUntilTimeout(F32 seconds) { fakeNow += U64(seconds * 1'000'000.f); if (onSleep) { auto callback = std::move(onSleep); onSleep = {}; callback(); } } }
+struct LLApp { static bool isExiting() { return appExiting; } };
+static bool gDisconnected = false, gDoDisconnect = false;
+constexpr int STATE_WORLD_INIT = 1;
+struct LLStartUp { static int getStartupState() { return STATE_WORLD_INIT; } };
+struct LLHost
+{
+    int value = 0;
+    std::string cap;
+    bool operator==(const LLHost& other) const { return value == other.value; }
+    bool operator!=(const LLHost& other) const { return !(*this == other); }
+    void setUntrustedSimulatorCap(const std::string& url) { cap = url; }
+};
+static std::ostream& operator<<(std::ostream& out, const LLHost& host) { return out << host.value; }
+class LLViewerRegion;
+struct Agent
+{
+    LLViewerRegion* mRegionp = nullptr;
+    LLViewerRegion* getRegion() const { return mRegionp; }
+    void setRegion(LLViewerRegion* regionp) { assign(regionp); }
+    std::string getInterestListMode() const { return "default"; }
+    void assign(LLViewerRegion* regionp);
+};
+static Agent gAgent;
+struct LLAppCoreHttp { enum { AP_CAPS = 12 }; int getPolicy(int policy) { return policy; } };
+struct LLAppViewer
+{
+    static LLAppViewer* instance() { static LLAppViewer app; return &app; }
+    LLAppCoreHttp core;
+    LLAppCoreHttp& getAppCoreHttp() { return core; }
+};
+namespace LLCore
+{
+constexpr int HE_BAD_ALLOC = 10;
+struct HttpRequest { static constexpr int DEFAULT_POLICY_ID = 0; };
+struct HttpOptions
+{
+    enum class Priority { Normal, Critical };
+    unsigned retries = 99, timeout = 0;
+    Priority priority = Priority::Normal;
+    void setRetries(unsigned value) { retries = value; }
+    void setTimeout(unsigned value) { timeout = value; }
+    void setPriority(Priority value) { priority = value; }
+};
+struct HttpStatus
+{
+    static constexpr int LLCORE = 2;
+    int type;
+    int code = 0;
+    explicit operator bool() const { return type >= 200 && type < 300; }
+    int getType() const { return type; }
+    int getStatus() const { return code; }
+};
+}
+struct Envelope { std::string url; LLSD names; LLCore::HttpOptions options; };
+static std::vector<Envelope> history;
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using wptr_t = std::weak_ptr<HttpCoroutineAdapter>;
+    HttpCoroutineAdapter(const char* name, int policy)
+    {
+        CHECK(policy == LLAppCoreHttp::AP_CAPS || policy == LLCore::HttpRequest::DEFAULT_POLICY_ID);
+        if (std::string_view(name) == "SimulatorFeatures" && featureSetupFaults) { --featureSetupFaults; throw std::bad_alloc(); }
+        if (setupFaults) { --setupFaults; throw std::bad_alloc(); }
+    }
+    static void serviceMainThread(int) {} // existing HTTP completion-lane boundary
+    void cancelSuspendedOperation()
+    {
+        if (onCancel) { auto callback = std::move(onCancel); onCancel = {}; callback(); }
+    }
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& value)
+    {
+        if (value["feature"].number && featureStatusFaults) { --featureStatusFaults; throw std::bad_alloc(); }
+        return {value.number, value["detail"].number};
+    }
+    LLSD getAndSuspend(const std::shared_ptr<LLCore::HttpRequest>&, const std::string&,
+                      const std::shared_ptr<LLCore::HttpOptions>& options)
+    {
+        ++gets;
+        CHECK(options->retries == 0 && options->timeout == 15);
+        if (onGet) { auto callback = std::move(onGet); onGet = {}; callback(); }
+        LLSD result; result["http_result"] = 200; result["http_result"]["feature"] = 1;
+        return result;
+    }
+    LLSD postAndSuspend(const std::shared_ptr<LLCore::HttpRequest>&, const std::string& url,
+                        const LLSD& names, const std::shared_ptr<LLCore::HttpOptions>& options)
+    {
+        CHECK(!inWorldIteration && !inChecker);
+        ++posts;
+        history.push_back({url, names, *options});
+        CHECK(options->retries == 0 && options->timeout > 0 && options->timeout <= 15);
+        const bool full = std::any_of(names.array.begin(), names.array.end(), [](auto& item) { return item.text == "InventoryAPIv3"; });
+        if (onPost) { auto callback = std::move(onPost); onPost = {}; callback(); }
+        if (lateFault) { lateFault = false; throw std::bad_alloc(); }
+        LLSD result;
+        result["http_result"] = 200;
+        if (allocationReply)
+        {
+            result["http_result"] = LLCore::HttpStatus::LLCORE;
+            result["http_result"]["detail"] = LLCore::HE_BAD_ALLOC;
+            return result;
+        }
+        if (subsetUnsupported && !full) { result["http_result"] = 400; return result; }
+        for (const auto& item : names.array)
+        {
+            if (missingCritical && !full && item.text == "UntrustedSimulatorMessage") continue;
+            result[item.text] = "https://caps.invalid/cap/FAKE_" + item.text;
+        }
+        return result;
+    }
+};
+}
+struct LLCoros
+{
+    struct Stop : std::exception {};
+    enum class LaunchStatus { Started, NotStartedAllocation, Unavailable };
+    struct LaunchResult { LaunchStatus status = LaunchStatus::Unavailable; std::string name; };
+    static LLCoros& instance() { static LLCoros coros; return coros; }
+    template<class F> LaunchResult tryLaunch(std::string_view name, F body)
+    {
+        if (launchFaults) { --launchFaults; return {LaunchStatus::NotStartedAllocation, {}}; }
+        if (launchUnavailable) return {LaunchStatus::Unavailable, {}};
+        try { body(); } catch (const Stop&) {}
+        return {LaunchStatus::Started, std::string(name)};
+    }
+};
+struct LLEventPoll
+{
+    static inline unsigned active = 0;
+    static void serviceMainThread(int) {} // existing poll completion-lane boundary
+    LLEventPoll(const std::string&, const LLHost&)
+    {
+        if (onPoll) { auto callback = std::move(onPoll); onPoll = {}; callback(); }
+        ++active;
+    }
+    ~LLEventPoll() { --active; }
+};
+using CapabilityMap = std::map<std::string, std::string>;
+struct LLViewerRegionImpl
+{
+    LLSeedCapabilities::Client mSeedClient;
+    LLCoreHttpUtil::HttpCoroutineAdapter::wptr_t mSeedAdapter;
+    CapabilityMap mCapabilities;
+    LLHost mHost;
+    LLEventPoll* mEventPoll = nullptr;
+    std::string mSeedEventURL;
+    std::array<char, LLSeedCapabilities::MAX_URL_BYTES> mSeedURL{};
+    size_t mSeedURLSize = 0;
+    bool mSeedErrorLogged = false;
+    U64 mFeatureWorkerSerial = 0;
+    U64 mFeatureNextDue = 0;
+    unsigned mFeatureStartFailures = 0;
+    bool mFeaturePending = false;
+    int mHttpResponderID = 0;
+    static LLViewerRegion* seedRegion(U64, U64, U64);
+    static void requestBaseCapabilitiesCoro(U64, U64, U64);
+    static void buildCapabilityNames(LLSD&);
+    static LLViewerRegion* featureRegion(U64, U64, U64);
+    static void requestSimulatorFeatureCoro(std::string, U64, U64, U64);
+};
+struct LLFrameTimer { static F64 getElapsedSeconds() { return F64(fakeNow) / 1'000'000; } };
+struct LLFloaterPermsDefault { static void sendInitialPerms() {} }; // no live write path
+struct ReadySignal : boost::signals2::signal<void(const U64&, LLViewerRegion*)>
+{
+    ReadySignal() { if (readyFaults) { --readyFaults; throw std::bad_alloc(); } }
+    void operator()(const U64& id, LLViewerRegion* region)
+    {
+        ++notifications;
+        boost::signals2::signal<void(const U64&, LLViewerRegion*)>::operator()(id, region);
+    }
+};
+class LLViewerRegion
+{
+public:
+    using caps_received_signal_t = ReadySignal;
+    using region_priority_list_t = std::set<LLViewerRegion*>;
+    static inline int sLastCameraUpdated = 0;
+    static void calcNewObjectCreationThrottle() {}
+    static F32 regionUpdateBudget(F32 value) { return value; }
+    static void idleCleanup(F32) {}
+    void idleUpdate(F32) { CHECK(inWorldIteration); } // renderer/object-cache boundary only
+    void lightIdleUpdate() { CHECK(inWorldIteration); }
+    unsigned getNumOfActiveCachedObjects() const { return 0; }
+    void checkLinksetHandoff() {}
+    static void serviceSeedClients();
+    using url_mapping_t = std::multimap<std::string, std::string>;
+    /* PRODUCTION_READY_ENUM */
+    LLViewerRegionImpl* mImpl = new LLViewerRegionImpl;
+    U64 mHandle;
+    bool mDead = false, alive = true, mSimulatorFeaturesReceived = false;
+    std::string mViewerAssetUrl;
+    url_mapping_t mCapURLMappings;
+    F64 mCapsReceivedAt = -1;
+    eCababilitiesState mCapabilitiesState = CAPABILITIES_STATE_INIT;
+    ReadySignal mCapabilitiesReceivedSignal;
+    explicit LLViewerRegion(U64 handle, LLHost host) : mHandle(handle)
+    {
+        mImpl->mHost = host;
+        mCapabilitiesReceivedSignal.connect([](const U64&, LLViewerRegion*)
+        {
+            auto callback = onReady;
+            if (callback) callback();
+        });
+    }
+    ~LLViewerRegion() { mDead = true; mImpl->mSeedClient.retire(); delete mImpl->mEventPoll; delete mImpl; }
+    const LLHost& getHost() const { return mImpl->mHost; }
+    bool isAlive() const { return alive; }
+    U64 getHandle() const { return mHandle; }
+    const U64& getRegionID() const { return mHandle; }
+    int getOriginGlobal() const { return 0; }
+    LLViewerRegionImpl* getRegionImplNC() { return mImpl; }
+    void setInterestListMode(const std::string&) {}
+    void setCapabilitiesError() { mCapabilitiesState = CAPABILITIES_STATE_ERROR; }
+    void requestSimulatorFeatures();
+    void launchSimulatorFeatures();
+    void publishSeedReady(caps_received_signal_t&);
+    void setSimulatorFeatures(const LLSD&)
+    {
+        mSimulatorFeaturesReceived = true; ++featureNotifications;
+        if (featurePublicationFaults) { --featurePublicationFaults; throw std::bad_alloc(); }
+    }
+    void setCapabilitiesReceived(bool);
+    bool capabilitiesReceived() const;
+    bool fullCapabilitiesReceived() const;
+    std::string getCapability(const std::string&) const;
+    void cancelSeedCapabilities();
+    void stopEventPoll();
+    void setSeedCapability(const std::string&);
+    void promoteSeedCapabilities();
+    void serviceSeedCapabilities();
+    void launchSeedRequest();
+    void stageSeedCapabilities(const LLSD&, const LLSD&);
+};
+void Agent::assign(LLViewerRegion* regionp) { /* PRODUCTION_AGENT_ASSIGNMENT */ }
+struct LLCrossingTrace
+{
+    static std::string regionLabel(LLViewerRegion*) { return "fake-region"; }
+    static void regionEvent(const std::string&) {}
+};
+struct LLWorld
+{
+    std::map<U64, LLViewerRegion*> regions;
+    using region_list_t = std::list<LLViewerRegion*>;
+    region_list_t mRegionList;
+    const auto& getRegionList() const { return mRegionList; }
+    unsigned mNumOfActiveCachedObjects = 0;
+    void updateRegionRing() { inWorldIteration = true; }
+    void updateRegions(F32);
+    void pumpTransportPeerContinuations() { CHECK(!inChecker); ++peerServices; }
+    static LLWorld* getInstance() { CHECK(worldExists); ++worldLookups; static LLWorld world; return &world; }
+    static bool instanceExists() { return worldExists; }
+    LLViewerRegion* getRegionFromHandle(U64 handle)
+    {
+        auto found = regions.find(handle); return found == regions.end() ? nullptr : found->second;
+    }
+    void flushRetiringRegions(const LLHost*, U64) {}
+    void removeRegion(LLHost host)
+    {
+        for (auto iter = regions.begin(); iter != regions.end(); ++iter)
+            if (iter->second->getHost() == host) { auto old = iter->second; regions.erase(iter); mRegionList.remove(old); delete old; return; }
+    }
+    LLViewerRegion* addRegion(U64 region_handle, const LLHost& host)
+    {
+        /* PRODUCTION_WORLD_REPLACEMENT */
+        regionp = new LLViewerRegion(region_handle, host); // geometry/transport boundary double
+        regions[region_handle] = regionp; mRegionList.push_back(regionp);
+        return regionp;
+    }
+    void connectStashed(LLViewerRegion* regionp, const std::string& seed)
+    {
+        struct { std::string mSeedCap; } rs{seed};
+        /* PRODUCTION_FRESH_STASH */
+    }
+};
+static void newRegionEntry(LLViewerRegion&) {} // debug-file sink double
+static std::string get_base_cap_url(const std::string& value)
+{
+    if (publicationFaults) { --publicationFaults; throw std::bad_alloc(); }
+    return value;
+}
+/* PRODUCTION_GLOBAL_ADMISSION */
+/* PRODUCTION_SCOPE */
+/* PRODUCTION_SEED_REGION */
+/* PRODUCTION_SEED_CORO */
+/* PRODUCTION_FULL_NAMES */
+/* PRODUCTION_CANCEL */
+/* PRODUCTION_STOP */
+/* PRODUCTION_SET_SEED */
+/* PRODUCTION_PROMOTE */
+/* PRODUCTION_SERVICE */
+/* PRODUCTION_SERVICE_CLIENTS */
+/* PRODUCTION_LAUNCH */
+/* PRODUCTION_STAGE */
+/* PRODUCTION_GET */
+/* PRODUCTION_FULL_READY */
+/* PRODUCTION_READY */
+/* PRODUCTION_SIGNAL_READY */
+/* PRODUCTION_PUBLISH_READY */
+/* PRODUCTION_FEATURE_REGION */
+/* PRODUCTION_FEATURE_CORO */
+/* PRODUCTION_FEATURE_MARK */
+/* PRODUCTION_FEATURE_LAUNCH */
+struct LLCullCamera { static bool isChanged() { return false; } };
+struct LLSpatialEntryData { static int getCurrentFrame() { return 0; } };
+namespace SLAvatarPlacement { void tick() {} }
+static int sNumActiveCachedObjects = 0;
+static void sample(int, unsigned) { inWorldIteration = false; }
+template<class T> T llmin(T left, T right) { return (std::min)(left, right); }
+/* PRODUCTION_WORLD_TICK */
+
+using S64 = long long;
+using LLTransportSteadyUsec = std::uint64_t;
+enum class LLTransportWakeResult { Woke, Unavailable };
+struct Wake
+{
+    bool observe(uint64_t& value) { value = 0; return true; }
+    LLTransportWakeResult waitUntil(uint64_t, LLTransportSteadyUsec deadline)
+    {
+        CHECK(!inChecker && !inWorldIteration);
+        ++pacedWaits;
+        std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::microseconds(deadline)));
+        fakeNow += 20000;
+        return LLTransportWakeResult::Woke;
+    }
+};
+using LLTransportMainWake = Wake; // native wake API boundary used by the actual HTTP-only helper
+struct LLMessageSystem
+{
+    bool transportOwnerActive() const { return true; }
+    std::shared_ptr<Wake> transportMainWakeOnMain() { static auto wake = std::make_shared<Wake>(); return wake; }
+    void pumpTransportCompletions(int) { CHECK(inChecker); }
+};
+static LLMessageSystem messageSystem;
+static LLMessageSystem* gMessageSystem = &messageSystem;
+static bool messagingTeardownPendingOnMain() { return false; }
+static unsigned gFrameCount = 0;
+struct LockMessageChecker
+{
+    explicit LockMessageChecker(LLMessageSystem*) { CHECK(!inChecker); inChecker = true; }
+    ~LockMessageChecker() { inChecker = false; }
+    bool checkMessages(S64) { return false; }
+};
+namespace llcoro { void suspend() {} } // no generic mainloop event or queued callback
+/* PRODUCTION_HTTP_PACED_TICK */
+/* PRODUCTION_PACED_TICK */
+static U64 gFirstSimHandle = 20;
+static std::string gFirstSimSeedCap = "https://seed.invalid/cap/FAKE_INITIAL";
+static unsigned startupFrames = 0;
+static void do_startup_frame() { ++startupFrames; }
+static bool initialStartupSeed()
+{
+    /* PRODUCTION_INITIAL_STARTUP */
+    return true;
+}
+
+static LLViewerRegion* makeRegion(U64 handle, int host = 1)
+{
+    return LLWorld::getInstance()->addRegion(handle, LLHost{host,{}});
+}
+static void clearWorld()
+{
+    gAgent.mRegionp = nullptr;
+    onPost = onPoll = onReady = onCancel = {};
+    onGet = onSleep = {};
+    auto& regions = LLWorld::getInstance()->regions;
+    for (auto entry : regions) delete entry.second;
+    regions.clear(); LLWorld::getInstance()->mRegionList.clear();
+    CHECK(LLEventPoll::active == 0);
+    CHECK(logs.str().find("FAKE_") == std::string::npos);
+    for (U64 i=1;i<=LLSeedCapabilities::MAX_WORKERS;++i) CHECK(sSeedWorkers.acquire((1ULL<<48) + i));
+    CHECK(!sSeedWorkers.acquire((1ULL<<49)));
+    for (U64 i=1;i<=LLSeedCapabilities::MAX_WORKERS;++i) sSeedWorkers.release((1ULL<<48) + i);
+    posts = notifications = setupFaults = publicationFaults = readyFaults = launchFaults = 0;
+    launchUnavailable = false;
+    featureSetupFaults = featureStatusFaults = featurePublicationFaults = 0;
+    gets = featureNotifications = 0;
+    subsetUnsupported = missingCritical = lateFault = allocationReply = false;
+    fakeNow = 0; history.clear(); logs.str("");
+    startupFrames = pacedWaits = peerServices = 0;
+}
+static void verifyFullCapabilitySet()
+{
+    // Frozen unique set from task base ad5ed38491826b7239ba6196a85d2bcb48d07ab9.
+    // Actual full builder and AIS names are extracted from production above.
+    // Baseline builder SHA256: b3e1ce4af6f1f8686722880a3ac4a647fe8024114d8a77a2ed75673408d9e887
+    const char* legacy[] = {
+        "AbuseCategories",
+        "AcceptFriendship",
+        "AcceptGroupInvite",
+        "AgentExperiences",
+        "AgentPreferences",
+        "AgentProfile",
+        "AgentState",
+        "AttachmentResources",
+        "AvatarPickerSearch",
+        "AvatarRenderInfo",
+        "CharacterProperties",
+        "ChatSessionRequest",
+        "CopyInventoryFromNotecard",
+        "CreateInventoryCategory",
+        "DeclineFriendship",
+        "DeclineGroupInvite",
+        "DirectDelivery",
+        "DispatchRegionInfo",
+        "EnvironmentSettings",
+        "EstateAccess",
+        "EstateChangeInfo",
+        "EventQueueGet",
+        "ExperiencePreferences",
+        "ExperienceQuery",
+        "ExtEnvironment",
+        "FetchInventory2",
+        "FetchInventoryDescendents2",
+        "FetchLib2",
+        "FetchLibDescendents2",
+        "FindExperienceByName",
+        "GetAdminExperiences",
+        "GetCreatorExperiences",
+        "GetDisplayNames",
+        "GetExperienceInfo",
+        "GetExperiences",
+        "GetMetadata",
+        "GetObjectCost",
+        "GetObjectPhysicsData",
+        "GroupAPIv1",
+        "GroupExperiences",
+        "GroupMemberData",
+        "GroupProposalBallot",
+        "HomeLocation",
+        "IncrementCOFVersion",
+        "InterestList",
+        "InventoryAPIv3",
+        "InventoryThumbnailUpload",
+        "IsExperienceAdmin",
+        "IsExperienceContributor",
+        "LSLSyntax",
+        "LandResources",
+        "LibraryAPIv3",
+        "MapLayer",
+        "MapLayerGod",
+        "MeshUploadFlag",
+        "ModifyMaterialParams",
+        "ModifyRegion",
+        "NavMeshGenerationStatus",
+        "NewFileAgentInventory",
+        "ObjectAnimation",
+        "ObjectMedia",
+        "ObjectMediaNavigate",
+        "ObjectNavMeshProperties",
+        "ParcelPropertiesUpdate",
+        "ParcelVoiceInfoRequest",
+        "ProductInfoRequest",
+        "ProvisionVoiceAccountRequest",
+        "ReadOfflineMsgs",
+        "RegionExperiences",
+        "RegionObjects",
+        "RegionSchedule",
+        "RemoteParcelRequest",
+        "RenderMaterials",
+        "RequestTaskInventory",
+        "RequestTextureDownload",
+        "ResourceCostSelected",
+        "RetrieveNavMeshSrc",
+        "SearchStatRequest",
+        "SearchStatTracking",
+        "SendPostcard",
+        "SendUserReport",
+        "SendUserReportWithScreenshot",
+        "ServerReleaseNotes",
+        "SetDisplayName",
+        "SimConsoleAsync",
+        "SimulatorFeatures",
+        "StartGroupProposal",
+        "TerrainNavMeshProperties",
+        "TextureStats",
+        "UntrustedSimulatorMessage",
+        "UpdateAgentInformation",
+        "UpdateAgentLanguage",
+        "UpdateAvatarAppearance",
+        "UpdateExperience",
+        "UpdateGestureAgentInventory",
+        "UpdateGestureTaskInventory",
+        "UpdateMaterialAgentInventory",
+        "UpdateMaterialTaskInventory",
+        "UpdateNotecardAgentInventory",
+        "UpdateNotecardTaskInventory",
+        "UpdateScriptAgent",
+        "UpdateScriptTask",
+        "UpdateSettingsAgentInventory",
+        "UpdateSettingsTaskInventory",
+        "UploadAgentProfileImage",
+        "UploadBakedTexture",
+        "UserInfo",
+        "ViewerAsset",
+        "ViewerBenefits",
+        "ViewerMetrics",
+        "ViewerStartAuction",
+        "ViewerStats",
+        "VoiceSignalingRequest",
+    };
+    LLSD requested;
+    LLViewerRegionImpl::buildCapabilityNames(requested);
+    std::set<std::string> actual;
+    for (const auto& name : requested.array) CHECK(actual.insert(name.asStringRef()).second);
+    CHECK(requested.size() == 113 && actual.size() == std::size(legacy));
+    for (auto name : legacy) CHECK(actual.count(name) == 1);
+    for (auto name : LLSeedCapabilities::CHILD_CAPS) CHECK(actual.count(std::string(name)) == 1);
+}
+int main()
+{
+    verifyFullCapabilitySet();
+    CHECK(!initialStartupSeed() && posts == 0 && gAgent.getRegion() == nullptr);
+    auto initial = makeRegion(gFirstSimHandle);
+    CHECK(initialStartupSeed() && startupFrames == 2);
+    CHECK(gAgent.getRegion() == initial && posts == 1 && initial->fullCapabilitiesReceived());
+    CHECK(history.back().options.priority == LLCore::HttpOptions::Priority::Critical);
+    CHECK(std::any_of(history.back().names.array.begin(), history.back().names.array.end(),
+                      [](const auto& name) { return name.text == "InventoryAPIv3"; }));
+    clearWorld();
+    auto region = makeRegion(1);
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_SEED");
+    CHECK(posts == 1 && region->capabilitiesReceived() && !region->fullCapabilitiesReceived());
+    CHECK(gets == 1 && featureNotifications == 1);
+    CHECK(history.back().options.priority == LLCore::HttpOptions::Priority::Normal);
+    for (unsigned i=0;i<10;++i) region->setSeedCapability("https://seed.invalid/cap/FAKE_SEED");
+    CHECK(posts == 1);
+    gAgent.assign(region);
+    CHECK(!region->capabilitiesReceived() && posts == 1); // assignment itself never yields/posts
+    region->serviceSeedCapabilities();
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && region->capabilitiesReceived());
+    CHECK(history.back().options.priority == LLCore::HttpOptions::Priority::Critical);
+    const auto fullCount = history.back().names.size();
+    CHECK(fullCount > std::size(LLSeedCapabilities::CHILD_CAPS) && fullCount <= LLSeedCapabilities::MAX_CAPS);
+    CHECK(region->mImpl->mCapabilities.size() <= LLSeedCapabilities::MAX_CAPS);
+    CHECK(LLEventPoll::active == 1); // full upgrade retains the same event URL/poll
+    gAgent.assign(nullptr); gAgent.assign(region); region->serviceSeedCapabilities();
+    CHECK(posts == 2); // cached full revisit
+    CHECK(gets == 2); // full grant refreshes features; cached full revisit adds no seed POST
+    auto same = LLWorld::getInstance()->addRegion(1, LLHost{1,{}});
+    CHECK(same == region && same->fullCapabilitiesReceived() && posts == 2);
+    auto replacement = LLWorld::getInstance()->addRegion(1, LLHost{2,{}});
+    CHECK(replacement->getCapability("Seed").empty() && !replacement->capabilitiesReceived() && posts == 2);
+    LLWorld::getInstance()->connectStashed(replacement, "https://seed.invalid/cap/FAKE_FRESH");
+    CHECK(posts == 3 && history.back().url == "https://seed.invalid/cap/FAKE_FRESH");
+    replacement->alive = false;
+    replacement = LLWorld::getInstance()->addRegion(1, LLHost{2,{}});
+    CHECK(replacement->getCapability("Seed").empty() && !replacement->capabilitiesReceived() && posts == 3);
+    clearWorld();
+
+    region = makeRegion(2);
+    onPost = [region] { gAgent.assign(region); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_RACE");
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && notifications == 1);
+    clearWorld();
+    region = makeRegion(3);
+    onPoll = [region] { gAgent.assign(region); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_POLL_RACE");
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && notifications == 1);
+    clearWorld();
+    for (bool missing : {false,true})
+    {
+        region = makeRegion(4);
+        subsetUnsupported = !missing; missingCritical = missing;
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_FALLBACK");
+        CHECK(posts == 2 && region->fullCapabilitiesReceived());
+        CHECK(fakeNow >= 250000 && history.back().options.priority == LLCore::HttpOptions::Priority::Normal);
+        clearWorld();
+    }
+    region = makeRegion(5);
+    gAgent.assign(region);
+    onPost = [] { LLWorld::getInstance()->removeRegion(LLHost{1,{}}); gAgent.assign(nullptr); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_TEARDOWN");
+    CHECK(posts == 1 && !LLWorld::getInstance()->getRegionFromHandle(5));
+    clearWorld();
+    region = makeRegion(6); gAgent.assign(region);
+    setupFaults = 3;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_OOM");
+    CHECK(posts == 0 && region->mCapabilitiesState == LLViewerRegion::CAPABILITIES_STATE_ERROR && fakeNow >= 750000);
+    clearWorld();
+    region = makeRegion(7); gAgent.assign(region); lateFault = true;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_UNCERTAIN");
+    CHECK(posts == 1 && !region->capabilitiesReceived());
+    clearWorld();
+    region = makeRegion(70); gAgent.assign(region); allocationReply = true;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_LATE_ALLOCATION_RESULT");
+    CHECK(posts == 1 && !region->capabilitiesReceived());
+    region->serviceSeedCapabilities();
+    CHECK(posts == 1); // explicit late OOM result must not replay an uncertain seed
+    clearWorld();
+    for (bool thrown : {false, true})
+    {
+        region = makeRegion(71);
+        onPost = [region] { gAgent.assign(region); };
+        lateFault = thrown; allocationReply = !thrown;
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_UNCERTAIN_PROMOTION");
+        region->serviceSeedCapabilities();
+        CHECK(posts == 1 && !region->capabilitiesReceived());
+        clearWorld();
+    }
+    region = makeRegion(8); gAgent.assign(region); publicationFaults = 2;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_PUBLICATION");
+    CHECK(posts == 1 && region->fullCapabilitiesReceived() && fakeNow >= 500000);
+    clearWorld();
+    region = makeRegion(80); gAgent.assign(region); readyFaults = 2;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_NOTIFICATION_PREP");
+    CHECK(posts == 1 && region->fullCapabilitiesReceived() && fakeNow >= 500000 && readyFaults == 0);
+    clearWorld();
+    region = makeRegion(81);
+    unsigned fullWaiter = 0;
+    onReady = [region, &fullWaiter]
+    {
+        gAgent.assign(region);
+        region->mCapabilitiesReceivedSignal.connect([&fullWaiter](const U64& id, LLViewerRegion* current)
+        {
+            CHECK(id == 81 && current->fullCapabilitiesReceived());
+            ++fullWaiter;
+        });
+    };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_PROMOTION_FROM_READY");
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && notifications == 2 && fullWaiter == 1);
+    clearWorld();
+    region = makeRegion(82); gAgent.assign(region);
+    unsigned retiredObserver = 0;
+    region->mCapabilitiesReceivedSignal.connect([&retiredObserver](const U64& id, LLViewerRegion*)
+    {
+        CHECK(id == 82); // the ID argument remains owned after deletion by an earlier listener
+        ++retiredObserver;
+    });
+    onReady = [] { LLWorld::getInstance()->removeRegion(LLHost{1,{}}); gAgent.assign(nullptr); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_RETIRE_FROM_READY");
+    CHECK(posts == 1 && retiredObserver == 1 && gets == 0 && !LLWorld::getInstance()->getRegionFromHandle(82));
+    clearWorld();
+    region = makeRegion(83); gAgent.assign(region);
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_RETIRED_URL");
+    CHECK(region->fullCapabilitiesReceived() && !region->getCapability("Seed").empty());
+    region->stopEventPoll(); region->stopEventPoll();
+    CHECK(!region->capabilitiesReceived() && !region->fullCapabilitiesReceived());
+    CHECK(region->getCapability("Seed").empty() && region->getCapability("ViewerAsset").empty());
+    region->serviceSeedCapabilities();
+    CHECK(posts == 1);
+    clearWorld();
+    region = makeRegion(84); subsetUnsupported = true;
+    onPost = [region] { onPost = [region] { gAgent.assign(region); }; };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_PROMOTE_DURING_FULL_FALLBACK");
+    CHECK(posts == 2 && region->fullCapabilitiesReceived());
+    CHECK(history[1].options.priority == LLCore::HttpOptions::Priority::Normal);
+    region->serviceSeedCapabilities(); CHECK(posts == 2); // do not cancel/downgrade/repeat the newer full
+    clearWorld();
+    region = makeRegion(9); gAgent.assign(region);
+    onReady = [] { throw std::bad_alloc(); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_LISTENER");
+    CHECK(posts == 1 && notifications == 1);
+    clearWorld();
+    region = makeRegion(10); gAgent.assign(region);
+    onPost = [region] { region->setSeedCapability("https://seed.invalid/cap/FAKE_NEW_GENERATION"); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_OLD_GENERATION");
+    CHECK(posts == 1 && notifications == 0 && !region->capabilitiesReceived());
+    region->serviceSeedCapabilities();
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && history.back().url == "https://seed.invalid/cap/FAKE_NEW_GENERATION");
+    clearWorld();
+    region = makeRegion(11); gAgent.assign(region);
+    onGet = [region] { region->setSeedCapability("https://seed.invalid/cap/FAKE_AFTER_FEATURE"); };
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_BEFORE_FEATURE");
+    CHECK(gets == 1 && featureNotifications == 0 && !region->mSimulatorFeaturesReceived);
+    region->serviceSeedCapabilities();
+    CHECK(posts == 2 && gets == 2 && featureNotifications == 1 && region->fullCapabilitiesReceived());
+    clearWorld();
+    CHECK(logs.str().find("FAKE_") == std::string::npos);
+    for (unsigned fail = 1; fail <= 3; ++fail)
+    {
+        region = makeRegion(85); featureSetupFaults = fail;
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_FEATURE_PREALLOCATION");
+        CHECK(posts == 1 && gets == (fail < 3 ? 1u : 0u));
+        CHECK(featureNotifications == (fail < 3 ? 1u : 0u) && !region->mImpl->mFeaturePending);
+        CHECK(fakeNow >= (fail < 3 ? fail : 2u) * 250000u);
+        if (fail == 3) CHECK(logs.str().find("SimulatorFeatures allocation exhausted") != std::string::npos);
+        clearWorld();
+    }
+    for (unsigned fail = 1; fail <= 3; ++fail)
+    {
+        region = makeRegion(86); featureStatusFaults = fail;
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_FEATURE_RETAINED_REPLY");
+        CHECK(posts == 1 && gets == 1); // status/prep retries retain successful GET result
+        CHECK(featureNotifications == (fail < 3 ? 1u : 0u) && !region->mImpl->mFeaturePending);
+        clearWorld();
+    }
+    region = makeRegion(87); featurePublicationFaults = 1;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_FEATURE_AFTER_ENTRY");
+    CHECK(posts == 1 && gets == 1 && featureNotifications == 1 && !region->mImpl->mFeaturePending);
+    LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(gets == 1 && featureNotifications == 1); // callback/publication partial failure never replayed
+    clearWorld();
+    for (bool cancel : {false, true})
+    {
+        region = makeRegion(88); featureSetupFaults = 1;
+        onSleep = [region, cancel]
+        {
+            if (cancel) region->stopEventPoll();
+            else region->setSeedCapability("https://seed.invalid/cap/FAKE_FEATURE_NEW_EPOCH");
+        };
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_FEATURE_OLD_EPOCH");
+        CHECK(posts == 1 && gets == 0 && featureNotifications == 0);
+        LLWorld::getInstance()->updateRegions(0.f);
+        CHECK(posts == (cancel ? 1u : 2u) && gets == (cancel ? 0u : 1u));
+        clearWorld();
+    }
+    // Actual foreground entry: no direct service call, no renderer/cache work
+    // may submit HTTP while the world still holds its iteration snapshot.
+    region = makeRegion(90);
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_SCHEDULER_NORMAL");
+    gAgent.assign(region);
+    CHECK(posts == 1 && !region->fullCapabilitiesReceived());
+    LLWorld::getInstance()->updateRegions(0.f); // light-cache/zero-time route still reaches final scheduler
+    CHECK(posts == 2 && region->fullCapabilitiesReceived());
+    clearWorld();
+    region = makeRegion(91);
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_SCHEDULER_PACED");
+    gAgent.assign(region);
+    CHECK(serviceTransportUntilRenderDeadline(std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+    CHECK(posts == 2 && region->fullCapabilitiesReceived() && pacedWaits > 0 && peerServices > 0);
+    CHECK(!inChecker && !inWorldIteration && startupFrames == 0); // no render/mainloop post drives the upgrade
+    clearWorld();
+    const auto beforeAbsent = worldLookups;
+    worldExists = false; LLViewerRegion::serviceSeedClients(); worldExists = true;
+    CHECK(worldLookups == beforeAbsent); // absent singleton is never recreated
+    for (unsigned flag = 0; flag < 4; ++flag)
+    {
+        mainThread = flag != 0; appExiting = flag == 1; gDisconnected = flag == 2; gDoDisconnect = flag == 3;
+        const auto beforeGuard = worldLookups;
+        LLViewerRegion::serviceSeedClients();
+        CHECK(worldLookups == beforeGuard);
+        mainThread = true; appExiting = gDisconnected = gDoDisconnect = false;
+    }
+    region = makeRegion(92); gAgent.assign(region); launchFaults = 2;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_NOT_STARTED_ALLOCATION");
+    CHECK(posts == 0 && launchFaults == 1);
+    LLWorld::getInstance()->updateRegions(0.f); CHECK(posts == 0 && launchFaults == 1);
+    fakeNow = 250000; LLWorld::getInstance()->updateRegions(0.f); CHECK(posts == 0 && launchFaults == 0);
+    fakeNow = 500000; LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(posts == 1 && region->fullCapabilitiesReceived());
+    clearWorld();
+    region = makeRegion(93); gAgent.assign(region); launchUnavailable = true;
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_START_UNAVAILABLE");
+    fakeNow = 500000; LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(posts == 0 && region->mImpl->mSeedClient.stopped());
+    clearWorld();
+    // Saturate admission to prepare pending clients without starting bodies.
+    for (U64 id = 1; id <= LLSeedCapabilities::MAX_WORKERS; ++id) CHECK(sSeedWorkers.acquire((1ULL<<50) + id));
+    for (U64 id = 100; id < 400; ++id)
+    {
+        region = makeRegion(id, int(id));
+        region->setSeedCapability("https://seed.invalid/cap/FAKE_SNAPSHOT_BOUND");
+    }
+    gAgent.assign(region); // agent is last in the world, still serviced first
+    for (U64 id = 1; id <= LLSeedCapabilities::MAX_WORKERS; ++id) sSeedWorkers.release((1ULL<<50) + id);
+    fakeNow = 250000;
+    onPost = []
+    {
+        const auto beforeRecursive = posts;
+        LLViewerRegion::serviceSeedClients();
+        CHECK(posts == beforeRecursive); // recursion must not submit another pending client
+    };
+    LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(posts <= LLSeedCapabilities::MAX_WORKERS && posts > 0);
+    CHECK(history.front().options.priority == LLCore::HttpOptions::Priority::Critical);
+    LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(posts == 300); // rotated window reaches every later child
+    clearWorld();
+    for (U64 id = 1; id <= LLSeedCapabilities::MAX_WORKERS; ++id) CHECK(sSeedWorkers.acquire((1ULL<<50) + id));
+    region = makeRegion(401, 401); gAgent.assign(region);
+    region->setSeedCapability("https://seed.invalid/cap/FAKE_SNAPSHOT_AGENT");
+    auto child = makeRegion(402, 402);
+    child->setSeedCapability("https://seed.invalid/cap/FAKE_SNAPSHOT_OLD_CHILD");
+    for (U64 id = 1; id <= LLSeedCapabilities::MAX_WORKERS; ++id) sSeedWorkers.release((1ULL<<50) + id);
+    fakeNow = 250000;
+    onPost = []
+    {
+        LLWorld::getInstance()->removeRegion(LLHost{402,{}});
+        makeRegion(402, 403); // same handle, fresh identity and no copied seed
+    };
+    LLWorld::getInstance()->updateRegions(0.f);
+    CHECK(posts == 1 && LLWorld::getInstance()->getRegionFromHandle(402)->getCapability("Seed").empty());
+    clearWorld();
+    std::printf("%u actual seed/agent/world callback checks, %u failures (all library/transport boundaries fake)\n", checks, failures);
+    return failures ? 1 : 0;
+}

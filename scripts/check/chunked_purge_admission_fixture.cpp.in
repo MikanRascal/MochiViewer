@@ -1,0 +1,228 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include <cstdlib>
+#include <new>
+#include <set>
+static bool denyAllocation = false;
+void* operator new(std::size_t size)
+{
+    if (denyAllocation) throw std::bad_alloc();
+    if (void* value = std::malloc(size ? size : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+using S32 = int;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using F32 = float;
+static constexpr int HTTP_FORBIDDEN = 403;
+struct LLUUID
+{
+    int value = 0;
+    static const LLUUID null;
+    void setNull() { value = 0; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+    bool operator<(LLUUID other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T> using LLPointer = std::shared_ptr<T>;
+struct LLInventoryCallback { unsigned calls = 0; };
+struct LLTimer { void reset() {} float getElapsedTimeF32() const { return 0; } };
+struct LLChunkedPurge { enum EMode { PURGE_CHILDREN, REMOVE_FOLDER }; };
+@CONSTANTS@
+@PHASE@
+@REQUEST@
+@JOB@
+@STATE@
+static State storage;
+State& state() { return storage; }
+@NODE@
+@PLAN@
+struct Category
+{
+    LLUUID parent;
+    bool protectedType = false;
+    LLUUID getParentUUID() const { return parent; }
+    int getPreferredType() const { return protectedType ? 1 : 0; }
+};
+using LLViewerInventoryCategory = Category;
+struct Model
+{
+    std::map<int, Category> categories;
+    Category* getCategory(LLUUID id)
+    { auto it = categories.find(id.value); return it == categories.end() ? nullptr : &it->second; }
+    bool isObjectDescendentOf(LLUUID child, LLUUID parent) const
+    {
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            if (child == parent) return true;
+            const auto found = categories.find(child.value);
+            if (found == categories.end()) return false;
+            child = found->second.parent;
+        }
+        return false;
+    }
+} gInventory;
+namespace LLFolderType { bool lookupIsProtectedType(int value) { return value != 0; } }
+struct LLInventoryCopyPacer
+{
+    static inline int copied = 0;
+    static bool hasPendingCopyFrom(LLUUID id) { return id.value == copied; }
+};
+static std::vector<Node> snapshot;
+static std::vector<Node> planNodes;
+std::vector<Node>& snapshot_nodes() { return planNodes; }
+void snapshot_tree(const LLUUID&, std::vector<Node>& nodes, S32& items)
+{ nodes = snapshot; items = 0; } // model snapshot boundary; actual planner follows
+@MAYTARGET@
+@MAKEPLAN@
+static bool stopped = false, finished = false;
+static unsigned notices = 0;
+void stop_all(const std::string&) { stopped = true; state().mPhase = PHASE_ADMISSION_PAUSED; }
+void finish_job(const std::string&) { finished = true; }
+static bool inventory_operation_admitted(const LLAdmission& value)
+{ if (!value.accepted()) ++notices; return value.accepted(); }
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) Log{}
+#define LL_ENDL 0
+template<class T> T llmax(T a, T b) { return std::max(a, b); }
+template<class T> T llmin(T a, T b) { return std::min(a, b); }
+struct AISAPI
+{
+    using completion_t = std::function<void(const LLUUID&)>;
+    using failure_t = std::function<void(S32, const std::string&)>;
+    static inline LLAdmission::Code next = LLAdmission::Code::Busy;
+    static inline unsigned submissions = 0;
+    static inline completion_t success;
+    static inline failure_t failure;
+    static bool isAvailable() { return true; }
+    static bool isTooManySubcategories(S32, const std::string&);
+    static LLAdmission RemoveCategory(const LLUUID&, const completion_t& ok, const failure_t& failed)
+    {
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        ++submissions;
+        success = ok; failure = failed;
+        return LLAdmission::admitted();
+    }
+    static LLAdmission PurgeDescendents(const LLUUID& id, const completion_t& ok, const failure_t& failed)
+    { return RemoveCategory(id, ok, failed); }
+};
+@TOOMANY@
+@RECHECK@
+@ONREPLY@
+@SEND@
+@HANDLE@
+static void reset()
+{
+    storage = {};
+    storage.mJobs.push_back(Job{});
+    storage.mJobs.front().mRoot = {1};
+    storage.mJobs.front().mRootParent = {0};
+    storage.mRootRefusedFolders = 4;
+    storage.mThreshold = 3;
+    gInventory.categories = {{1, {{0},false}}, {2,{{1},false}}, {3,{{2},false}}, {4,{{1},false}}};
+    snapshot = {{{1},4,false,false}, {{2},2,false,false}, {{3},1,false,false}, {{4},1,false,false}};
+    stopped = finished = false;
+    LLInventoryCopyPacer::copied = 0;
+    AISAPI::next = LLAdmission::Code::Busy;
+    AISAPI::submissions = notices = 0;
+    AISAPI::success = {}; AISAPI::failure = {};
+}
+int main()
+{
+    reset();
+    auto& s = state();
+    const std::string refusal = "fixture TOO MANY SUBCATEGORIES in request";
+    const std::string largeError(4097, 'x');
+    denyAllocation = true;
+    assert(AISAPI::isTooManySubcategories(403, refusal));
+    assert(!AISAPI::isTooManySubcategories(500, refusal));
+    assert(!AISAPI::isTooManySubcategories(403, largeError));
+    denyAllocation = false;
+    s.mReplyOK = true;
+    s.mRequest = REQ_REMOVE_SUBTREE;
+    denyAllocation = true;
+    for (int i = 0; i < 100000; ++i)
+    {
+        s.mTarget = {1000 + i}; // already absent after inert server success
+        handle_reply(s.mJobs.front());
+    }
+    denyAllocation = false;
+    assert(s.mRequestsOK == 100000 && !stopped);
+    reset();
+    assert(!may_target({1},4) && may_target({2},2));
+    auto plan = make_plan(s.mJobs.front());
+    assert(plan.mKind == Plan::TARGET && plan.mTarget.value == 2 && plan.mTargetFolders == 2);
+    // A definite splittable refusal lowers the single global threshold. No
+    // per-folder remembered request is required to reject the unchanged tree.
+    s.mTarget = plan.mTarget; s.mTargetFolders = 2;
+    s.mReplyOK = false; s.mReplyStatus = 403; s.mReplyTooMany = true;
+    handle_reply(s.mJobs.front());
+    assert(!stopped && s.mThreshold == 1 && !may_target({2},2));
+    plan = make_plan(s.mJobs.front());
+    assert(plan.mTarget.value == 3 && plan.mTargetFolders == 1);
+    // Inert server/model boundary removes the successful leaf; a shrunken
+    // formerly refused subtree is a different request, and may now be chosen.
+    gInventory.categories.erase(3);
+    snapshot.erase(snapshot.begin()+2); snapshot[0].mFolders = 3; snapshot[1].mFolders = 1;
+    s.mTarget = {3}; s.mReplyOK = true; s.mRequest = REQ_REMOVE_SUBTREE;
+    handle_reply(s.mJobs.front());
+    assert(!stopped && s.mRequestsOK == 1);
+    plan = make_plan(s.mJobs.front());
+    assert(plan.mTarget.value == 2 && plan.mTargetFolders == 1 && may_target({2},1));
+    // No smaller mutation exists after a unit refusal; explicit stop prevents
+    // a replay even when a later model snapshot still contains this folder.
+    s.mTarget = {2}; s.mTargetFolders = 1; s.mReplyOK = false;
+    handle_reply(s.mJobs.front()); assert(stopped && !AISAPI::submissions);
+    reset();
+    auto callback = std::make_shared<LLInventoryCallback>();
+    s.mJobs.front().mDoneCBs.push_back(callback);
+    const auto owners = callback.use_count();
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        send_request(s.mJobs.front(), {2}, 2, REQ_REMOVE_SUBTREE);
+        assert(s.mPhase == PHASE_WAIT_ADMISSION && !AISAPI::submissions);
+        assert(s.mJobs.front().mRoot.value == 1 && callback.use_count() == owners && !callback->calls);
+    }
+    AISAPI::next = LLAdmission::Code::AllocationDeferred;
+    for (unsigned i = 0; i < 3; ++i) send_request(s.mJobs.front(), {2}, 2, REQ_REMOVE_SUBTREE);
+    assert(s.mPhase == PHASE_ADMISSION_PAUSED && notices == 1 && !AISAPI::submissions);
+    assert(callback.use_count() == owners && !callback->calls);
+    // Explicit source resume is modeled here; accepted operation goes to the
+    // actual reply controller exactly once and is never reissued on failure.
+    s.mAdmissionAllocationAttempts = 0; s.mPhase = PHASE_PLAN;
+    AISAPI::next = LLAdmission::Code::Accepted;
+    send_request(s.mJobs.front(), {2}, 2, REQ_REMOVE_SUBTREE);
+    assert(s.mPhase == PHASE_WAIT_REPLY && AISAPI::submissions == 1);
+    AISAPI::failure(500, "uncertain response");
+    AISAPI::success(LLUUID::null); // duplicate cannot replace original failure
+    assert(s.mReplied && !s.mReplyOK && s.mReplyStatus == 500);
+    handle_reply(s.mJobs.front());
+    assert(stopped && AISAPI::submissions == 1 && !callback->calls);
+    reset();
+    // A reported success which did not remove its subtree never permits another
+    // request based on the inconsistent model. It stops without history growth.
+    s.mTarget = {2}; s.mReplyOK = true; s.mRequest = REQ_REMOVE_SUBTREE;
+    handle_reply(s.mJobs.front()); assert(stopped && !AISAPI::submissions);
+    reset();
+    LLInventoryCopyPacer::copied = 2;
+    send_request(s.mJobs.front(), {2},2,REQ_REMOVE_SUBTREE);
+    assert(stopped && !AISAPI::submissions);
+    reset(); gInventory.categories[2].protectedType = true;
+    send_request(s.mJobs.front(), {2},2,REQ_REMOVE_SUBTREE);
+    assert(stopped && !AISAPI::submissions);
+    std::cout << "actual purge planning/admission PASS: no history growth, strict smaller refusal, source retention and no duplicate/uncertain write replay\n";
+}

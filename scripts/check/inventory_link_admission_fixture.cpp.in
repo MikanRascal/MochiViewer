@@ -1,0 +1,59 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+#include <list>
+using U32=unsigned;
+static int fault=-1;
+void*operator new(size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+struct LLUUID{int value=0;static const LLUUID null;bool notNull()const{return value!=0;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}template<class U>LLPointer(const LLPointer<U>&p):std::shared_ptr<T>(p){}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+template<class T>using LLConstPointer=std::shared_ptr<const T>;
+struct LLInventoryObject{@OBJECT_LIST@int getType()const{return 1;}};
+struct LLAssetType{static bool lookupCanLink(int){return true;}};
+struct LLApp{static bool isExiting(){return false;}};
+struct NullLog{template<class T>NullLog&operator<<(T){return*this;}};
+#define LL_INFOS(...) NullLog()
+#define LL_ENDL 0
+static unsigned sLinkAlertMissing=0,sLinkAlertRequested=0,alerts=0;static bool sLinkAlertScheduled=false;
+void show_link_batch_alert(){}void doAfterInterval(void(*)(),float){++alerts;}
+static int gSavedSettings=0;
+template<class T>struct LLCachedControl{T value;LLCachedControl(int,const char*,T n):value(n){}operator T()const{return value;}};
+template<class T>T llclamp(T v,T lo,T hi){return std::min(std::max(v,lo),hi);}
+@CLASS@
+static LLAdmission::Code next=LLAdmission::Code::Busy;static unsigned submitted=0;
+static LLPointer<LLInventoryCallback> held;
+LLAdmission link_inventory_array(const LLUUID&,LLInventoryObject::const_object_list_t& objects,LLPointer<LLInventoryCallback> cb)
+{if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);submitted+=objects.size();held=cb;return LLAdmission::admitted();}
+@METHOD@
+struct Source:LLInventoryCallback{unsigned success=0,failure=0;void fire(const LLUUID&id)override{if(id.notNull())++success;else ++failure;}};
+int main()
+{
+    LLInventoryObject::const_object_list_t originals(120,std::make_shared<LLInventoryObject>());
+    LLPointer<LLInventoryCallback> callback=new Source;auto*source=static_cast<Source*>(callback.get());size_t cursor=0;
+    auto admit=[&]{return link_inventory_array_verified({7},originals,callback,cursor);};
+    for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::Closed,LLAdmission::Code::AllocationDeferred})
+    {next=code;assert(admit().code()==code&&!cursor&&!source->failure&&!source->success&&!alerts&&callback.use_count()==1);}
+    next=LLAdmission::Code::Accepted;
+    for(int i=0;i<10;++i)
+    {
+        fault=i;auto result=admit();fault=-1;
+        if(result.accepted()){assert(cursor==50);for(unsigned j=0;j<50;++j)held->fire({9});held.reset();cursor=0;}
+        else assert(result.code()==LLAdmission::Code::AllocationDeferred&&!cursor);
+        assert(!source->failure&&!alerts&&callback.use_count()==1);
+    }
+    assert(admit().accepted()&&cursor==50);for(unsigned j=0;j<50;++j)held->fire({9});held.reset();
+    next=LLAdmission::Code::Busy;auto submittedBefore=submitted;assert(!admit().accepted()&&cursor==50&&submitted==submittedBefore&&!source->failure);
+    next=LLAdmission::Code::Accepted;assert(admit().accepted()&&cursor==100);held->fire({9});held.reset();assert(source->failure==49&&alerts==1);
+    assert(admit().accepted()&&cursor==120);for(unsigned j=0;j<20;++j)held->fire({9});held.reset();
+    submittedBefore=submitted;assert(admit().accepted()&&cursor==120&&submitted==submittedBefore&&source->failure==49);
+    assert(callback.use_count()==1);
+    std::cout<<"actual verified-link cursor and refusal lifetime PASS\n";
+}

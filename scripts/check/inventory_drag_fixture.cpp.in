@@ -1,0 +1,66 @@
+// The actual classic root/model drag path, with injected bridge cargo/source responses.
+#include <cassert>
+#include <iostream>
+#include <vector>
+struct LLUUID { int value = 0; static const LLUUID null; bool operator==(const LLUUID& b) const { return value == b.value; } };
+const LLUUID LLUUID::null{};
+using uuid_vec_t = std::vector<LLUUID>;
+enum EDragAndDropType { DAD_NONE, DAD_OBJECT, DAD_CATEGORY, DAD_CLOTHING };
+struct LLFolderViewModelItem { virtual ~LLFolderViewModelItem() = default; };
+struct LLToolDragAndDrop
+{
+    enum ESource { SOURCE_AGENT, SOURCE_LIBRARY };
+    std::vector<EDragAndDropType> types;
+    uuid_vec_t ids;
+    ESource source = SOURCE_AGENT;
+    static LLToolDragAndDrop* getInstance() { static LLToolDragAndDrop tool; return &tool; }
+    void beginMultiDrag(const std::vector<EDragAndDropType>& kinds, const uuid_vec_t& values, ESource from, LLUUID)
+    { types = kinds; ids = values; source = from; }
+};
+struct LLFolderViewModelItemInventory : LLFolderViewModelItem
+{
+    EDragAndDropType type;
+    LLUUID uuid;
+    LLToolDragAndDrop::ESource source;
+    LLFolderViewModelItemInventory(EDragAndDropType kind, int id, LLToolDragAndDrop::ESource from) : type(kind), uuid{id}, source(from) {}
+    bool startDrag(EDragAndDropType* kind, LLUUID* id) const { *kind = type; *id = uuid; return type != DAD_NONE; }
+    auto getDragSource() const { return source; }
+};
+struct LLFolderViewModelInventory
+{
+    LLUUID mTaskID;
+    bool startDrag(std::vector<LLFolderViewModelItem*>&);
+};
+// ACTUAL_MODEL_DRAG
+struct LLFolderViewItem
+{
+    LLFolderViewModelItem* model;
+    LLFolderViewModelItem* getViewModelItem() { return model; }
+};
+struct LLFolderView
+{
+    using selected_items_t = std::vector<LLFolderViewItem*>;
+    selected_items_t mSelectedItems;
+    LLFolderViewModelInventory model;
+    auto getFolderViewModel() { return &model; }
+    bool startDrag();
+};
+// ACTUAL_ROOT_DRAG
+int main()
+{
+    LLFolderViewModelItemInventory object(DAD_OBJECT, 11, LLToolDragAndDrop::SOURCE_AGENT);
+    LLFolderViewModelItemInventory folder(DAD_CATEGORY, 12, LLToolDragAndDrop::SOURCE_AGENT);
+    LLFolderViewModelItemInventory clothing(DAD_CLOTHING, 13, LLToolDragAndDrop::SOURCE_AGENT);
+    LLFolderViewItem a{&object}, b{&folder}, c{&clothing};
+    LLFolderView root;
+    root.mSelectedItems = {&a, &b, &c};
+    assert(root.startDrag());
+    auto* tool = LLToolDragAndDrop::getInstance();
+    assert((tool->types == std::vector<EDragAndDropType>{DAD_OBJECT, DAD_CATEGORY, DAD_CLOTHING}));
+    assert((tool->ids == uuid_vec_t{{11}, {12}, {13}}));
+    assert(tool->source == LLToolDragAndDrop::SOURCE_AGENT);
+    object.source = folder.source = clothing.source = LLToolDragAndDrop::SOURCE_LIBRARY;
+    assert(root.startDrag() && tool->source == LLToolDragAndDrop::SOURCE_LIBRARY);
+    root.mSelectedItems.clear(); assert(!root.startDrag());
+    std::cout << "Actual classic root/model multi-cargo drag fixtures PASS\n";
+}

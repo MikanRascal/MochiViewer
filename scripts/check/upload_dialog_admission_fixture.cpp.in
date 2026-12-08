@@ -1,0 +1,433 @@
+// Actual source controllers/state. UI, files, codec, tracker, queue and asset API are inert.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using S32 = int; using U32 = unsigned; using U8 = unsigned char; using F32 = float;
+static int failAfter = -1;
+void* operator new(std::size_t bytes)
+{
+    if (failAfter >= 0 && failAfter-- == 0) { failAfter = -1; throw std::bad_alloc(); }
+    if (auto* pointer = std::malloc(bytes ? bytes : 1)) return pointer;
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+struct LLUUID { unsigned value = 0; std::string asString() const { return "id"; } static const LLUUID null; bool isNull() const { return !value; } bool notNull() const { return value; } };
+const LLUUID LLUUID::null{};
+using LLTransactionID = LLUUID;
+@ADMISSION@
+using Code = LLAdmission::Code;
+struct LLSD
+{
+    std::map<std::string, LLSD> fields;
+    std::string text;
+    unsigned number = 0;
+    LLSD() = default;
+    LLSD(const char* value) : text(value) {}
+    LLSD(std::string value) : text(std::move(value)) {}
+    LLSD(int value) : number(value) {}
+    LLSD(LLUUID value) : number(value.value) {}
+    LLSD& operator[](const std::string& key) { return fields[key]; }
+    const LLSD& operator[](const std::string& key) const { static const LLSD empty; auto it = fields.find(key); return it == fields.end() ? empty : it->second; }
+    LLSD& with(const std::string& key, const LLSD& value) { fields[key] = value; return *this; }
+    std::string asString() const { return text; }
+    LLUUID asUUID() const { return {number}; }
+};
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) QuietLog()
+#define LL_DEBUGS(...) QuietLog()
+#define llassert(value) assert(value)
+#define LL_WARNS(...) QuietLog()
+#define LL_ENDL 0
+struct LLStringUtil
+{
+    using format_map_t = std::map<std::string, std::string>;
+    static inline std::string null;
+    static void trim(std::string& value) { auto first = value.find_first_not_of(' '); value = first == value.npos ? "" : value.substr(first, value.find_last_not_of(' ') - first + 1); }
+    static void truncate(std::string& value, size_t limit) { if (value.size() > limit) value.resize(limit); }
+};
+template<class... Args> std::string llformat(const char*, Args...) { return "fixture"; }
+struct LLTrans { static std::string getString(const char*, const LLStringUtil::format_map_t& = {}) { return "fixture"; } };
+struct LLNotificationsUtil
+{
+    static inline unsigned alerts = 0;
+    static inline int selected = 0;
+    static inline std::function<void(const LLSD&, const LLSD&)> response;
+    static void add(const char*, const LLSD& = {}) { ++alerts; }
+    template<class Fn> static void add(const char*, const LLSD&, const LLSD&, Fn fn) { ++alerts; response = std::move(fn); }
+    static int getSelectedOption(const LLSD&, const LLSD&) { return selected; }
+    static void answer(int option) { selected = option; auto fn = std::move(response); if (fn) fn({}, {}); }
+};
+struct LLFloaterPerms { static U32 getNextOwnerPerms(const char*) { return 1; } static U32 getGroupPerms(const char*) { return 1; } static U32 getEveryonePerms(const char*) { return 1; } };
+struct LLFolderType { enum EType { FT_NONE }; }; struct LLInventoryType { enum EType { IT_NONE, IT_ANIMATION }; }; struct LLAssetType { enum EType { AT_ANIMATION }; };
+namespace LLAssetStorage { using LLStoreAssetCallback = std::function<void()>; }
+struct LLAudioClip { std::vector<int16_t> mSamples; std::string mFormatName = "WAV"; uint64_t getFrames() const { return mSamples.size(); } double getDuration() const { return double(getFrames()) / 10.; } };
+struct LLAudioSplitPart { uint64_t mStart = 0, mCount = 0; };
+constexpr double LLAUDIO_UPLOAD_LIMIT_SECONDS = 30.; constexpr unsigned LLAUDIO_UPLOAD_SAMPLE_RATE = 10;
+constexpr size_t DB_INV_ITEM_NAME_STR_LEN = 63;
+std::vector<LLAudioSplitPart> llaudio_plan_split(uint64_t count, unsigned rate, double secs)
+{
+    std::vector<LLAudioSplitPart> parts; const uint64_t step = static_cast<uint64_t>(rate * secs);
+    for (uint64_t i = 0; i < count; i += step) parts.push_back({i, std::min(step, count - i)});
+    return parts;
+}
+std::string llaudio_split_part_name(const std::string& name, size_t index, size_t, size_t limit) { return (name + std::to_string(index)).substr(0, limit); }
+struct Settings { double getF32(const char*) const { return 29.9; } bool getBOOL(const char*) const { return false; } } gSavedSettings;
+static bool gDisconnected = false;
+struct Agent { bool region = true; std::string getRegionCapability(const char*) const { return region ? "no-server" : ""; } void* getRegion() const { return region ? (void*)this : nullptr; } unsigned started = 0; void sendAnimationRequest(LLUUID, int) { ++started; } } gAgent;
+struct LLResourceUploadInfo
+{
+    using ptr_t = std::shared_ptr<LLResourceUploadInfo>;
+    size_t extraBytes = 0; U32 batch = 0;
+    LLResourceUploadInfo() = default;
+    template<class... Args> explicit LLResourceUploadInfo(Args&&...) {}
+    virtual ~LLResourceUploadInfo() = default;
+    virtual bool tracksProgress() const { return true; }
+    virtual void onCancelled() {}
+    virtual std::string getDisplayName() const { return "fixture"; }
+    virtual LLUUID finishUpload(LLSD&) { return {99}; }
+    virtual bool failedUpload(LLSD&, std::string&) { return false; }
+    void setAdditionalRetainedBytes(size_t bytes) { extraBytes = bytes; }
+    void setBatchId(U32 id) { batch = id; }
+};
+struct LLNewFileResourceUploadInfo : LLResourceUploadInfo
+{
+    template<class... Args> explicit LLNewFileResourceUploadInfo(Args&&...) {}
+    std::shared_ptr<const LLAudioClip> clip;
+    void setAudioClip(std::shared_ptr<const LLAudioClip> value, size_t, size_t, size_t, size_t) { clip = std::move(value); }
+};
+struct LLNewBufferedResourceUploadInfo : LLResourceUploadInfo
+{
+    using uploadFinish_f = std::function<void(LLUUID, LLSD)>;
+    using uploadFailure_f = std::function<bool(LLUUID, LLSD, std::string)>;
+    uploadFinish_f finish; uploadFailure_f failure;
+    LLNewBufferedResourceUploadInfo(const std::string&, LLUUID, const std::string&, const std::string&, int, LLFolderType::EType,
+        LLInventoryType::EType, LLAssetType::EType, U32, U32, U32, S32, LLUUID, bool, uploadFinish_f f, uploadFailure_f e)
+        : finish(std::move(f)), failure(std::move(e)) {}
+};
+struct LLViewerAssetUpload
+{
+    static bool CheckAdmission(const LLAdmission& admission) noexcept { if (admission.accepted()) return true; ++LLNotificationsUtil::alerts; return false; }
+};
+struct LLUploadTracker
+{
+    using batch_t = U32;
+    unsigned begins = 0, cancelledCount = 0; bool cancelledFlag = false;
+    static LLUploadTracker& instance() { static LLUploadTracker tracker; return tracker; }
+    U32 begin(const std::string&, S32, S32, bool, bool) { ++begins; return 1; }
+    bool isCancelled(U32 id) const { return id && cancelledFlag; }
+    void cancelled(U32, S32 count) { cancelledCount += count; }
+};
+struct LLUploadQueue
+{
+    struct Job
+    {
+        std::string mName; U32 mBatch = 0; size_t mRetainedBytes = 0;
+        std::function<void()> mBefore, mWork;
+        std::function<LLAdmission(std::function<void()>)> mAfter;
+        std::function<void(bool)> mCancel;
+        std::shared_ptr<LLResourceUploadInfo> mInfo;
+    };
+    Job held; bool occupied = false; Code next = Code::Busy; unsigned released = 0;
+    static LLUploadQueue& instance() { static LLUploadQueue queue; return queue; }
+    LLAdmission submit(const Job& job)
+    {
+        assert(!job.mWork && job.mRetainedBytes);
+        if (next != Code::Accepted) return LLAdmission::refused(next);
+        if (occupied || job.mRetainedBytes > 32 * 1024 * 1024 - 32768) return LLAdmission::refused(Code::Busy);
+        held = job; occupied = true; return LLAdmission::admitted({1});
+    }
+    void tick()
+    {
+        if (!occupied) return;
+        auto fn = held.mAfter;
+        const auto status = fn([&] { assert(occupied); held = {}; occupied = false; ++released; });
+        assert(status.accepted() == !occupied);
+    }
+    void reset() { assert(!occupied); held = {}; next = Code::Busy; released = 0; }
+};
+using LLWString = std::wstring;
+LLWString utf8str_to_wstring(const std::string& value) { return {value.begin(), value.end()}; }
+struct LLClipboard { static LLClipboard& instance() { static LLClipboard cb; return cb; } void copyToClipboard(const LLWString&, int, S32) {} };
+struct SLSoundUUIDList { static std::string asLines(const std::vector<LLUUID>&) { return "ids"; } static std::string asLslList(const std::vector<LLUUID>&, const std::string&, const std::string&) { return "ids"; } };
+@SOUNDCLASS@
+@PARTCLASS@
+static Code uploadCode = Code::Busy;
+static unsigned uploadCalls = 0, plainAccepted = 0;
+static std::array<unsigned, 512> partAccepted{};
+static LLResourceUploadInfo::ptr_t activeInfo;
+static bool synchronousPoseFailure = false, synchronousPoseSuccess = false;
+LLAdmission upload_new_resource(const LLResourceUploadInfo::ptr_t& info, LLAssetStorage::LLStoreAssetCallback = {}, void* = nullptr)
+{
+    ++uploadCalls;
+    if (uploadCode != Code::Accepted) return LLAdmission::refused(uploadCode);
+    if (auto part = std::dynamic_pointer_cast<LLSoundPartUploadInfo>(info))
+    {
+        assert(!activeInfo && part->mIndex < partAccepted.size());
+        ++partAccepted[part->mIndex]; activeInfo = info;
+    }
+    else
+    {
+        ++plainAccepted;
+        if (auto pose = std::dynamic_pointer_cast<LLNewBufferedResourceUploadInfo>(info))
+        {
+            if (synchronousPoseFailure) pose->failure({}, {}, "failed");
+            if (synchronousPoseSuccess) pose->finish({42}, {});
+        }
+    }
+    return LLAdmission::admitted({1});
+}
+@SOUNDMETHODS@
+struct Control { bool enabled = true; LLSD getValue() const { return "draft"; } void setEnabled(bool value) { enabled = value; } };
+using LLUICtrl = Control;
+struct LLFloater
+{
+    Control control; unsigned closed = 0;
+    virtual ~LLFloater() = default;
+    Control* getChildView(const char*) { return &control; }
+    template<class T> T* getChild(const char*) { return &control; }
+    void closeFloater(bool = false) { ++closed; }
+};
+template<class T> struct LLHandle { T* value = nullptr; T* get() const { return value; } };
+static bool affordable = true;
+bool can_afford_transaction(int) { return affordable; }
+struct LLFloaterNameDesc : LLFloater
+{
+    std::string mFilenameAndPath = "fixture.wav"; LLUUID mDestinationFolderId;
+    void onBtnOK(); S32 getExpectedUploadCost() const { return 1; }
+    void prepareUploadInfo(LLNewFileResourceUploadInfo&) {}
+};
+struct LLFloaterSoundPreview : LLFloaterNameDesc
+{
+    std::shared_ptr<const LLAudioClip> mClip; S32 mSplitCount = 3;
+    LLHandle<LLFloater> getHandle() { return {this}; }
+    void onBtnSoundOK();
+};
+@NAMEOK@
+@SOUNDOK@
+struct LLFloaterImagePreview : LLFloater
+{
+    void onBtnOK()
+    {
+        bool accepted = false;
+        LLResourceUploadInfo::ptr_t assetUploadInfo = std::make_shared<LLResourceUploadInfo>();
+        @IMAGE@
+    }
+};
+static bool writeOK = true, serializeOK = true;
+struct LLDataPackerBinaryBuffer { LLDataPackerBinaryBuffer(U8*, S32) {} S32 getCurrentSize() const { return 16; } };
+struct LLKeyframeMotion { S32 getFileSize() const { return 16; } LLUUID getID() const { return {1}; } bool serialize(LLDataPackerBinaryBuffer&) { return serializeOK; } };
+struct DummyAvatar { LLKeyframeMotion motion; unsigned removed = 0; LLKeyframeMotion* findMotion(LLUUID) { return &motion; } void removeMotion(LLUUID) { ++removed; } };
+struct AnimPreview { DummyAvatar avatar; DummyAvatar* getDummyAvatar() { return &avatar; } };
+struct LLKeyframeDataCache { static inline unsigned removed = 0; static void removeKeyframeData(LLUUID) { ++removed; } };
+struct LLFileSystem { enum { WRITE, APPEND }; LLFileSystem(LLUUID, LLAssetType::EType, int mode) { assert(mode == WRITE); } bool write(U8*, S32) { return writeOK; } };
+struct LLError { struct LLUserWarningMsg { static void showOutOfMemory() {} }; };
+struct LLAgentBenefitsMgr { static LLAgentBenefitsMgr& current() { static LLAgentBenefitsMgr mgr; return mgr; } S32 getAnimationUploadCost() const { return 0; } };
+struct LLFloaterBvhPreview : LLFloater
+{
+    AnimPreview preview; AnimPreview* mAnimPreview = &preview; LLUUID mMotionID, mTransactionID, mDestinationFolderId;
+    bool getEnabled() const { return true; }
+    static void onBtnOK(void* userdata);
+};
+@BVHOK@
+static unsigned stats = 0;
+namespace LLStatViewer { constexpr int SNAPSHOT = 1; }
+void add(int, int) { ++stats; }
+struct ViewerWindow { unsigned shutter = 0; void playSnapshotAnimAndSound() { ++shutter; } } viewer;
+static ViewerWindow* gViewerWindow = &viewer;
+struct LLImageRaw {};
+struct LLImageDataSharedLock { template<class T> explicit LLImageDataSharedLock(T) {} };
+template<class T> bool snapshot_image_missing(T value) { return !value; }
+struct LLSnapshotLivePreview
+{
+    std::shared_ptr<LLImageRaw> mPreviewImage = std::make_shared<LLImageRaw>(); S32 mDataSize = 42;
+    std::string getFilter() const { return ""; }
+    bool saveTexture(bool outfit_snapshot = false, std::string name = "");
+    static bool uploadSnapshotTexture(const LLImageRaw&, const std::string&, bool, std::string)
+    {
+        LLResourceUploadInfo::ptr_t assetUploadInfo = std::make_shared<LLResourceUploadInfo>();
+        bool uploaded = false;
+        @SNAPSHOT@
+    }
+};
+@SAVE@
+struct LLFloaterSnapshot : LLFloater
+{
+    LLSnapshotLivePreview preview;
+    LLSnapshotLivePreview* getPreviewView() { return &preview; }
+    unsigned postSaved = 0, failures = 0;
+    void postSave() { ++postSaved; }
+    void inventorySaveFailed() { ++failures; }
+    bool saveTexture();
+};
+struct LLFloaterSimpleSnapshot : LLFloaterSnapshot
+{
+    LLUUID getInventoryId() { return {1}; }
+    bool saveTexture();
+};
+struct LLPanelSnapshotInventory
+{
+    LLFloaterSnapshot* mSnapshotFloater = nullptr;
+    S32 calculateUploadCost() const { return 1; }
+    void performTimedAction(const LLSD&);
+};
+@SNAPSHOTCALLERS@
+static unsigned regionAfter = 0;
+void regionUpload()
+{
+    LLResourceUploadInfo::ptr_t info = std::make_shared<LLResourceUploadInfo>();
+    @REGION@
+    ++regionAfter;
+}
+constexpr int ANIM_REQUEST_START = 1;
+static int gAgentAvatarp = 1;
+bool isAgentAvatarValid() { return true; }
+struct SLPoseStudio { static SLPoseStudio& instance() { static SLPoseStudio studio; return studio; } bool isPosing(int) { return true; } void stopPosing(int) {} };
+struct StatusBar { S32 getBalance() const { return 100; } }; static StatusBar* gStatusBar = nullptr;
+struct SLPoseCreator { using report_f = std::function<void(const std::string&, LLSD)>; static void uploadAndPlay(const std::vector<U8>&, const std::string&, report_f); };
+@POSE@
+
+static auto params()
+{
+    LLSoundSplitUpload::Params p;
+    auto clip = std::make_shared<LLAudioClip>(); clip->mSamples.resize(900);
+    p.mClip = clip; p.mSourceFile = "fixture.wav"; p.mBaseName = "sound"; p.mDescription = "draft"; p.mCostPerClip = 1;
+    return p;
+}
+static void reset()
+{
+    assert(!activeInfo);
+    LLUploadQueue::instance().reset(); LLUploadTracker::instance() = {};
+    uploadCode = Code::Busy; uploadCalls = plainAccepted = stats = regionAfter = 0; partAccepted = {};
+    LLNotificationsUtil::response = {}; LLNotificationsUtil::alerts = 0;
+    synchronousPoseFailure = synchronousPoseSuccess = false;
+    affordable = writeOK = serializeOK = true; gDisconnected = false; gAgent.region = true;
+}
+static void finishPart(bool success)
+{
+    auto info = std::move(activeInfo); assert(info);
+    LLSD result; result["new_asset"] = LLUUID{55}; std::string reason = "terminal failure";
+    if (success) info->finishUpload(result); else info->failedUpload(result, reason);
+    // Duplicate terminals cannot change source/cursor or cause another submit.
+    if (success) info->finishUpload(result); else info->failedUpload(result, reason);
+}
+static void dialogRefusalAndAcceptance()
+{
+    for (auto code : {Code::Busy, Code::Closed, Code::TooLarge, Code::AllocationDeferred, Code::Unavailable, Code::Accepted})
+    {
+        reset(); uploadCode = code;
+        LLFloaterNameDesc name; name.onBtnOK();
+        LLFloaterImagePreview image; image.onBtnOK();
+        LLFloaterBvhPreview bvh; bvh.onBtnOK(&bvh);
+        LLSnapshotLivePreview snapshot; const auto shutter = viewer.shutter; const bool saved = snapshot.saveTexture();
+        regionUpload();
+        const bool accepted = code == Code::Accepted;
+        assert(name.closed == accepted && image.closed == accepted && bvh.closed == accepted);
+        assert(name.control.enabled != accepted && image.control.enabled != accepted);
+        assert(bvh.preview.avatar.removed == accepted);
+        assert(snapshot.mDataSize == (accepted ? 0 : 42) && viewer.shutter == shutter + accepted);
+        assert(saved == accepted && stats == accepted && regionAfter == accepted && uploadCalls == 5);
+        LLFloaterSnapshot classic; LLFloaterSimpleSnapshot simple;
+        assert(classic.saveTexture() == accepted && simple.saveTexture() == accepted);
+        assert(simple.closed == accepted && classic.preview.mDataSize == (accepted ? 0 : 42));
+        LLPanelSnapshotInventory panel; panel.mSnapshotFloater = &classic; panel.performTimedAction({});
+        assert(classic.postSaved == accepted && classic.failures == !accepted);
+    }
+    reset(); uploadCode = Code::Accepted; serializeOK = false;
+    LLFloaterBvhPreview bvh; bvh.onBtnOK(&bvh);
+    assert(!uploadCalls && !bvh.closed && !bvh.preview.avatar.removed);
+    serializeOK = true; writeOK = false; bvh.onBtnOK(&bvh);
+    assert(!uploadCalls && !bvh.closed && !bvh.preview.avatar.removed);
+    writeOK = true; bvh.onBtnOK(&bvh); assert(uploadCalls == 1 && bvh.closed == 1);
+}
+static void soundRootOwnership()
+{
+    using State = LLSoundSplitUpload::State;
+    auto& queue = LLUploadQueue::instance();
+    for (auto code : {Code::Busy, Code::Closed, Code::TooLarge, Code::AllocationDeferred})
+    {
+        reset(); auto source = LLSoundSplitUpload::create(params()); assert(source);
+        queue.next = code;
+        const auto status = source->start();
+        assert(status.code() == code && !queue.occupied && !source->mStarted && !uploadCalls);
+        assert(!LLUploadTracker::instance().begins && source->mNextPart == 0);
+        for (const auto& part : source->mParts) assert(part.mState == State::Pending);
+    }
+    reset(); auto source = LLSoundSplitUpload::create(params()); assert(source);
+    size_t charge = 0; assert(source->retainedBytes(32 * 1024 * 1024, charge));
+    assert(charge >= source->mParams.mClip->mSamples.capacity() * sizeof(int16_t));
+    queue.next = Code::Accepted; assert(source->start().accepted());
+    assert(queue.held.mRetainedBytes == charge && !uploadCalls && LLUploadTracker::instance().begins == 1);
+    for (unsigned i = 0; i < 3; ++i) { queue.tick(); assert(source->mNextPart == 0 && source->mParts[0].mState == State::Pending); }
+    assert(uploadCalls == 3 && !partAccepted[0]);
+    uploadCode = Code::Accepted; queue.tick(); assert(partAccepted[0] == 1 && source->mParts[0].mState == State::Uploading);
+    for (unsigned i = 0; i < 3; ++i) queue.tick();
+    assert(partAccepted[0] == 1);
+    finishPart(true);
+    uploadCode = Code::Busy; queue.tick(); assert(source->mNextPart == 1 && source->mParts[1].mState == State::Pending);
+    uploadCode = Code::Accepted; queue.tick(); assert(partAccepted[1] == 1);
+    finishPart(false); queue.tick(); assert(!queue.occupied && queue.released == 1 && !partAccepted[2]);
+    assert(partAccepted[0] == 1 && partAccepted[1] == 1); // Accepted failure is terminal, never retried.
+    reset(); source = LLSoundSplitUpload::create(params()); queue.next = Code::Accepted; uploadCode = Code::Accepted;
+    assert(source->start().accepted()); queue.tick();
+    LLUploadTracker::instance().cancelledFlag = true; queue.tick(); assert(queue.occupied && activeInfo);
+    activeInfo->onCancelled(); activeInfo.reset(); queue.tick(); assert(!queue.occupied && !partAccepted[1]);
+    reset(); source = LLSoundSplitUpload::create(params()); queue.next = Code::Accepted; uploadCode = Code::Accepted;
+    assert(source->start().accepted()); std::weak_ptr<LLSoundSplitUpload> weak = source;
+    for (size_t i = 0; i < source->getPartCount(); ++i) { queue.tick(); finishPart(true); }
+    queue.tick(); assert(!queue.occupied && LLNotificationsUtil::response);
+    source.reset(); assert(weak.expired()); // Completed toast pins IDs, not PCM/model.
+    reset(); auto p = params(); p.mSourceFile.reserve(17000);
+    auto refusal = LLAdmission::refused(Code::Unavailable);
+    assert(!LLSoundSplitUpload::create(p, &refusal) && refusal.code() == Code::TooLarge);
+    const auto clean = params();
+    for (int fault = 0; fault < 12; ++fault)
+    {
+        failAfter = fault; auto candidate = LLSoundSplitUpload::create(clean, &refusal); failAfter = -1;
+        if (!candidate) assert(refusal.code() == Code::AllocationDeferred);
+        assert(clean.mClip->mSamples.size() == 900);
+    }
+    for (int fault = 0; fault < 12; ++fault)
+    {
+        reset(); auto candidate = LLSoundSplitUpload::create(params()); queue.next = Code::Accepted;
+        failAfter = fault; const auto status = candidate->start(); failAfter = -1;
+        if (status.accepted())
+        {
+            LLUploadTracker::instance().cancelledFlag = true; queue.tick(); assert(!queue.occupied);
+        }
+        else assert(status.code() == Code::AllocationDeferred && !queue.occupied && !candidate->mStarted && !LLUploadTracker::instance().begins);
+    }
+    reset(); LLFloaterSoundPreview preview; preview.mClip = params().mClip; preview.onBtnSoundOK();
+    assert(!preview.closed); LLNotificationsUtil::answer(0); assert(!preview.closed && !queue.occupied && !LLUploadTracker::instance().begins);
+    queue.next = Code::Accepted; preview.onBtnSoundOK(); LLNotificationsUtil::answer(0); assert(preview.closed == 1 && queue.occupied);
+    LLUploadTracker::instance().cancelledFlag = true; queue.tick(); assert(!queue.occupied);
+}
+static void poseAdmissionAndSynchronousTerminal()
+{
+    for (unsigned scenario = 0; scenario < 4; ++scenario)
+    {
+        reset(); uploadCode = scenario ? Code::Accepted : Code::Busy;
+        synchronousPoseFailure = scenario == 2; synchronousPoseSuccess = scenario == 3;
+        unsigned uploading = 0, failed = 0, playing = 0;
+        SLPoseCreator::uploadAndPlay(std::vector<U8>(16), "pose", [&](const std::string& key, LLSD)
+        { uploading += key == "status_uploading"; failed += key == "status_upload_failed"; playing += key == "status_upload_playing"; });
+        assert(uploadCalls == 1);
+        assert(uploading == (scenario == 1) && failed == (scenario == 0 || scenario == 2) && playing == (scenario == 3));
+    }
+}
+int main()
+{
+    dialogRefusalAndAcceptance(); soundRootOwnership(); poseAdmissionAndSynchronousTerminal();
+    std::cout << "actual upload dialog admission/source ownership + bounded sound root state PASS\n";
+}

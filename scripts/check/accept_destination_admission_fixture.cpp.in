@@ -1,0 +1,118 @@
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <utility>
+#include <cctype>
+using F32=float;using F64=double;
+int fault=-1;
+void* operator new(std::size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void* p)noexcept{std::free(p);}void operator delete(void*p,std::size_t)noexcept{std::free(p);}
+struct LLUUID{
+ int value=0;LLUUID(int v=0):value(v){}static const LLUUID null;
+ bool notNull()const{return value!=0;}bool isNull()const{return !value;}
+ bool operator==(LLUUID b)const{return value==b.value;}bool operator!=(LLUUID b)const{return !(*this==b);}
+ std::string asString()const{return std::to_string(value);}
+};const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T>using LLPointer=std::shared_ptr<T>;
+namespace LLFolderType{enum EType{FT_NONE};}
+struct LLViewerInventoryCategory{
+ LLUUID id;std::string name;LLFolderType::EType getPreferredType()const{return LLFolderType::FT_NONE;}
+ const std::string&getName()const{return name;}LLUUID getUUID()const{return id;}
+};
+struct LLStringUtil{
+ static void toLower(std::string& s){for(char&c:s)c=std::tolower(static_cast<unsigned char>(c));}
+ static int compareInsensitive(std::string a,std::string b){toLower(a);toLower(b);return a.compare(b);}
+};
+struct LLInventoryObject{LLUUID getParentUUID(){return 1;}static void correctInventoryName(std::string&) {}};
+F64 clockNow=0;struct LLFrameTimer{static F64 getTotalSeconds(){return clockNow;}};
+namespace LLAvatarNameCache{struct callback_connection_t{bool connected()const{return false;}void disconnect(){}};}
+using inventory_func_type=std::function<void(const LLUUID&)>;
+struct LLViewerInventoryItem{};
+struct LLInventoryModel{
+ using cat_array_t=std::vector<LLPointer<LLViewerInventoryCategory>>;using item_array_t=std::vector<int>;
+ cat_array_t categories;bool complete=true,usable=true;int creates=0;size_t bytes=0;
+ bool objectVisible=false,moveThrows=false;int moves=0;LLInventoryObject object;LLViewerInventoryItem item;
+ LLInventoryObject*getObject(LLUUID){return objectVisible?&object:nullptr;}
+ LLViewerInventoryItem*getItem(LLUUID){return &item;}
+ void changeCategoryParent(LLViewerInventoryCategory*,LLUUID,bool){++moves;if(moveThrows)throw std::bad_alloc();}
+ void changeItemParent(LLViewerInventoryItem*,LLUUID,bool){++moves;if(moveThrows)throw std::bad_alloc();}
+ LLAdmission::Code next=LLAdmission::Code::Accepted;inventory_func_type held;
+ bool isInventoryUsable(){return usable;}bool isCategoryComplete(LLUUID){return complete;}
+ bool isObjectDescendentOf(LLUUID,LLUUID){return true;}
+ LLViewerInventoryCategory*getCategory(LLUUID id){for(auto&cat:categories)if(cat->id==id)return cat.get();return nullptr;}
+ void getDirectDescendentsOf(LLUUID,cat_array_t*&c,item_array_t*&i){c=&categories;i=nullptr;}
+ LLAdmission createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const inventory_func_type& cb,LLUUID,size_t retainedBytes)try{
+  ++creates;bytes=retainedBytes;if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);held=cb;return LLAdmission::admitted();
+ }catch(const std::bad_alloc&){return LLAdmission::refused(LLAdmission::Code::AllocationDeferred);}
+}gInventory;
+struct LLInventoryModelBackgroundFetch{int calls=0;static LLInventoryModelBackgroundFetch&instance(){static LLInventoryModelBackgroundFetch s;return s;}void start(LLUUID,bool){++calls;}};
+namespace SLAcceptDestination{bool isUsableFolder(LLUUID id,std::string* =nullptr){return id.notNull();}}
+struct NullLog{template<class T>NullLog&operator<<(const T&){return *this;}};
+#define LL_INFOS(...) NullLog()
+#define LL_WARNS(...) NullLog()
+#define LL_ENDL 0
+@RESOLVER@
+struct LLOfferInfo{LLUUID mObjectID{1},mFolderID{1};};
+void resolve(const LLOfferInfo&,const destination_cb_t&done){done(2);}
+std::vector<std::function<bool()>> timers;bool scheduleFault=false;
+void doPeriodically(std::function<bool()> callable,F32){if(scheduleFault)throw std::bad_alloc();timers.push_back(std::move(callable));}
+struct rlv_handler_t{static bool isEnabled(){return false;}};
+struct RlvFolderLocks{static RlvFolderLocks&instance(){static RlvFolderLocks s;return s;}bool canMoveFolder(LLUUID,LLUUID){return true;}bool canMoveItem(LLUUID,LLUUID){return true;}};
+@MOVESOURCE@
+int answered=0;LLUUID destination;
+void init(GiverResolve& r,const std::string& name="giver"){
+ r.mParent=2;r.mFallback=1;r.mDeadline=clockNow+20;r.mName=name;r.mNameReady=true;
+ r.mDone=[](LLUUID id){++answered;destination=id;};
+}
+void reset(){assert(active_resolvers==0);pending_creates().clear();gInventory=LLInventoryModel{};clockNow=0;answered=0;destination=0;fault=-1;}
+int main(){
+ for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::AllocationDeferred}){
+  reset();{GiverResolve r;init(r);gInventory.next=code;assert(!r.step());assert(gInventory.creates==1&&pending_creates().empty());
+   assert(!r.step()&&gInventory.creates==1);clockNow=.25;assert(!r.step());clockNow=.5;assert(r.step());assert(gInventory.creates==3&&answered==1&&destination==LLUUID(2));assert(r.step()&&answered==1);}
+ }
+ for(auto code:{LLAdmission::Code::Closed,LLAdmission::Code::TooLarge,LLAdmission::Code::Unavailable,LLAdmission::Code::Unsupported}){
+  reset();{GiverResolve r;init(r);gInventory.next=code;assert(r.step());assert(gInventory.creates==1&&pending_creates().empty()&&answered==1&&destination==LLUUID(2));}
+ }
+ reset();{
+  GiverResolve first;init(first);assert(!first.step());assert(gInventory.creates==1&&pending_creates().size()==1&&gInventory.bytes>=sizeof(PendingCreate));
+  clockNow=61;assert(first.step());assert(answered==1);prune_pending_creates();assert(pending_creates().size()==1);
+  GiverResolve later;init(later);assert(!later.step()&&gInventory.creates==1);gInventory.held(LLUUID::null);assert(later.step());assert(answered==2);
+  GiverResolve third;init(third);assert(!third.step());assert(third.step()&&gInventory.creates==1);assert(answered==3);
+ }
+ reset();{
+  GiverResolve r;init(r);assert(!r.step());gInventory.held(77);assert(r.step());assert(destination==LLUUID(2));
+  prune_pending_creates();assert(pending_creates().size()==1); // positive ID is not yet observable
+  auto cat=std::make_shared<LLViewerInventoryCategory>();cat->id=77;cat->name="giver";gInventory.categories.push_back(cat);
+  prune_pending_creates();assert(pending_creates().empty());GiverResolve later;init(later);assert(later.step());assert(gInventory.creates==1&&destination==LLUUID(77));
+ }
+ reset();{
+  for(size_t n=0;n<MAX_PENDING_CREATES;++n){GiverResolve r;init(r,"giver"+std::to_string(n));assert(!r.step());}
+  assert(pending_creates().size()==64&&pending_create_bytes()<=MAX_PENDING_CREATE_BYTES&&gInventory.creates==64);
+  GiverResolve overflow;init(overflow,"overflow");assert(overflow.step());assert(answered==1&&gInventory.creates==64&&destination==LLUUID(2));
+ }
+ reset();{
+  GiverResolve oversized;init(oversized,std::string(MAX_PENDING_CREATE_BYTES,'x'));assert(oversized.step());assert(gInventory.creates==0&&pending_creates().empty()&&destination==LLUUID(2));
+ }
+ for(int inject=0;inject<18;++inject){reset();{GiverResolve r;init(r,std::string(100,'n'));fault=inject;bool done=r.step();fault=-1;
+   if(!done){clockNow=.25;done=r.step();}if(!done){clockNow=.5;r.step();}
+   if(r.mCreate){auto before=gInventory.creates;clockNow=100;r.step();prune_pending_creates();GiverResolve later;init(later,std::string(100,'n'));later.step();assert(gInventory.creates==before);}
+   assert(pending_creates().size()<=64&&pending_create_bytes()<=MAX_PENDING_CREATE_BYTES);
+  }}
+ reset();{
+  LLOfferInfo offer;
+  for(size_t n=0;n<MAX_MOVE_WAITS+1;++n)moveAcceptedAgentOffer(offer);
+  assert(timers.size()==64&&active_move_waits==64&&gInventory.moves==0);
+  clockNow=31;for(auto&timer:timers)assert(timer());timers.clear();assert(active_move_waits==0);
+  scheduleFault=true;moveAcceptedAgentOffer(offer);scheduleFault=false;assert(timers.empty()&&active_move_waits==0&&gInventory.moves==0);
+  moveAcceptedAgentOffer(offer);assert(timers.size()==1&&active_move_waits==1);
+  gInventory.objectVisible=true;gInventory.moveThrows=true;
+  assert(timers.front()());timers.clear();assert(active_move_waits==0&&gInventory.moves==1); // ambiguous legacy void move not replayed
+ }
+
+}

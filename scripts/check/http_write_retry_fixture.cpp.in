@@ -1,0 +1,446 @@
+struct LogSink { template<typename T> LogSink& operator<<(const T&) { return *this; } };
+#define LL_DEBUGS(...) LogSink{}
+#define LL_INFOS(...) LogSink{}
+#define LL_ERRS(...) LogSink{}
+#define llassert(value) assert(value)
+#define U64L(value) value##ULL
+template<typename T> T llmin(T left, T right) { return std::min(left, right); }
+struct LLSD { int value = 0; };
+struct FakeCurl
+{
+    using Callback = int(*)(void*, char*, char*, int, int) noexcept;
+    Callback callback = nullptr;
+    void* data = nullptr;
+    CURLoption failOption = CURLOPT_LASTENTRY;
+    CURLcode failCode = CURLE_UNKNOWN_OPTION;
+    unsigned dataCalls = 0, functionCalls = 0, infoCalls = 0;
+    CURLINFO failInfo = CURLINFO_NONE;
+    long requestSize = 0, responseCode = 0, connectCode = 0, usedProxy = 0;
+    curl_off_t uploadSize = 0;
+    bool recycled = false;
+    long follow = -1, nobody = 0, bodySize = 0;
+    bool post = false, upload = false;
+    const char* customMethod = nullptr;
+};
+CURLcode fakeSetopt(CURL* handle, CURLoption option, void* data)
+{
+    auto& curl = *reinterpret_cast<FakeCurl*>(handle);
+    if (option == CURLOPT_PREREQDATA) ++curl.dataCalls;
+    if (option == curl.failOption) return curl.failCode;
+    if (option == CURLOPT_PREREQDATA) curl.data = data;
+    else assert(option == CURLOPT_POSTFIELDS && !data);
+    return CURLE_OK;
+}
+CURLcode fakeSetopt(CURL* handle, CURLoption option, long value)
+{
+    auto& curl = *reinterpret_cast<FakeCurl*>(handle);
+    if (option == CURLOPT_FOLLOWLOCATION) curl.follow = value;
+    if (option == CURLOPT_NOBODY) curl.nobody = value;
+    if (option == CURLOPT_POST) curl.post = value;
+    if (option == CURLOPT_UPLOAD) curl.upload = value;
+    if (option == CURLOPT_POSTFIELDSIZE_LARGE || option == CURLOPT_INFILESIZE_LARGE) curl.bodySize = value;
+    return CURLE_OK;
+}
+CURLcode fakeSetopt(CURL* handle, CURLoption option, const char* value)
+{
+    assert(option == CURLOPT_CUSTOMREQUEST);
+    reinterpret_cast<FakeCurl*>(handle)->customMethod = value;
+    return CURLE_OK;
+}
+template<typename T> void check_curl_easy_setopt(CURL* handle, CURLoption option, T value)
+{ assert(fakeSetopt(handle, option, value) == CURLE_OK); }
+CURLcode fakeSetopt(CURL* handle, CURLoption option, FakeCurl::Callback callback)
+{
+    auto& curl = *reinterpret_cast<FakeCurl*>(handle);
+    ++curl.functionCalls;
+    if (option == curl.failOption) return curl.failCode;
+    assert(option == CURLOPT_PREREQFUNCTION);
+    curl.callback = callback;
+    return CURLE_OK;
+}
+template<typename T> CURLcode fakeGetinfo(CURL* handle, CURLINFO info, T* value)
+{
+    auto& curl = *reinterpret_cast<FakeCurl*>(handle);
+    ++curl.infoCalls;
+    if (curl.recycled) return CURLE_BAD_FUNCTION_ARGUMENT;
+    if (info == curl.failInfo) return CURLE_UNKNOWN_OPTION;
+    switch (info)
+    {
+    case CURLINFO_REQUEST_SIZE: *value = T(curl.requestSize); break;
+    case CURLINFO_SIZE_UPLOAD_T: *value = T(curl.uploadSize); break;
+    case CURLINFO_RESPONSE_CODE: *value = T(curl.responseCode); break;
+    case CURLINFO_HTTP_CONNECTCODE: *value = T(curl.connectCode); break;
+    case CURLINFO_USED_PROXY: *value = T(curl.usedProxy); break;
+    default: assert(false);
+    }
+    return CURLE_OK;
+}
+void fakeFreeHeaders(curl_slist*) {}
+curl_slist* fakeAppend(curl_slist* list, const char*) { return list; }
+CURLMcode fakeRemove(CURLM*, CURL*) { return CURLM_OK; }
+struct FakeHandleCache
+{
+    void freeHandle(CURL* handle) { reinterpret_cast<FakeCurl*>(handle)->recycled = true; }
+};
+#undef curl_easy_setopt
+#undef curl_easy_getinfo
+#define curl_easy_setopt fakeSetopt
+#define curl_easy_getinfo fakeGetinfo
+#define curl_slist_free_all fakeFreeHeaders
+#define curl_slist_append fakeAppend
+#define curl_multi_remove_handle fakeRemove
+// FIXTURE_TESTS
+using Method = HttpOpRequest::EMethod;
+// Frozen original retry eligibility from 29a763bba949ebcd7179a7d008c66e479fb2b289.
+// Keep the GET/HEAD oracle independent of production HttpStatus::isRetryable().
+static bool baselineCurlRetry(int code)
+{
+    switch (code)
+    {
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_UPLOAD_FAILED:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_PARTIAL_FILE: return true;
+    default: return false;
+    }
+}
+static CURL* handle(FakeCurl& curl) { return reinterpret_cast<CURL*>(&curl); }
+static void configure(const HttpOpRequest::ptr_t& op, FakeCurl& curl)
+{ curl.recycled = false; op->mCurlHandle = handle(curl); op->configurePreRequest(handle(curl)); }
+struct CleanupHost
+{
+    CURLM* mMultiHandle = nullptr;
+    int active[32]{};
+    int* mActiveHandles = active;
+    struct ActiveBoundary { void erase(const HttpOpRequest::ptr_t&) {} } mActiveOps;
+    FakeHandleCache mHandleCache;
+    void retireCurl(const HttpOpRequest::ptr_t&);
+};
+// PRODUCTION_CURL_RETIRE
+static void completeResult(const HttpOpRequest::ptr_t& op, FakeCurl& curl, CURLcode status)
+{
+    CURL* handle = reinterpret_cast<CURL*>(&curl);
+    op->mCurlHandle = handle;
+    op->mCurlActive = true;
+    CleanupHost cleanup;
+    cleanup.mMultiHandle = reinterpret_cast<CURLM*>(&curl);
+    cleanup.active[op->mReqPolicy] = 1;
+// PRODUCTION_TRANSPORT_RESULT
+    cleanup.retireCurl(op);
+    assert(!op->mCurlHandle && !op->mCurlActive && !cleanup.active[op->mReqPolicy] && curl.recycled);
+}
+static void result(const HttpOpRequest::ptr_t& op, FakeCurl& curl, CURLcode code)
+{
+    op->mStatus = HttpStatus::fromCodeNoAlloc(HttpStatus::EXT_CURL_EASY, code);
+    completeResult(op, curl, code);
+}
+static void entered(const HttpOpRequest::ptr_t& op, FakeCurl& curl)
+{
+    assert(curl.callback && curl.callback(curl.data, nullptr, nullptr, 0, 0) == CURL_PREREQFUNC_OK);
+    ++op->sends; // Only a synthetic application-request stage, never a socket.
+}
+static void drainRetry(HttpPolicy& policy)
+{ while (!policy.mClasses[0]->mRetryQueue.empty()) policy.mClasses[0]->mRetryQueue.pop(); }
+
+int main()
+{
+    (void)LOG_CORE;
+    HttpService service;
+    HttpPolicy policy(&service);
+    // Actual policy handoff: texture semantic GETs finalize to their worker;
+    // mesh/control/HEAD retain the existing core authority, as do native errors.
+    for (const auto role : {HttpPolicyRole::Ordinary, HttpPolicyRole::Texture,
+                           HttpPolicyRole::TextureAux, HttpPolicyRole::Mesh2})
+    for (bool head : {false, true})
+    for (unsigned code : {404U, 429U, 499U, 500U, 503U, 599U})
+    {
+        policy.mClasses[0]->mRole = role;
+        policy.mClasses[0]->mOptions.mBusyBackoffMaxMs = 30000;
+        auto op = request(0);
+        op->mReqOptions = std::make_shared<HttpOptions>(); op->mReqOptions->setHeadersOnly(head);
+        op->mStatus = HttpStatus::fromCodeNoAlloc(code, HE_REPLY_ERROR);
+        const bool coreOwns = !(AssetTrial::textureRole(role) && !head) &&
+            (code == 429 || code == 499 || code >= 500);
+        assert(policy.stageAfterCompletion(op) == coreOwns);
+        assert(op->completions == unsigned(!coreOwns) && op->sends == 0);
+        drainRetry(policy);
+    }
+    for (const auto role : {HttpPolicyRole::Texture, HttpPolicyRole::TextureAux})
+    {
+        policy.mClasses[0]->mRole = role;
+        auto op = request(0);
+        op->mStatus = HttpStatus::fromCodeNoAlloc(HttpStatus::EXT_CURL_EASY, CURLE_RECV_ERROR);
+        assert(policy.stageAfterCompletion(op));
+        assert(op->mPolicyRetries == 1 && !op->completions);
+        drainRetry(policy);
+    }
+    policy.mClasses[0]->mRole = HttpPolicyRole::Ordinary;
+    policy.mClasses[0]->mOptions.mBusyBackoffMaxMs = 0;
+    const std::array<Method, 8> methods = {HttpOpRequest::HOR_GET, HttpOpRequest::HOR_POST,
+        HttpOpRequest::HOR_PUT, HttpOpRequest::HOR_DELETE, HttpOpRequest::HOR_PATCH,
+        HttpOpRequest::HOR_COPY, HttpOpRequest::HOR_MOVE, static_cast<Method>(999)};
+    unsigned cases = 0;
+    for (Method method : methods)
+    {
+        auto op = request(++cases);
+        op->mReqMethod = method;
+        op->mStatus = HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_RESPONSE_LIMIT);
+        op->mStatus.markMayHaveBeenSent();
+        assert(!policy.stageAfterCompletion(op));
+        assert(op->completions == 1 && !op->mPolicyRetries && !op->sends);
+        assert(op->delivered.mayHaveBeenSent() && op->delivered.getStatus() == HE_RESPONSE_LIMIT);
+    }
+    for (long busy : {0L, 1000L})
+    {
+        policy.mClasses[0]->mOptions.mBusyBackoffMaxMs = busy;
+        for (Method method : methods)
+        for (int code = 0; code < CURL_LAST; ++code)
+        {
+            auto op = request(++cases);
+            op->mReqMethod = method;
+            FakeCurl curl;
+            configure(op, curl);
+            result(op, curl, static_cast<CURLcode>(code));
+            const bool knownWrite = method >= HttpOpRequest::HOR_POST && method <= HttpOpRequest::HOR_MOVE;
+            const bool safe = code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST ||
+                code == CURLE_COULDNT_RESOLVE_PROXY;
+            const bool expected = !op->mStatus && (method == HttpOpRequest::HOR_GET || (knownWrite && safe)) &&
+                (baselineCurlRetry(code) || (busy && (code == CURLE_COULDNT_CONNECT || code == CURLE_OPERATION_TIMEDOUT)));
+            assert(policy.stageAfterCompletion(op) == expected);
+            assert(op->completions == (expected ? 0u : 1u));
+            assert(!op->sends);
+            if (!expected) assert(op->delivered == op->mStatus);
+            drainRetry(policy);
+        }
+        for (Method method : methods)
+        for (int code = 100; code <= 999; ++code)
+        {
+            auto op = request(++cases);
+            op->mReqMethod = method;
+            FakeCurl curl;
+            configure(op, curl);
+            entered(op, curl); // Headers may have reached the origin; empty body still unsafe.
+            completeResult(op, curl, CURLE_OK);
+            op->mStatus = HttpStatus::fromCodeNoAlloc(code,
+                code >= 200 && code <= 299 ? HE_SUCCESS : HE_REPLY_ERROR);
+            const bool expected = !op->mStatus && method == HttpOpRequest::HOR_GET &&
+                ((code >= 499 && code <= 599) || (busy && (code == 429 || code == 502 || code == 503 || code == 504)));
+            assert(policy.stageAfterCompletion(op) == expected);
+            assert(op->sends == 1 && op->completions == (expected ? 0u : 1u));
+            if (!expected) assert(op->delivered == op->mStatus);
+            drainRetry(policy);
+        }
+    }
+    policy.mClasses[0]->mOptions.mBusyBackoffMaxMs = 0;
+    for (Method method : methods)
+    for (CURLoption option : {CURLOPT_PREREQDATA, CURLOPT_PREREQFUNCTION})
+    for (CURLcode failure : {CURLE_OUT_OF_MEMORY, CURLE_UNKNOWN_OPTION, CURLE_BAD_FUNCTION_ARGUMENT})
+    {
+        auto op = request(++cases); op->mReqMethod = method;
+        FakeCurl curl; curl.failOption = option; curl.failCode = failure;
+        op->mCurlHandle = handle(curl);
+        failCount = 100;
+        const auto status = op->configureInitialFixture(); // Actual prepareRequest prefix, not a model.
+        assert(curl.dataCalls == 1 && curl.functionCalls == (option == CURLOPT_PREREQDATA ? 0u : 1u));
+        assert(!op->mPreRequestArmed && !op->mRequestMayHaveBeenSent && !curl.infoCalls);
+        if (method == HttpOpRequest::HOR_GET) assert(status); // HEAD shares this method.
+        else {
+            assert(!status && status.getType() == HttpStatus::EXT_CURL_EASY && status.getStatus() == failure);
+            op->mStatus = status;
+            op->stageFromActive(&service);
+            assert(op->completions == 1 && !op->sends && op->delivered == status);
+        }
+        assert(failCount == 100); // Preparation error reporting does not allocate.
+        failCount = 0;
+    }
+    for (Method method : methods)
+    {
+        if (method > HttpOpRequest::HOR_MOVE) continue;
+        for (bool explicitOptions : {false, true})
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            BufferArray body; body.payload = "synthetic original body";
+            const bool withBody = method == HttpOpRequest::HOR_POST || method == HttpOpRequest::HOR_PUT || method == HttpOpRequest::HOR_PATCH;
+            op->mReqBody = withBody ? &body : nullptr;
+            if (explicitOptions) {
+                op->mReqOptions = std::make_shared<HttpOptions>();
+                op->mReqOptions->setFollowRedirects(true);
+            }
+            FakeCurl curl; configure(op, curl); op->configureOptionsFixture();
+            assert(curl.follow == (method == HttpOpRequest::HOR_GET ? 1 : 0));
+            const char* selected = curl.customMethod ? curl.customMethod : curl.post ? "POST" : curl.upload ? "PUT" : "GET";
+            const std::array<const char*, 7> names = {"GET", "POST", "PUT", "DELETE", "PATCH", "COPY", "MOVE"};
+            assert(std::string(selected) == names[method]);
+            entered(op, curl);
+            if (method == HttpOpRequest::HOR_GET)
+                assert(curl.callback(curl.data, nullptr, nullptr, 0, 0) == CURL_PREREQFUNC_OK);
+            else {
+                std::array<char, 64> bytes{};
+                const size_t length = HttpOpRequest::readCallback(bytes.data(), 1, bytes.size(), op->getHandle());
+                assert(std::string(bytes.data(), length) == (withBody ? body.payload : std::string()));
+                if (withBody) assert(curl.bodySize == long(body.payload.size()));
+                assert(HttpOpRequest::seekCallback(op->getHandle(), 0, SEEK_SET) == 0);
+                // Auth negotiation/reused reconnect cannot send the original method/body twice.
+                assert(curl.callback(curl.data, nullptr, nullptr, 0, 0) == CURL_PREREQFUNC_ABORT);
+                result(op, curl, CURLE_ABORTED_BY_CALLBACK);
+                assert(!policy.stageAfterCompletion(op) && op->completions == 1 && op->sends == 1);
+                assert(op->delivered.mayHaveBeenSent() && body.payload == "synthetic original body");
+            }
+        }
+        for (int redirect : {301, 302, 303, 307, 308})
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            FakeCurl curl; configure(op, curl); op->configureOptionsFixture(); entered(op, curl);
+            if (method != HttpOpRequest::HOR_GET) assert(!curl.follow);
+            completeResult(op, curl, CURLE_OK);
+            op->mStatus = HttpStatus::fromCodeNoAlloc(redirect, HE_REPLY_ERROR);
+            assert(!policy.stageAfterCompletion(op) && op->delivered.getType() == redirect && op->sends == 1);
+            if (method != HttpOpRequest::HOR_GET) assert(op->delivered.mayHaveBeenSent());
+        }
+    }
+    assert(HttpOpRequest::preRequestCallback(nullptr, nullptr, nullptr, 0, 0) == CURL_PREREQFUNC_ABORT);
+    {
+        auto op = request(++cases); op->mReqMethod = HttpOpRequest::HOR_POST;
+        op->mStatus = HttpStatus::fromCodeNoAlloc(HttpStatus::EXT_CURL_EASY, CURLE_COULDNT_CONNECT);
+        assert(!op->mStatus.mayHaveBeenSent() && !op->mayRetryRequest()); // absence is not proof
+        FakeCurl curl; configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+        op->mStatus.markMayHaveBeenSent();
+        assert(!op->mayRetryRequest()); // positive uncertainty defeats other evidence
+    }
+    for (Method method : methods)
+    {
+        if (method == HttpOpRequest::HOR_GET) continue;
+        for (CURLoption option : {CURLOPT_PREREQDATA, CURLOPT_PREREQFUNCTION})
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            FakeCurl curl; curl.failOption = option;
+            configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+            assert(!op->mPreRequestArmed && !op->mayRetryRequest());
+            assert(!policy.stageAfterCompletion(op) && op->completions == 1);
+        }
+        for (CURLINFO info : {CURLINFO_REQUEST_SIZE, CURLINFO_SIZE_UPLOAD_T,
+                             CURLINFO_RESPONSE_CODE, CURLINFO_HTTP_CONNECTCODE, CURLINFO_USED_PROXY})
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            FakeCurl curl; curl.failInfo = info;
+            configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+            assert(!op->mayRetryRequest() && !policy.stageAfterCompletion(op));
+        }
+        for (int field = 0; field < 5; ++field)
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            FakeCurl curl;
+            if (field == 0) curl.requestSize = 1;
+            if (field == 1) curl.uploadSize = 1;
+            if (field == 2) curl.responseCode = 200;
+            if (field == 3) curl.connectCode = 200;
+            if (field == 4) curl.usedProxy = 1;
+            configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+            assert(!op->mayRetryRequest() && !policy.stageAfterCompletion(op));
+        }
+        for (CURLcode code : {CURLE_SSL_CONNECT_ERROR, CURLE_SEND_ERROR, CURLE_RECV_ERROR,
+                             CURLE_OPERATION_TIMEDOUT, CURLE_PARTIAL_FILE, CURLE_GOT_NOTHING})
+        {
+            auto op = request(++cases); op->mReqMethod = method;
+            FakeCurl curl; configure(op, curl); entered(op, curl);
+            // Zero upload, no read callback, and even zero request-size evidence cannot undo entry.
+            configure(op, curl); result(op, curl, code);
+            assert(op->mRequestMayHaveBeenSent && !op->mayRetryRequest());
+            assert(!policy.stageAfterCompletion(op) && op->sends == 1 && op->completions == 1);
+            assert(op->delivered.mayHaveBeenSent());
+        }
+        auto redirected = request(++cases); redirected->mReqMethod = method;
+        FakeCurl curl; configure(redirected, curl); entered(redirected, curl);
+        configure(redirected, curl); result(redirected, curl, CURLE_COULDNT_RESOLVE_HOST);
+        assert(!redirected->mayRetryRequest() && !policy.stageAfterCompletion(redirected));
+        assert(redirected->sends == 1 && redirected->delivered.mayHaveBeenSent());
+    }
+    // HEAD uses the existing GET + headers-only option, keeping identical retry selection.
+    {
+        auto op = request(++cases);
+        op->mReqOptions = std::make_shared<HttpOptions>(); op->mReqOptions->setHeadersOnly(true);
+        FakeCurl curl; configure(op, curl); op->configureOptionsFixture();
+        assert(curl.nobody == 1 && curl.follow == 1);
+        op->mStatus = HttpStatus::fromCodeNoAlloc(503, HE_REPLY_ERROR);
+        op->mReplyRetryAfter = 29;
+        assert(policy.stageAfterCompletion(op) && op->mPolicy503Retries == 1);
+        assert(op->mPolicyRetryAt == clockUsec + 29000000);
+        drainRetry(policy);
+    }
+    for (int retryAfter : {-1, 0, 1, 29, 30, 2147483647})
+    {
+        auto op = request(++cases); op->mStatus = HttpStatus::fromCodeNoAlloc(503, HE_REPLY_ERROR);
+        op->mReplyRetryAfter = retryAfter;
+        op->mPolicyMinRetryBackoff = 1000000; op->mPolicyMaxRetryBackoff = 20000000;
+        assert(policy.stageAfterCompletion(op));
+        const HttpTime delay = retryAfter > 0 && retryAfter < 30 ? HttpTime(retryAfter) * 1000000 : 1000000;
+        assert(op->mPolicyRetryAt == clockUsec + delay && op->mPolicy503Retries == 1);
+        drainRetry(policy);
+    }
+    {
+        auto op = request(++cases); op->mReqMethod = HttpOpRequest::HOR_POST;
+        op->mPolicyMinRetryBackoff = 1000000; op->mPolicyMaxRetryBackoff = 20000000;
+        FakeCurl curl;
+        for (int attempt = 0; attempt <= op->mPolicyRetryLimit; ++attempt)
+        {
+            configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+            assert(policy.stageAfterCompletion(op) == (attempt < op->mPolicyRetryLimit));
+            drainRetry(policy);
+        }
+        assert(op->mPolicyRetries == 5 && op->completions == 1 && !op->sends);
+    }
+    {
+        auto op = request(++cases); op->mReqMethod = HttpOpRequest::HOR_POST;
+        FakeCurl curl; configure(op, curl); entered(op, curl); result(op, curl, CURLE_RECV_ERROR);
+        op->failCompletion = true;
+        try { policy.stageAfterCompletion(op); assert(false); } catch (const std::bad_alloc&) {}
+        assert(op->pending && op->sends == 1 && !op->completions && op->mStatus.mayHaveBeenSent());
+        op->failCompletion = false;
+        // #1737 Pending terminal contract host: retry publication only, never execution/policy.
+        op->addAsReply(); op->addAsReply();
+        assert(op->completions == 1 && op->sends == 1 && op->delivered == op->mStatus);
+    }
+    {
+        auto op = request(++cases); op->mReqMethod = HttpOpRequest::HOR_POST;
+        FakeCurl curl;
+        failCount = 100;
+        configure(op, curl); result(op, curl, CURLE_COULDNT_CONNECT);
+        assert(op->mayRetryRequest() && failCount == 100); // scalar evidence does not allocate
+        failCount = 0;
+        op->mPolicyRetryLimit = 0;
+        assert(!policy.stageAfterCompletion(op) && op->completions == 1);
+    }
+    {
+        auto& heap = policy.mClasses[0]->mRetryQueue;
+        assert(heap.empty());
+        for (size_t index = 0; index < HttpRetryQueue::CAPACITY; ++index)
+        {
+            auto queued = request(++cases);
+            queued->mPolicyRetryAt = clockUsec + index;
+            assert(heap.push(queued));
+        }
+        auto op = request(++cases);
+        op->mReqMethod = HttpOpRequest::HOR_POST;
+        FakeCurl curl;
+        configure(op, curl);
+        result(op, curl, CURLE_COULDNT_CONNECT); // explicit proof no request sent
+        assert(op->mayRetryRequest());
+        const auto deadline = op->mPolicyRetryAt;
+        assert(!policy.stageAfterCompletion(op));
+        assert(op->completions == 1 && op->sends == 0 && op->mPolicyRetries == 0);
+        assert(op->mPolicyRetryAt == deadline && op->delivered.getStatus() == HE_QUEUE_FULL);
+        assert(heap.size() == HttpRetryQueue::CAPACITY);
+        while (!heap.empty()) heap.pop();
+        // A settled terminal write is never reissued after capacity recovers.
+        auto freshRead = request(++cases);
+        freshRead->mStatus = HttpStatus::fromCodeNoAlloc(503, HE_REPLY_ERROR);
+        assert(policy.stageAfterCompletion(freshRead) && heap.size() == 1);
+        assert(op->completions == 1 && op->sends == 0);
+        drainRetry(policy);
+    }
+    std::cout << cases << " actual status/policy/request fake-curl cases; GET/HEAD preserved; unsafe writes never replay\n";
+}

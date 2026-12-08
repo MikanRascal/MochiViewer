@@ -1,0 +1,104 @@
+// Actual policy role/classifier, queue wait and service wait-selection bodies.
+#include "httppolicyrole.h"
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+using HttpTime=uint64_t;
+using F64=double;
+namespace boost { namespace posix_time { using milliseconds=std::chrono::milliseconds; } }
+using HttpScopedLock=std::unique_lock<std::mutex>;
+struct CV
+{
+    std::condition_variable native;
+    std::atomic<unsigned> waits{0}, wakes{0};
+    void timed_wait(HttpScopedLock& lock,std::chrono::milliseconds delay)
+    { ++waits; if (native.wait_for(lock,delay)==std::cv_status::no_timeout) ++wakes; }
+};
+namespace LLCore
+{
+// ACTUAL_ERRORS
+struct HttpStatus { HttpStatus(int,int) {} static constexpr int LLCORE=2; };
+struct HttpRequest { using policy_t=unsigned; };
+struct Queue { bool occupied=false; bool empty() const { return !occupied; } };
+using HttpReadyQueue=Queue;
+using HttpRetryQueue=Queue;
+struct HttpPolicyClass { long mConnectionLimit=1; };
+struct HttpLibcurl
+{
+    std::array<int,32> counts{};
+    bool pending=false;
+    int getActiveCountInClass(unsigned id) const { return counts[id]; }
+    bool hasPending() const { return pending; }
+};
+struct HttpService;
+struct HttpPolicy
+{
+    struct ClassState;
+    std::vector<ClassState*> mClasses;
+    HttpService* mService=nullptr;
+    bool setClassRole(unsigned,HttpPolicyRole) noexcept;
+    bool onlyLongPollActive() const;
+};
+struct HttpRequestQueue
+{
+    Queue mQueue;
+    std::mutex mQueueMutex;
+    CV mQueueCV;
+    bool mQueueStopped=false;
+    void waitForWork(unsigned milliseconds);
+};
+struct HttpService
+{
+    bool mIngressOp=false, mControlOp=false, mShutdownOp=false;
+    HttpLibcurl* mTransport=nullptr;
+    HttpPolicy* mPolicy=nullptr;
+    HttpRequestQueue* mRequestQueue=nullptr;
+    HttpLibcurl& getTransport() { return *mTransport; }
+    void waitSelection()
+    {
+// ACTUAL_SELECTION
+    }
+};
+// ACTUAL_CLASS
+// ACTUAL_SET_ROLE
+// ACTUAL_CLASSIFIER
+// ACTUAL_WAIT
+}
+int main()
+{
+    using namespace LLCore;
+    HttpLibcurl transport; HttpService service; HttpPolicy policy; HttpRequestQueue queue;
+    service.mTransport=&transport; service.mPolicy=&policy; service.mRequestQueue=&queue;
+    policy.mService=&service;
+    HttpPolicy::ClassState first,second;
+    policy.mClasses={&first,&second};
+    assert(!policy.onlyLongPollActive()); // entirely idle does not select the long-poll cadence
+    transport.counts[1]=1;
+    assert(!policy.onlyLongPollActive()); // ordinary role, even if numeric ID happens to match a poll
+    assert(policy.setClassRole(1,HttpPolicyRole::LongPoll));
+    assert(!policy.setClassRole(2,HttpPolicyRole::LongPoll));
+    assert(!policy.setClassRole(1,static_cast<HttpPolicyRole>(99)));
+    assert(policy.onlyLongPollActive());
+    first.mReadyQueue.occupied=true; assert(!policy.onlyLongPollActive()); first.mReadyQueue.occupied=false;
+    first.mRetryQueue.occupied=true; assert(!policy.onlyLongPollActive()); first.mRetryQueue.occupied=false;
+    transport.counts[0]=1; assert(!policy.onlyLongPollActive()); transport.counts[0]=0;
+    queue.mQueue.occupied=true; // wait selection returns immediately if new ingress is already present
+    service.waitSelection(); assert(queue.mQueueCV.waits.load()==0);
+    queue.mQueue.occupied=false; queue.mQueueStopped=true;
+    queue.waitForWork(20); assert(queue.mQueueCV.waits.load()==0); queue.mQueueStopped=false;
+    // Native CV boundary: publication during the wait wakes it. Longer test
+    // timeout avoids a scheduling-flaky latency assertion; production passes 20.
+    std::thread waiter([&]{ queue.waitForWork(2000); });
+    const auto bound=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while (!queue.mQueueCV.waits.load() && std::chrono::steady_clock::now()<bound) std::this_thread::yield();
+    assert(queue.mQueueCV.waits.load());
+    { std::lock_guard<std::mutex> lock(queue.mQueueMutex); queue.mQueue.occupied=true; }
+    queue.mQueueCV.native.notify_all(); waiter.join(); assert(queue.mQueueCV.wakes.load()==1);
+}

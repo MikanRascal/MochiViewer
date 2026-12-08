@@ -1,0 +1,165 @@
+// Exact production recursive-copy source and public producers. Model, UUID,
+// LLSD, refcounts, clock and write admission are explicit inert boundaries.
+@BOUNDARIES@
+using U32 = std::uint32_t;
+using nullary_func_type = std::function<void()>;
+void no_op() {}
+@BOOST_CALLBACK@
+struct Settings {} gSavedSettings;
+template<class T> struct LLCachedControl
+{
+    T value;
+    LLCachedControl(Settings&, const char*, T initial) : value(initial) {}
+    operator T() const { return value; }
+};
+template<class T> T llmax(T left, T right) { return std::max(left, right); }
+template<class T> T llclamp(T value, T low, T high) { return std::clamp(value, low, high); }
+constexpr int PERM_COPY = 1;
+struct LLMarketplaceData
+{
+    size_t waiting = 0, decrements = 0;
+    static LLMarketplaceData& instance() { static LLMarketplaceData value; return value; }
+    void setValidationWaiting(const LLUUID&, size_t count) { waiting = count; }
+    void decrementValidationWaiting(const LLUUID&)
+    { assert(waiting > 0); --waiting; ++decrements; }
+};
+void update_folder_cb(const LLUUID&) { ++gInventory.updates; }
+@COPY_FOLDER_CB@
+#define private public
+@SOURCE@
+#undef private
+@PRODUCERS@
+using Source = LLInventoryFolderCopySource;
+void reset()
+{
+    failAt = -1;
+    for (auto& source : Source::sources()) source.reset();
+    Source::retainedBytes() = 0;
+    callbacks.clear(); createCallbacks.clear(); replies.clear(); attempted.clear(); accepted.clear(); replyIndex = 0;
+    LLNotificationsUtil::popup = {};
+    gInventory = {};
+    LLMarketplaceData::instance() = {};
+    LLTimer::now = 0;
+    gDisconnected = false;
+    LLApp::exiting = false;
+    for (unsigned id = 1; id <= 6; ++id)
+    { LLPointer<LLViewerInventoryItem> item = new LLViewerInventoryItem; item->id = id; gInventory.items[id] = item; }
+    for (unsigned id : {700u, 701u, 702u})
+    { LLPointer<LLViewerInventoryCategory> category = new LLViewerInventoryCategory; category->id = id; gInventory.categories[id] = category; }
+    gInventory.treeFolders[700] = {gInventory.categories[701], gInventory.categories[702]};
+    gInventory.treeFolders[701] = {};
+    gInventory.treeFolders[702] = {};
+    gInventory.treeItems[700] = {gInventory.items[1], gInventory.items[2], gInventory.items[3]};
+    gInventory.treeItems[701] = {gInventory.items[4]};
+    gInventory.treeItems[702] = {gInventory.items[5], gInventory.items[6]};
+}
+void tick() { LLTimer::now += 0.2; Source::pump(nullptr); }
+void receiveFolders()
+{
+    const auto pending = createCallbacks;
+    for (size_t index = 0; index < pending.size(); ++index)
+    { pending[index](unsigned(800 + index)); pending[index](999); }
+}
+void receiveItems()
+{
+    auto pending = std::move(callbacks);
+    callbacks.clear();
+    for (auto& callback : pending) if (callback) { callback->fire(1234); callback->fire(1234); }
+    pending.clear();
+}
+void drain(unsigned steps = 100)
+{
+    for (unsigned index = 0; index < steps; ++index) { tick(); receiveFolders(); receiveItems(); }
+}
+LLAdmission begin(unsigned destination = 900)
+{ return copy_inventory_category(&gInventory, gInventory.getCategory(700), destination, LLUUID::null, false); }
+int main()
+{
+    reset(); replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    assert(begin().accepted());
+    assert(Source::sources()[0]->folders.size() == 3 && Source::sources()[0]->items.size() == 6);
+    assert(accepted.empty()); // Source owns the whole tree before any network admission.
+    tick(); receiveFolders();
+    tick(); tick(); tick();
+    auto& paused = Source::sources()[0];
+    assert(paused && paused->paused && paused->item == 0 && accepted.size() == 1);
+    const U64 token = paused->token;
+    Source::respond(token, false); tick(); assert(accepted.size() == 1);
+    // Original raw category objects can disappear after the synchronous snapshot.
+    gInventory.treeFolders.clear(); gInventory.categories.clear();
+    Source::respond(token, true); drain();
+    assert(!Source::sources()[0] && Source::retainedBytes() == 0);
+    assert(accepted.size() == 9); // three creates and six item copies exactly once
+    assert(LLMarketplaceData::instance().waiting == 0 && LLMarketplaceData::instance().decrements == 6);
+    receiveFolders(); Source::respond(token, true); tick(); assert(accepted.size() == 9);
+    reset(); gInventory.items[2]->link = gInventory.items[3]->link = true;
+    assert(begin().accepted()); drain();
+    assert(!Source::sources()[0] && accepted.size() == 8); // one admitted two-link batch
+    reset(); replies.assign(100, Code::Busy);
+    for (unsigned index = 0; index < Source::MAX_SOURCES; ++index) assert(begin(900 + index).accepted());
+    assert(begin(9999).code() == Code::Busy && accepted.empty());
+    reset(); gInventory.getCategory(701)->version = LLViewerInventoryCategory::VERSION_UNKNOWN;
+    assert(!begin().accepted() && accepted.empty() && !Source::sources()[0]);
+    reset(); assert(begin().accepted()); tick();
+    assert(createCallbacks.size() == 1);
+    createCallbacks[0](LLUUID::null); tick(); tick();
+    assert(Source::sources()[0]->unknown && accepted.size() == 1);
+    assert(begin().code() == Code::Busy); drain(5); assert(accepted.size() == 1);
+    reset(); LLPointer<LLInventoryCallback> rootReceipt = new LLInventoryCallback;
+    assert(Source::start(&gInventory, 700, 900, LLUUID::null, false,
+        inventory_func_type(), rootReceipt, true).accepted());
+    assert(Source::sources()[0]->folders[0].type == LLFolderType::FT_OUTFIT);
+    drain(); assert(rootReceipt->calls == 1); // root receipt only, independent of subtree terminal tracking
+    // Every refusal prefix leaves either the original source or a bounded
+    // retained plan; no accepted network operation is ever replayed.
+    for (long point = 0; point < 100; ++point)
+    {
+        reset(); allocation = 0; failAt = point;
+        const auto result = begin(); failAt = -1;
+        assert(accepted.empty() && Source::retainedBytes() <= Source::MAX_BYTES);
+        if (result.accepted()) drain();
+        assert(accepted.size() <= 9);
+    }
+    reset();
+    // A large source is a value/ID plan, not a recursive producer or 256-entry truncation.
+    auto item = gInventory.items[1];
+    gInventory.treeItems[700].assign(4096, item);
+    assert(begin().accepted() && Source::sources()[0]->items.size() == 4099);
+    assert(Source::retainedBytes() <= Source::MAX_BYTES && accepted.empty());
+    reset(); gInventory.treeItems[700].assign(Source::MAX_IDS + 1, gInventory.items[1]);
+    assert(begin().code() == Code::TooLarge && accepted.empty());
+    reset(); gInventory.getCategory(700)->name.assign(Source::MAX_BYTES, 'x');
+    assert(begin().code() == Code::TooLarge && accepted.empty());
+    reset(); replies = {Code::Busy, Code::Busy, Code::Busy};
+    unsigned rootCalls = 0;
+    inventory_func_type originalRoot = [&](const LLUUID& id) { assert(id == LLUUID(800)); ++rootCalls; };
+    assert(copy_inventory_category(&gInventory, gInventory.getCategory(700), 900,
+        LLUUID::null, false, originalRoot).accepted());
+    originalRoot = {};
+    tick(); tick(); tick();
+    assert(Source::sources()[0]->paused && rootCalls == 0 && createCallbacks.empty());
+    replies.clear(); replyIndex = 0;
+    Source::respond(Source::sources()[0]->token, true); drain();
+    assert(rootCalls == 1 && !Source::sources()[0]);
+    for (long point = 0; point < 80; ++point)
+    {
+        reset(); auto callback = LLPointer<LLInventoryCallback>(new LLInventoryCallback);
+        allocation = 0; failAt = point;
+        const auto result = copy_inventory_category(&gInventory, gInventory.getCategory(700), 900,
+            LLUUID::null, false, callback);
+        failAt = -1;
+        assert(callback->calls == 0 && accepted.empty());
+        if (result.accepted())
+        {
+            assert(Source::sources()[0]->object_callback.get() == callback.get());
+            drain(); assert(callback->calls == 1);
+        }
+        else assert(!Source::sources()[0]);
+    }
+    reset(); assert(begin().accepted()); tick();
+    auto late = createCallbacks[0];
+    Source::alive() = false; late(800); Source::itemDone(1, 0, LLUUID::null);
+    Source::alive() = true; reset();
+    reset();
+    std::cout << "actual recursive source/producers/cursors/completions passed; explicit model/admission boundaries, no traffic\n";
+}

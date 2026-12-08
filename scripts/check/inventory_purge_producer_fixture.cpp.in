@@ -1,0 +1,147 @@
+#include <algorithm>
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <iostream>
+#include <new>
+#include <cstdlib>
+static int faultIndex=-1;
+void* operator new(std::size_t size){
+    if(faultIndex==0){faultIndex=-1;throw std::bad_alloc();}
+    if(faultIndex>0)--faultIndex;
+    if(auto* p=std::malloc(size?size:1))return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p)noexcept{std::free(p);}
+void operator delete(void* p,std::size_t)noexcept{std::free(p);}
+using S32 = int;
+struct LLUUID { int n = 0; static const LLUUID null; bool operator==(LLUUID b)const{return n==b.n;} };
+const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T> class LLPointer {
+    std::shared_ptr<T> p;
+public:
+    LLPointer() = default;
+    LLPointer(std::shared_ptr<T> q):p(std::move(q)){}
+    T* operator->()const{return p.get();}
+    operator T*()const{return p.get();}
+    bool notNull()const{return bool(p);}
+};
+struct LLInventoryCallback { unsigned calls=0; LLUUID last; };
+void doInventoryCb(LLPointer<LLInventoryCallback> cb, const LLUUID& id) {if(cb){++cb->calls;cb->last=id;}}
+struct LLViewerInventoryCategory {
+    static constexpr int VERSION_UNKNOWN=-1;
+    int getVersion()const{return 1;}
+    int getPreferredType()const{return 0;}
+    std::string getName()const{return "private name";}
+    LLUUID getUUID()const{return {1};}
+};
+struct LLInventoryModel {
+    enum EHasChildren {CHILDREN_NO,CHILDREN_YES};
+    using cat_array_t=std::vector<LLPointer<LLViewerInventoryCategory>>;
+    using item_array_t=cat_array_t;
+    std::shared_ptr<LLViewerInventoryCategory> category=std::make_shared<LLViewerInventoryCategory>();
+    unsigned local=0;
+    LLPointer<LLViewerInventoryCategory> getCategory(LLUUID){return category;}
+    bool isCategoryComplete(LLUUID){return true;}
+    EHasChildren categoryHasChildren(LLUUID){return CHILDREN_YES;}
+    void collectDescendents(LLUUID,cat_array_t&,item_array_t&,bool){++local;}
+}gInventory;
+namespace LLFolderType {bool lookupIsProtectedType(int){return false;}}
+struct LLInventoryCopyPacer {static bool hasPendingCopyFrom(LLUUID){return false;}};
+struct LLSD {LLSD& operator[](const char*){return *this;} LLSD& operator=(const std::string&){return *this;}};
+struct LLNotificationsUtil {static void add(const char*){} static void add(const char*,const LLSD&){} };
+struct Log {template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_INFOS(...) Log{}
+#define LL_DEBUGS(...) Log{}
+#define LL_ENDL 0
+struct LLClipboard {
+    static LLClipboard& instance(){static LLClipboard x;return x;}
+    bool hasContents()const{return true;}
+    bool isOnClipboard(LLUUID)const{return false;}
+    void reset(){assert(false);}
+};
+template<class F>void inventory_commit_admitted(F f){f();}
+struct LLChunkedPurge {
+    enum EMode {PURGE_CHILDREN,REMOVE_FOLDER};
+    struct Reservation {~Reservation(){--live;} static inline int live=0; Reservation(){++live;}};
+    using reservation_t=std::shared_ptr<Reservation>;
+    static inline LLAdmission::Code next=LLAdmission::Code::Accepted;
+    static inline LLAdmission::Code activation=LLAdmission::Code::Accepted;
+    static inline unsigned reserves=0,starts=0;
+    static inline int failAfterReserve=-1;
+    static inline reservation_t active;
+    static inline LLPointer<LLInventoryCallback> done;
+    static LLAdmission reserve(LLUUID,EMode,reservation_t& out)noexcept {
+        ++reserves;
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        out=std::make_shared<Reservation>();faultIndex=failAfterReserve;return LLAdmission::admitted();
+    }
+    static LLAdmission start(const reservation_t& token,LLPointer<LLInventoryCallback> cb)noexcept {
+        ++starts; assert(token && Reservation::live==1);
+        if(activation!=LLAdmission::Code::Accepted)return LLAdmission::refused(activation);
+        active=token;done=cb;return LLAdmission::admitted();
+    }
+    static bool overlapsActiveJob(LLUUID){return false;}
+    static bool resumeAdmission(LLUUID){return false;}
+};
+struct AISAPI {
+    using completion_t=std::function<void(const LLUUID&)>;
+    using failure_t=std::function<void(S32,const std::string&)>;
+    static inline LLAdmission::Code next=LLAdmission::Code::Accepted;
+    static inline unsigned calls=0;
+    static inline completion_t completion;
+    static inline failure_t failure;
+    static bool isAvailable(){return true;}
+    static bool isTooManySubcategories(S32 status,const std::string&){return status==403;}
+    static LLAdmission RemoveCategory(LLUUID,const completion_t& c,const failure_t& f){
+        ++calls;assert(LLChunkedPurge::Reservation::live==1);
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        completion=c;failure=f;return LLAdmission::admitted();
+    }
+    static LLAdmission PurgeDescendents(LLUUID id,const completion_t& c,const failure_t& f){return RemoveCategory(id,c,f);}
+};
+@METHODS@
+int main(){
+    using Code=LLAdmission::Code;
+    auto cb=std::make_shared<LLInventoryCallback>();
+    for(bool purge:{false,true}){
+        auto invoke=[&](){return purge?purge_descendents_of({1},cb):remove_inventory_category({1},cb);};
+        for(auto refusal:{Code::Busy,Code::AllocationDeferred,Code::Closed,Code::TooLarge}){
+            LLChunkedPurge::next=refusal;unsigned before=AISAPI::calls,local=gInventory.local;
+            assert(invoke().code()==refusal);assert(AISAPI::calls==before&&gInventory.local==local);
+            assert(cb->calls==0&&LLChunkedPurge::Reservation::live==0);
+        }
+        LLChunkedPurge::next=Code::Accepted;
+        AISAPI::next=Code::Busy;unsigned local=gInventory.local;
+        assert(invoke().code()==Code::Busy);
+        assert(cb->calls==0&&gInventory.local==local&&LLChunkedPurge::Reservation::live==0);
+        AISAPI::next=Code::Accepted;
+        for(int fault:{0,1}){
+            unsigned before=AISAPI::calls;
+            LLChunkedPurge::failAfterReserve=fault;
+            assert(invoke().code()==Code::AllocationDeferred);faultIndex=-1;
+            assert(AISAPI::calls==before&&cb->calls==0&&LLChunkedPurge::Reservation::live==0);
+        }
+        LLChunkedPurge::failAfterReserve=-1;
+        assert(invoke().accepted());assert(LLChunkedPurge::Reservation::live==1);
+        AISAPI::completion({9});assert(cb->calls==1&&cb->last.n==9);
+        AISAPI::completion={};assert(LLChunkedPurge::Reservation::live==1); // failure owner still charged
+        AISAPI::failure={};assert(LLChunkedPurge::Reservation::live==0);cb->calls=0;
+        assert(invoke().accepted());unsigned starts=LLChunkedPurge::starts;
+        AISAPI::failure(503,"uncertain private body");assert(LLChunkedPurge::starts==starts&&cb->calls==1);
+        AISAPI::completion={};AISAPI::failure={};cb->calls=0;
+        assert(invoke().accepted());AISAPI::failure(403,"too many");
+        assert(LLChunkedPurge::starts==starts+1&&cb->calls==0);
+        AISAPI::completion={};AISAPI::failure={};assert(LLChunkedPurge::Reservation::live==1);
+        doInventoryCb(LLChunkedPurge::done,{});LLChunkedPurge::done={};LLChunkedPurge::active={};
+        assert(cb->calls==1&&LLChunkedPurge::Reservation::live==0);cb->calls=0;
+        LLChunkedPurge::activation=Code::Closed;assert(invoke().accepted());AISAPI::failure(403,"too many");
+        assert(cb->calls==1);AISAPI::completion={};AISAPI::failure={};cb->calls=0;
+        LLChunkedPurge::activation=Code::Accepted;
+    }
+    std::cout<<"actual purge producer preflight PASS\n";
+}

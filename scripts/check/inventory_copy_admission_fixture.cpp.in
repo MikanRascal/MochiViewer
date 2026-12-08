@@ -1,0 +1,100 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+using U64=unsigned long long;using U32=unsigned;using S32=int;using F64=double;using F32=float;
+static int fault=-1;
+void*operator new(size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+struct LLUUID{int value=0;static const LLUUID null;bool isNull()const{return !value;}bool operator<(LLUUID r)const{return value<r.value;}bool operator==(LLUUID r)const{return value==r.value;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}bool isNull()const{return !*this;}};
+struct LLInventoryCallback{virtual ~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLInventoryCallbackManager
+{
+    std::map<U32,LLPointer<LLInventoryCallback>>mMap;U32 mLastCallback=0;
+    U32 registerCB(LLPointer<LLInventoryCallback>);
+    void unregisterCB(U32);void fire(U32,const LLUUID&);
+}gInventoryCallbacks;
+@REGISTER@
+@UNREGISTER@
+@FIRE@
+struct LLTimer{static inline double now=0;double then=0;void reset(){then=now;}float getElapsedTimeF32()const{return now-then;}static double getTotalSeconds(){return now;}};
+struct NullLog{template<class T>NullLog&operator<<(const T&){return*this;}};
+#define LL_INFOS(...) NullLog()
+#define LL_WARNS(...) NullLog()
+#define LL_DEBUGS(...) NullLog()
+#define LL_ENDL 0
+struct LLSD{template<class T>LLSD&operator=(T){return*this;}LLSD&operator[](const char*){return*this;}};
+struct LLNotificationsUtil{static void add(const char*,const LLSD&){};};
+static int gSavedSettings=0;
+template<class T>struct LLCachedControl{T value;LLCachedControl(int,const char*,T n):value(n){}operator T()const{return value;}};
+template<class T>T llclamp(T v,T lo,T hi){return std::min(std::max(v,lo),hi);}
+struct Idle{bool active=false;static inline bool fail=false;void addFunction(void(*)(void*),void*){if(fail)throw std::bad_alloc();active=true;}void deleteFunction(void(*)(void*),void*){active=false;}}gIdleCallbacks;
+struct LLApp{static bool isExiting(){return false;}};struct LLAppViewer{static LLAppViewer*instance(){return nullptr;}bool logoutRequestSent(){return false;}};
+static bool gDisconnected=false;static unsigned refusedUI=0;
+bool inventory_operation_admitted(const LLAdmission& r){if(!r.accepted())++refusedUI;return r.accepted();}
+struct Message
+{
+    static inline bool failAssembly=false;unsigned packet=0;std::array<U32,256>sent{};unsigned count=0;
+    void newMessageFast(int){packet=0;if(failAssembly)throw std::bad_alloc();}
+    void nextBlockFast(int){}void addUUIDFast(int,LLUUID){}void addStringFast(int,const std::string&){}
+    void addU32Fast(int,U32 n){packet=n;}bool isSendFull(void*){return false;}
+}message;
+using LLMessageSystem=Message;static auto*gMessageSystem=&message;
+constexpr int _PREHASH_CopyInventoryItem=0,_PREHASH_AgentData=1,_PREHASH_AgentID=2,_PREHASH_SessionID=3,_PREHASH_InventoryData=4,_PREHASH_CallbackID=5,_PREHASH_OldAgentID=6,_PREHASH_OldItemID=7,_PREHASH_NewFolderID=8,_PREHASH_NewName=9;
+struct Agent{void*getRegion(){return this;}LLUUID getSessionID(){return{22};}void sendReliableMessage(){assert(message.count<message.sent.size());message.sent[message.count++]=message.packet;}}gAgent;
+struct Inventory{void*getCategory(LLUUID){return nullptr;}bool isObjectDescendentOf(LLUUID,LLUUID){return false;}}gInventory;
+struct LLInventoryCopyPacer{static size_t pendingCount();static bool hasPendingCopyFrom(const LLUUID&);static void shutdown();static void resume();};
+namespace {
+@METHODS@
+struct Source:LLInventoryCallback
+{
+    unsigned calls=0;bool reenter=false;U32 id=0;
+    void fire(const LLUUID& item)override{++calls;if(reenter)gInventoryCallbacks.fire(id,item);}
+};
+int main()
+{
+    LLPointer<LLInventoryCallback> callback=new Source;
+    auto* source=static_cast<Source*>(callback.get());const std::string name(128,'a');
+    auto admit=[&]{return copy_inventory_item({1},{1},{3},{4},name,callback);};
+    // Allocation sweep includes reservation, callback registry, source index,
+    // queue and idle-registration rollback. No refusal invokes completion.
+    for(int i=0;i<12;++i)
+    {
+        fault=i;auto result=admit();fault=-1;
+        if(result.accepted())LLInventoryCopyPacer::shutdown();else assert(result.code()==LLAdmission::Code::AllocationDeferred);
+        assert(!source->calls&&gInventoryCallbacks.mMap.empty()&&!copy_pacer().mQuota.count&&copy_pacer().mPendingSources.empty());
+    }
+    Idle::fail=true;assert(admit().code()==LLAdmission::Code::AllocationDeferred);Idle::fail=false;
+    assert(!copy_pacer().mQuota.count&&gInventoryCallbacks.mMap.empty());
+    for(size_t i=0;i<COPY_PACER_CAPACITY;++i)assert(admit().accepted());
+    assert(admit().code()==LLAdmission::Code::Busy&&copy_pacer().mQueue.size()==COPY_PACER_CAPACITY);
+    assert(!source->calls&&gInventoryCallbacks.mMap.size()==COPY_PACER_CAPACITY);
+    // Assembly failure holds every old write and callback; bounded retries pause.
+    Message::failAssembly=true;
+    for(unsigned i=0;i<3;++i){LLTimer::now+=1;copy_pacer_pump();}
+    assert(copy_pacer().mAllocationPaused&&copy_pacer().mQueue.size()==COPY_PACER_CAPACITY&&!message.count&&refusedUI==1);
+    Message::failAssembly=false;LLInventoryCopyPacer::resume();copy_pacer_pump();
+    assert(message.count==32&&copy_pacer().mQueue.size()==COPY_PACER_CAPACITY-32);
+    // Timeout transfer allocates no nodes and returns NO lifetime credit.
+    LLTimer::now+=COPY_PACER_TIMEOUT+1;fault=0;copy_pacer_pump();fault=-1;
+    assert(copy_pacer().mUnconfirmed.size()==32&&admit().code()==LLAdmission::Code::Busy);
+    source->reenter=true;source->id=message.sent[0];gInventoryCallbacks.fire(source->id,{9});
+    gInventoryCallbacks.fire(source->id,{9});assert(source->calls==1);
+    assert(admit().accepted()&&LLInventoryCopyPacer::pendingCount()==COPY_PACER_CAPACITY);
+    // A callback registry owner retains quota even after public shutdown clears
+    // the sent/uncertain maps; no stream of timed-out bursts can escape the cap.
+    LLInventoryCopyPacer::shutdown();assert(copy_pacer().mQuota.count==gInventoryCallbacks.mMap.size());
+    gInventoryCallbacks.mMap.clear();assert(!copy_pacer().mQuota.count&&!copy_pacer().mQuota.bytes);
+    gDisconnected=true;assert(admit().code()==LLAdmission::Code::Closed);gDisconnected=false;
+    auto huge=std::string(COPY_PACER_BYTES,'x');assert(copy_inventory_item({1},{1},{3},{4},huge,callback).code()==LLAdmission::Code::TooLarge);
+    assert(source->calls==1&&callback.use_count()==1);
+    std::cout<<"actual bounded copy pacer admission PASS\n";
+}

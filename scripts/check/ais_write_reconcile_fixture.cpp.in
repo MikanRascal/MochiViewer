@@ -1,0 +1,283 @@
+// Full production AIS caller and read-admission helper. The controller/model,
+// LLSD, status projection, coroutine scheduler and HTTP invoke are inert
+// boundaries. Queue capacity/freshness is proved by the component fixture,
+// status serialization by http-status-projection; this fixture sends nothing.
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <ctime>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+#define _LLCORE_HTTP_COMMON_H_
+#define LLCOREINT__REFCOUNTED_H_
+namespace boost { struct noncopyable {}; }
+namespace LLCore { using HttpTime = std::uint64_t; }
+#include "httpoptions.cpp"
+using S32 = int;
+struct LLUUID
+{
+    int value = 0;
+    LLUUID() = default;
+    LLUUID(int id) : value(id) {}
+    static const LLUUID null;
+    bool notNull() const { return value != 0; }
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator!=(const LLUUID& other) const { return !(*this == other); }
+};
+const LLUUID LLUUID::null;
+#include "lladmission.h"
+struct LLSD
+{
+    bool map = true;
+    int code = 200;
+    bool uncertain = false;
+    LLUUID id;
+    std::map<std::string, LLSD> fields;
+    std::vector<LLSD> entries;
+    using array_const_iterator = std::vector<LLSD>::const_iterator;
+    LLSD& operator[](const std::string& key) { return fields[key]; }
+    const LLSD& operator[](const std::string& key) const
+    {
+        static const LLSD missing;
+        const auto found = fields.find(key);
+        return found == fields.end() ? missing : found->second;
+    }
+    bool has(const std::string& key) const { return fields.count(key); }
+    bool isMap() const { return map; }
+    // These response fixtures have no positive local-admission proof. The
+    // actual Boolean/status projection is exercised by ais-local-admission.
+    bool isBoolean() const { return false; }
+    bool asBoolean() const { return false; }
+    std::size_t size() const { return fields.size(); }
+    int asInteger() const { return id.value; }
+    std::string asString() const { return "inert server text"; }
+    LLUUID asUUID() const { return id; }
+    operator LLUUID() const { return id; }
+    auto beginArray() const { return entries.begin(); }
+    auto endArray() const { return entries.end(); }
+};
+namespace LLCore
+{
+constexpr int HE_QUEUE_FULL = 1;
+struct HttpRequest { using ptr_t = std::shared_ptr<HttpRequest>; };
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; };
+bool lastErrorUncertain = false;
+// Projection is a boundary here: its actual body has a separate fixture.
+struct HttpStatus
+{
+    static constexpr int LLCORE = 0;
+    int code = 200;
+    bool uncertain = false;
+    HttpStatus() = default;
+    explicit HttpStatus(int value, const char* = "") : code(value) {}
+    explicit operator bool() const { return code >= 200 && code < 300; }
+    bool operator==(const HttpStatus& other) const { return code == other.code; }
+    int getType() const { return code; }
+    int getStatus() const { return code; }
+    bool mayHaveBeenSent() const { return uncertain; }
+    void markMayHaveBeenSent() { uncertain = true; }
+    const char* toTerseString() const { lastErrorUncertain = uncertain; return "inert-status"; }
+};
+}
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    static constexpr const char* HTTP_RESULTS = "synthetic_status";
+    static constexpr const char* HTTP_RESULTS_NOT_SUBMITTED = "not_submitted";
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& value)
+    { LLCore::HttpStatus status(value.code); status.uncertain = value.uncertain; return status; }
+};
+}
+unsigned warnings = 0;
+struct LogSink { template<typename T> LogSink& operator<<(const T&) { return *this; } };
+LogSink warn() { ++warnings; return {}; }
+#define LL_DEBUGS(...) LogSink{}
+#define LL_WARNS(...) warn()
+#define LL_ENDL 0
+namespace LLSafeLog { const char* host(const std::string&) { return "synthetic.invalid"; } }
+struct LLNotificationsUtil { static void add(const char*) {} };
+constexpr int HTTP_INTERNAL_ERROR = 500;
+constexpr int HTTP_FORBIDDEN = 403;
+struct LLApp { inline static bool exiting = false; static bool isExiting() { return exiting; } };
+bool gDisconnected = false;
+struct Node
+{
+    LLUUID parent;
+    const LLUUID& getParentUUID() const { return parent; }
+    int getVersion() const { return 1; }
+    int getDescendentCount() const { return 1; }
+    int getViewerDescendentCount() const { return 1; }
+};
+using LLViewerInventoryCategory = Node;
+using LLViewerInventoryItem = Node;
+struct Model
+{
+    std::map<int, Node> categories, items;
+    unsigned legacyReads = 0, legacyDeletes = 0;
+    Node* getCategory(const LLUUID& id)
+    { auto found = categories.find(id.value); return found == categories.end() ? nullptr : &found->second; }
+    Node* getItem(const LLUUID& id)
+    { auto found = items.find(id.value); return found == items.end() ? nullptr : &found->second; }
+    void fetchDescendentsOf(const LLUUID&) { ++legacyReads; }
+    void onObjectDeletedFromServer(const LLUUID&) { ++legacyDeletes; }
+} gInventory;
+unsigned yields = 0;
+std::function<void()> onYield;
+namespace llcoro
+{
+void suspendUntilTimeout(float seconds)
+{ assert(seconds == 0.1f); ++yields; if (onYield) onYield(); }
+}
+struct LLInventoryModelBackgroundFetch
+{
+    static LLInventoryModelBackgroundFetch& instance() { static LLInventoryModelBackgroundFetch boundary; return boundary; }
+    std::vector<std::array<int, 2>> requests;
+    std::vector<LLAdmission::Code> answers;
+    bool throwAdmission = false;
+    LLAdmission requestFolderResync(const LLUUID& first, const LLUUID& second = LLUUID::null)
+    {
+        if (throwAdmission) throw std::bad_alloc();
+        const auto position = requests.size();
+        requests.push_back({first.value, second.value});
+        const auto code = position < answers.size() ? answers[position] : LLAdmission::Code::Accepted;
+        return code == LLAdmission::Code::Accepted ? LLAdmission::admitted() : LLAdmission::refused(code);
+    }
+};
+struct Completion
+{
+    std::function<void(const LLUUID&)> function;
+    explicit operator bool() const { return bool(function); }
+    bool empty() const { return !function; }
+    void operator()(const LLUUID& id) const { function(id); }
+};
+struct AISAPI
+{
+    // ACTUAL_COMMANDS
+    static constexpr int HTTP_TIMEOUT = 180;
+    using completion_t = Completion;
+    using failure_t = std::function<void(S32, const std::string&)>;
+    using invokationFn_t = std::function<LLSD(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t,
+        LLCore::HttpRequest::ptr_t, std::string, LLSD, LLCore::HttpOptions::ptr_t, LLCore::HttpHeaders::ptr_t)>;
+    static void InvokeAISCommandCoroEx(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t,
+        invokationFn_t, std::string, LLUUID, LLSD, completion_t, COMMAND_TYPE, failure_t);
+    static LLSD invokeWithAdmissionWait(const LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&,
+        const invokationFn_t&, const LLCore::HttpRequest::ptr_t&, const std::string&, const LLSD&,
+        const LLCore::HttpOptions::ptr_t&, const LLCore::HttpHeaders::ptr_t&);
+    static void onUpdateReceived(const LLSD&, COMMAND_TYPE, const LLSD&) {}
+};
+// ACTUAL_RECONCILIATION
+// ACTUAL_LOCAL_WAIT
+// ACTUAL_CALLER
+
+unsigned invocations = 0, completions = 0, failures = 0, cases = 0;
+LLSD response;
+void reset()
+{
+    gInventory = {};
+    gInventory.categories = {{1, {0}}, {2, {1}}, {3, {1}}, {4, {1}}};
+    gInventory.items = {{10, {2}}};
+    LLInventoryModelBackgroundFetch::instance() = {};
+    yields = warnings = invocations = completions = failures = 0;
+    LLCore::lastErrorUncertain = false;
+    onYield = {};
+    gDisconnected = LLApp::exiting = false;
+    response = {};
+    response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].code = 503;
+}
+void call(AISAPI::COMMAND_TYPE type, int target, const LLSD& body = {}, bool separateFailure = true)
+{
+    const bool fetch = type >= AISAPI::FETCHITEM && type <= AISAPI::FETCHCATEGORYLINKS;
+    AISAPI::InvokeAISCommandCoroEx({}, [fetch](auto, auto, auto, auto, auto options, auto)
+    {
+        ++invocations;
+        assert(options->getRetries() == (fetch ? LLCore::HTTP_RETRY_COUNT_DEFAULT : 0));
+        return response;
+    }, "https://synthetic.invalid/cap", target, body,
+    Completion{[](const LLUUID&) { ++completions; }}, type,
+    separateFailure ? AISAPI::failure_t([](int code, const std::string&)
+    { assert(code == response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].code || code == 500); ++failures; }) : AISAPI::failure_t{});
+    assert(invocations == 1);
+    assert(failures + completions == 1);
+    ++cases;
+}
+void expect(int first, int second = 0, unsigned attempts = 1)
+{
+    const auto& requests = LLInventoryModelBackgroundFetch::instance().requests;
+    assert(requests.size() == attempts);
+    for (const auto& pair : requests) { assert(pair[0] == first && pair[1] == second); }
+}
+int main()
+{
+    using C = LLAdmission::Code;
+    for (int command = AISAPI::COPYINVENTORY; command <= AISAPI::FETCHCATEGORYLINKS; ++command)
+    for (int code : {200, 301, 302, 303, 307, 308, 400, 401, 403, 404, 410, 499, 500, 503, 599})
+    for (bool uncertain : {false, true})
+    for (bool separate : {false, true})
+    {
+        reset();
+        response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].code = code;
+        response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].uncertain = uncertain;
+        const bool item = command == AISAPI::REMOVEITEM || command == AISAPI::UPDATEITEM;
+        call(static_cast<AISAPI::COMMAND_TYPE>(command), item ? 10 : 2, {}, separate);
+        const bool fetch = command >= AISAPI::FETCHITEM;
+        if (code != 200) assert(LLCore::lastErrorUncertain == uncertain);
+        if (code != 200 && !fetch)
+            expect(item ? 2 : command == AISAPI::REMOVECATEGORY || command == AISAPI::UPDATECATEGORY ? 1 : 2);
+        else assert(LLInventoryModelBackgroundFetch::instance().requests.empty());
+        assert(gInventory.legacyDeletes == (command == AISAPI::REMOVEITEM && code == 410 ? 1u : 0u));
+    }
+    for (auto command : {AISAPI::UPDATECATEGORY, AISAPI::UPDATEITEM})
+    for (int parent : {0, 1, 2, 3, 99})
+    {
+        reset(); LLSD body; body["parent_id"].id = parent;
+        call(command, command == AISAPI::UPDATEITEM ? 10 : 2, body);
+        const int first = command == AISAPI::UPDATEITEM ? 2 : 1;
+        expect(first, parent != first && parent > 0 && parent < 5 ? parent : 0);
+    }
+    for (auto refusal : {C::Busy, C::AllocationDeferred, C::Closed, C::Unavailable, C::TooLarge, C::Unsupported})
+    for (bool eventuallyAccepted : {false, true})
+    {
+        reset();
+        auto& boundary = LLInventoryModelBackgroundFetch::instance();
+        boundary.answers = {refusal, eventuallyAccepted ? C::Accepted : refusal, refusal};
+        LLSD body; body["parent_id"].id = 3;
+        call(AISAPI::UPDATEITEM, 10, body);
+        const bool retry = refusal == C::Busy || refusal == C::AllocationDeferred;
+        expect(2, 3, retry ? eventuallyAccepted ? 2 : 3 : 1);
+        assert(yields == (retry ? eventuallyAccepted ? 1u : 2u : 0u));
+    }
+    reset(); LLInventoryModelBackgroundFetch::instance().throwAdmission = true;
+    call(AISAPI::UPDATEITEM, 10); assert(yields == 0 && failures == 1);
+    reset(); LLInventoryModelBackgroundFetch::instance().answers = {C::Busy};
+    onYield = [] { gInventory.categories.erase(2); };
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(yields == 1);
+    reset(); LLInventoryModelBackgroundFetch::instance().answers = {C::AllocationDeferred};
+    onYield = [] { gDisconnected = true; };
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(yields == 1 && failures == 1);
+    reset(); LLInventoryModelBackgroundFetch::instance().answers = {C::Busy};
+    onYield = [] { LLApp::exiting = true; };
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(yields == 1 && failures == 1);
+    reset(); LLInventoryModelBackgroundFetch::instance().answers = {C::Busy};
+    onYield = [] { throw std::bad_alloc(); };
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(yields == 1 && failures == 1);
+    for (int target : {0, 99})
+    { reset(); call(AISAPI::UPDATEITEM, target); assert(LLInventoryModelBackgroundFetch::instance().requests.empty()); }
+    reset(); call(static_cast<AISAPI::COMMAND_TYPE>(999), 2); expect(2);
+    reset(); response.map = false; call(AISAPI::UPDATEITEM, 10); expect(2);
+    reset(); response.map = false;
+    response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].code = 200;
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(failures == 1);
+    reset(); response.map = false;
+    response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].uncertain = true;
+    call(AISAPI::UPDATEITEM, 10); expect(2); assert(LLCore::lastErrorUncertain);
+    reset(); response.map = false; call(AISAPI::FETCHITEM, 10);
+    assert(LLInventoryModelBackgroundFetch::instance().requests.empty());
+    std::cout << cases << " actual AIS caller/helper cases; inert model/admission/coroutine/status boundaries, no traffic\n";
+}

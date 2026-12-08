@@ -1,0 +1,149 @@
+--- a/indra/llmessage/llcorehttputil.cpp
++++ b/indra/llmessage/llcorehttputil.cpp
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <iterator>
+ #include "llcorehttputil.h"
++#include "llsafeurldisplay.h"
+ #include "llhttpconstants.h"
+ #include "llsd.h"
+ #include "llsdjson.h"
+@@ -84,14 +85,14 @@
+ }
+ 
+ 
+-void logMessageSuccess(std::string logAuth, std::string url, std::string message)
+-{
+-    LL_INFOS() << logAuth << " Success '" << message << "' for " << url << LL_ENDL;
+-}
+-
+-void logMessageFail(std::string logAuth, std::string url, std::string message)
+-{
+-    LL_INFOS("CoreHTTP") << logAuth << " Possible failure '" << message << "' for " << url << LL_ENDL;
++void logMessageSuccess(std::string logAuth, std::string url, std::string /*message*/)
++{
++    LL_INFOS() << LLSafeLog::capabilityName(logAuth) << " Success (message omitted) for host " << LLSafeLog::host(url) << LL_ENDL;
++}
++
++void logMessageFail(std::string logAuth, std::string url, std::string /*message*/)
++{
++    LL_INFOS("CoreHTTP") << LLSafeLog::capabilityName(logAuth) << " Possible failure (message omitted) for host " << LLSafeLog::host(url) << LL_ENDL;
+ }
+ 
+ // BEGIN HTTP COMPLETION LANE -- compiled verbatim by the standalone CPU fixture.
+@@ -508,8 +509,8 @@
+ 
+         LL_INFOS()
+             << "Possible failure [" << status.toTerseString() << "] cannot "<< response->getRequestMethod()
+-            << " url '" << response->getRequestURL()
+-            << "' because " << status.toString()
++            << " host '" << LLSafeLog::host(response->getRequestURL())
++            << "' because " << status.toTerseString()
+             << LL_ENDL;
+         if ((errType >= 400) && (errType < 500))
+         {
+@@ -566,7 +567,10 @@
+         const auto contentType = headers ? headers->find(HTTP_IN_HEADER_CONTENT_TYPE) : nullptr;
+         if (contentType && *contentType == HTTP_CONTENT_LLSD_XML)
+         {
+-            LL_WARNS("CoreHTTP") << "Failed to deserialize HTTP completion" << LL_ENDL;
++            const auto body = response->getBody();
++            LL_WARNS("CoreHTTP") << "Failed to deserialize HTTP completion from host "
++                << LLSafeLog::host(response->getRequestURL()) << " [status:" << status.toTerseString() << "] body: "
++                << (body ? body->size() : 0) << " bytes" << LL_ENDL;
+             status = LLCore::HttpStatus(499, "Failed to deserialize LLSD.");
+         }
+         result = LLSD::emptyMap();
+@@ -596,8 +600,8 @@
+     httpStatus["error_body"] = LLSD(bodyData);
+     if (getBoolSetting(HTTP_LOGBODY_KEY))
+     {
+-        // commenting out, but keeping since this can be useful for debugging
+-        LL_WARNS("CoreHTTP") << "Returned body=" << std::endl << httpStatus["error_body"].asString() << LL_ENDL;
++        // Preserve the error body for callers, but never log its untrusted contents.
++        LL_WARNS("CoreHTTP") << "Returned error body: " << bodyData.size() << " bytes (content omitted)" << LL_ENDL;
+     }
+ }
+ 
+@@ -779,9 +783,9 @@
+ 
+         if (contentType && (HTTP_CONTENT_LLSD_XML == *contentType))
+         {
+-            std::string thebody = LLCoreHttpUtil::responseToString(response);
+-            LL_WARNS("CoreHTTP") << "Failed to deserialize . " << response->getRequestURL() << " [status:" << response->getStatus().toString() << "] "
+-                << " body: " << thebody << LL_ENDL;
++            const auto body = response->getBody();
++            LL_WARNS("CoreHTTP") << "Failed to deserialize from host " << LLSafeLog::host(response->getRequestURL()) << " [status:" << response->getStatus().toTerseString() << "] "
++                << " body: " << (body ? body->size() : 0) << " bytes" << LL_ENDL;
+ 
+             // Replace the status with a new one indicating the failure.
+             status = LLCore::HttpStatus(499, "Failed to deserialize LLSD.");
+@@ -798,9 +802,9 @@
+ 
+         if (contentType && (HTTP_CONTENT_LLSD_XML == *contentType))
+         {
+-            std::string thebody = LLCoreHttpUtil::responseToString(response);
+-            LL_WARNS("CoreHTTP") << "Failed to deserialize . " << response->getRequestURL() << " [status:" << response->getStatus().toString() << "] "
+-                << " body: " << thebody << LL_ENDL;
++            const auto body = response->getBody();
++            LL_WARNS("CoreHTTP") << "Failed to deserialize from host " << LLSafeLog::host(response->getRequestURL()) << " [status:" << response->getStatus().toTerseString() << "] "
++                << " body: " << (body ? body->size() : 0) << " bytes" << LL_ENDL;
+ 
+             // Replace the status with a new one indicating the failure.
+             status = LLCore::HttpStatus(499, "Failed to deserialize LLSD.");
+@@ -1346,7 +1350,7 @@
+         auto root = LlsdToJson(body);
+         std::string value = boost::json::serialize(root);
+ 
+-        LL_WARNS("Http::post") << "JSON Generates: \"" << value << "\"" << LL_ENDL;
++        LL_WARNS("Http::post") << "JSON serialized: " << value.size() << " bytes (content omitted)" << LL_ENDL;
+ 
+         outs << value;
+     }
+@@ -1408,7 +1412,7 @@
+         auto root = LlsdToJson(body);
+         std::string value = boost::json::serialize(root);
+ 
+-        LL_WARNS("Http::put") << "JSON Generates: \"" << value << "\"" << LL_ENDL;
++        LL_WARNS("Http::put") << "JSON serialized: " << value.size() << " bytes (content omitted)" << LL_ENDL;
+         outs << value;
+     }
+ 
+@@ -1781,8 +1785,8 @@
+     const std::string &url)
+ {
+     LLCore::HttpStatus status = request->getStatus();
+-    LL_WARNS("CoreHTTP") << "Error posting to " << url << " Status=" << status.getStatus() <<
+-        " message = " << status.getMessage() << LL_ENDL;
++    LL_WARNS("CoreHTTP") << "Error posting to host " << LLSafeLog::host(url) << " Status=" << status.getStatus() <<
++        " type=" << status.getType() << LL_ENDL;
+ 
+     // Mimic the status results returned from an http error that we had
+     // to wait on
+@@ -1832,7 +1836,7 @@
+ 
+     httpOpts->setWantHeaders(true);
+ 
+-    LL_INFOS("HttpCoroutineAdapter", "genericGetCoro") << "Generic GET for " << url << LL_ENDL;
++    LL_INFOS("HttpCoroutineAdapter", "genericGetCoro") << "Generic GET for host " << LLSafeLog::host(url) << LL_ENDL;
+ 
+     LLSD result = httpAdapter->getAndSuspend(httpRequest, url, httpOpts);
+ 
+@@ -1883,7 +1887,7 @@
+ 
+     httpOpts->setWantHeaders(true);
+ 
+-    LL_INFOS("HttpCoroutineAdapter", "genericPostCoro") << "Generic POST for " << url << LL_ENDL;
++    LL_INFOS("HttpCoroutineAdapter", "genericPostCoro") << "Generic POST for host " << LLSafeLog::host(url) << LL_ENDL;
+ 
+     LLSD result = httpAdapter->postAndSuspend(httpRequest, url, postData, httpOpts);
+ 
+@@ -1927,7 +1931,7 @@
+ 
+     httpOpts->setWantHeaders(true);
+ 
+-    LL_INFOS("HttpCoroutineAdapter", "genericDelCoro") << "Generic DEL for " << url << LL_ENDL;
++    LL_INFOS("HttpCoroutineAdapter", "genericDelCoro") << "Generic DEL for host " << LLSafeLog::host(url) << LL_ENDL;
+ 
+     LLSD result = httpAdapter->deleteAndSuspend(httpRequest, url, httpOpts);
+ 

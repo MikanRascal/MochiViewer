@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// vkclean -- SKY-PREFIX LUT bake (#1713 A3-A5; LLCleanRendererVK::recordSkyPrefixEyes /
+// recordSkyPrefixMirror). Per texel of the table (clean_atmos_common.glsl skyPrefixUv /
+// skyPrefixDir: world azimuth x elevation, texels crowded toward the horizon), the camera
+// medium's sky prefix along that direction as the affine map raw * A + B of the raw physical sky
+// (clean_medium.glsl cmSkyPrefixAffine / cmCachedSkyPrefixAffine -- the same endpoint transports
+// the per-pixel path evaluates):
+//   eye pass (push w = 0; shape A, z = the views): layers 2k / 2k + 1 = A / B of view k's eye, from
+//            its froxel grid inside the frustum and the analytic eight slabs outside it -- recorded
+//            right after the medium grid's join (beginPass1), before every prefixed reader;
+//   mirror pass (push w = 1): layers 8 / 9 from the planar mirror's camera (push xyz), the
+//            analytic finite prefix over the haze range -- recorded after the frame-info upload,
+//            before the mirror capture.
+// Set 0 = draw set 0 (frame info, the physical sky tables, the medium grids, binding 73 never
+// read here), set 1 binding 0 = the table as a storage image array.
+// The view is the dispatch's z (= the views; the mirror pass z = 1), WITHOUT clean_view.glsl's
+// kViewCount fold: one pipeline serves the desktop and a stereo session (no per-count twin).
+#define CLEAN_VIEW gl_WorkGroupID.z
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "clean_frame_info.glsl"
+#include "clean_atmos_common.glsl"
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2DArray uSkyPrefixOut;
+layout(push_constant) uniform Push { vec4 origin; } pc;   // xyz the mirror's camera; w 1 = the mirror pass
+
+void main()
+{
+    const ivec2 sz = imageSize(uSkyPrefixOut).xy;
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, sz))) return;
+    const vec3 V = skyPrefixDir((vec2(p) + 0.5) / vec2(sz));
+    vec3 A = vec3(1.0), B = vec3(0.0);
+    uint pair;
+    if (pc.origin.w > 0.5)
+    {
+        pair = SKY_PREFIX_MIRROR_PAIR;
+        if (cmOn()) cmCachedSkyPrefixAffine(pc.origin.xyz, V, A, B);
+    }
+    else
+    {
+        pair = CLEAN_VIEW;
+        // (cmRay's origin for the view: its eye; an orthographic view's parallel ray through it)
+        if (cmOn()) cmSkyPrefixAffine(ssr.medium[CLEAN_VIEW].eye.xyz, V, CLEAN_VIEW, A, B);
+    }
+    imageStore(uSkyPrefixOut, ivec3(p, int(2u * pair)), vec4(A, 1.0));
+    imageStore(uSkyPrefixOut, ivec3(p, int(2u * pair + 1u)), vec4(B, 1.0));
+}

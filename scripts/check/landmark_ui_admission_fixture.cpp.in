@@ -1,0 +1,101 @@
+@HOST@
+using U32=unsigned;
+struct LLStringUtil{static void trim(std::string& s){const auto a=s.find_first_not_of(' ');if(a==std::string::npos){s.clear();return;}s=s.substr(a,s.find_last_not_of(' ')-a+1);}};
+struct Slot{void* p;};struct Handle{std::weak_ptr<Slot> slot;void*get()const{auto s=slot.lock();return s?s->p:nullptr;}};
+struct Editor{std::string text="new";std::string getText(){return text;}};
+struct Combo{LLUUID folder{2};LLSD getValue(){LLSD value;value.id=folder;return value;}};
+int creates=0,deletes=0;bool createOK=false;LLAdmission::Code deleteCode=LLAdmission::Code::Busy;LLInventoryCallback* createCallback=nullptr;
+
+LLAdmission remove_inventory_item(LLUUID,LLPointer<LLInventoryCallback>){++deletes;return deleteCode==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(deleteCode);}
+struct LLFloaterCreateLandmark{
+ std::shared_ptr<Slot> slot=std::make_shared<Slot>(Slot{this});
+ ~LLFloaterCreateLandmark(){slot->p=nullptr;}
+ Handle getHandle(){return {slot};}
+ Editor title,notes;Combo combo;Editor*mLandmarkTitleEditor=&title,*mNotesEditor=&notes;Combo*mFolderCombo=&combo;
+ LLPointer<LLInventoryItem> mItem;LLLandmarkActions::EditReceipt::ptr_t mEditReceipt;
+ LLUUID mCreatedItem,mCreatedFolder,mAssetID,mParentID,mLandmarksID{2};std::string mFolderDraft;
+ bool mCreatePending=false,mFolderPending=false,mDraftEdited=false;U32 mDraftRevision=0;
+ int closed=0,removed=0,populated=0;void closeFloater(){++closed;}void removeObserver(){++removed;}
+ void populateFoldersList(LLUUID){++populated;}
+ void landmarkCreated(const LLUUID&);void requestLandmark(const LLUUID& = LLUUID::null);void requestFolder();
+ void onSaveClicked();void onCommitTextChanges();void onCancelClicked();
+};
+struct Info{std::string title="new",notes="notes";LLUUID folder{3};std::string getLandmarkTitle(){return title;}std::string getLandmarkNotes(){return notes;}LLUUID getLandmarkFolder(){return folder;}};
+struct LLPanelPlaces{
+ std::shared_ptr<Slot> slot=std::make_shared<Slot>(Slot{this});Handle getHandle(){return {slot};}
+ LLPointer<LLInventoryItem>mItem;Info info;Info*mLandmarkInfo=&info;U32 mSaveRevision=0;
+ LLLandmarkActions::EditReceipt::ptr_t mEditReceipt;int closed=0;void onCancelButtonClicked(){++closed;}
+ void onSaveButtonClicked();
+};
+@METHODS@
+namespace ssplace{enum class Star{Filled,Hollow};}
+struct State{bool favoriteCreatePending=false,heldFilled=false,favDirty=false,lmDirty=false;LLUUID heldItem;U32 clickToken=0;double starHeldUntil=0;struct Gate{void mark(){}}gate;}*gPlace=nullptr;
+constexpr double kStarHold=3;
+void setStar(State*,ssplace::Star){}
+@HELD@
+struct AgentUI{static inline bool allocationFail=false;enum{LOCATION_FORMAT_LANDMARK,LOCATION_FORMAT_FULL};static void buildLocationString(std::string& out,int){if(allocationFail)throw std::bad_alloc();out="new";}};using LLAgentUI=AgentUI;
+namespace LLTransactionID{const LLUUID tnull{};}namespace LLAssetType{enum{AT_LANDMARK};}namespace LLInventoryType{enum{IT_LANDMARK};}constexpr int NO_INV_SUBTYPE=0,PERM_ALL=0;
+int starRequests=0,starNotices=0;bool starSync=false,starPostOOM=false;LLAdmission::Code starCode=LLAdmission::Code::Busy;LLInventoryCallback* starCallback=nullptr;
+struct SSNewUINotices{static SSNewUINotices&instance(){static SSNewUINotices n;return n;}void note(const char*,const std::string&){++starNotices;if(starPostOOM)throw std::bad_alloc();}};
+LLAdmission starSubmit(LLPointer<LLInventoryCallback> cb){++starRequests;if(starCode!=LLAdmission::Code::Accepted)return LLAdmission::refused(starCode);starCallback=cb.p;if(starSync)cb->fire(1);return LLAdmission::admitted();}
+bool captureCreate=true;
+template<class... A>LLAdmission create_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,const std::string&,int,int,int,int,LLPointer<LLInventoryCallback> cb){if(captureCreate){++creates;if(!createOK)return LLAdmission::refused(LLAdmission::Code::Busy);createCallback=cb.p;return LLAdmission::admitted();}return starSubmit(cb);}
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,LLPointer<LLInventoryCallback> cb){return starSubmit(cb);}
+struct LLParcel{};
+struct LLViewerParcelMgr{LLParcel parcel;static LLViewerParcelMgr*getInstance(){static LLViewerParcelMgr m;return &m;}LLParcel*getAgentParcel(){return &parcel;}};
+struct NullLog{template<class T>NullLog&operator<<(const T&){return *this;}};
+#define LL_WARNS(...) NullLog()
+#define LL_ENDL 0
+@CREATEWRAP@
+struct Other{bool getIsLinkType(){return false;}std::string getName(){return "other";}struct Permissions{LLUUID getOwner(){return 2;}};Permissions getPermissions(){return{};}LLUUID getUUID(){return 1;}};
+void starClick(bool copying){captureCreate=false;State*s=gPlace;if(!s)return;
+@STARPREP@
+const double now=1;const LLUUID favFolder{2};Other other;Other*elsewhere=&other;
+ @HOLD@
+ const U32 token=++s->clickToken;
+ @MADE@
+ if(copying) @COPY@
+ else @MAKE@
+}
+void reset(){gInventory.original=LLInventoryItem{};gInventory.category=true;requests=accounted=published=notified=completed=0;callbacks.clear();nextCode=LLAdmission::Code::Accepted;synchronous=false;modelFault=0;creates=deletes=0;createOK=false;categoryRequests=0;categoryCode=LLAdmission::Code::Busy;deleteCode=LLAdmission::Code::Busy;}
+int main(){
+ reset();AgentUI::allocationFail=true;LLLandmarkActions::createLandmarkHere();assert(creates==0);AgentUI::allocationFail=false;
+ reset();{
+ LLFloaterCreateLandmark f;f.mItem=&gInventory.original;f.notes.text="notes";nextCode=LLAdmission::Code::Busy;
+ f.onSaveClicked();assert(f.closed==0&&f.title.text=="new"&&f.notes.text=="notes"&&published==0);
+ f.onCancelClicked();assert(f.closed==0&&deletes==1);deleteCode=LLAdmission::Code::Accepted;f.onCancelClicked();assert(f.closed==1&&deletes==2);
+ }
+ reset();{
+ LLFloaterCreateLandmark f;f.notes.text="notes";f.requestLandmark();assert(!f.mCreatePending&&creates==1&&f.closed==0);createOK=true;
+ f.requestLandmark();assert(f.mCreatePending&&creates==2);f.requestLandmark();assert(creates==2);createCallback->fire(LLUUID::null);assert(f.mCreatePending);createCallback->fire(1);
+ assert(f.mCreatedItem==LLUUID(1)&&!f.mCreatePending&&f.mItem.p==&gInventory.original&&f.title.text=="new");f.requestLandmark();assert(creates==2);
+ f.mFolderDraft="draft";f.requestFolder();assert(!f.mFolderPending&&categoryRequests==1&&f.mFolderDraft=="draft");categoryCode=LLAdmission::Code::Accepted;
+ f.requestFolder();f.requestFolder();assert(f.mFolderPending&&categoryRequests==2);categoryCallback(77);assert(f.mCreatedFolder==LLUUID(77)&&!f.mFolderPending);f.requestFolder();assert(categoryRequests==2);
+ }
+ reset();{
+ LLPanelPlaces p;p.mItem=&gInventory.original;nextCode=LLAdmission::Code::Busy;p.onSaveButtonClicked();assert(p.closed==0&&published==0&&p.info.title=="new");
+ nextCode=LLAdmission::Code::Accepted;p.onSaveButtonClicked();assert(p.closed==0&&requests==2);p.info.title="later draft";callbacks.back()->fire(1);assert(p.closed==0&&p.info.title=="later draft");
+ }
+ reset();{
+ LLFloaterCreateLandmark f;f.mItem=&gInventory.original;f.notes.text="notes";modelFault=1;f.onSaveClicked();assert(f.closed==0&&f.mEditReceipt&&requests==1);f.onSaveClicked();assert(f.closed==1&&requests==1);
+ }
+ reset();{
+ auto f=std::make_unique<LLFloaterCreateLandmark>();f->mItem=&gInventory.original;f->notes.text="notes";f->combo.folder=3;f->onSaveClicked();assert(requests==1);f.reset();callbacks.back()->fire(1); // weak dead UI; actual move allowed, no dereference
+ }
+ for(bool copy:{false,true})for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::AllocationDeferred,LLAdmission::Code::Closed}){
+ State s;gPlace=&s;starCode=code;starSync=false;starRequests=starNotices=0;s.heldItem=88;
+ starClick(copy);assert(starRequests==1&&!s.favoriteCreatePending&&!s.heldFilled&&s.heldItem==LLUUID(88)&&starNotices==0);
+ }
+ for(bool copy:{false,true})for(bool sync:{false,true}){
+ State s;gPlace=&s;starCode=LLAdmission::Code::Accepted;starSync=sync;starRequests=starNotices=0;
+ starClick(copy);assert(s.heldFilled&&starRequests==1&&starNotices==1);
+ if(!sync){assert(s.favoriteCreatePending&&held(&s,100000));starClick(copy);assert(starRequests==1);starCallback->fire(1);}
+ assert(!s.favoriteCreatePending&&s.heldItem==LLUUID(1));
+ }
+ State missing;gPlace=&missing;starCode=LLAdmission::Code::Accepted;starSync=false;starRequests=0;
+ starClick(false);starCallback->fire(77);assert(missing.favoriteCreatePending&&missing.heldItem==LLUUID(77));
+ missing.starHeldUntil=0;starClick(false);assert(starRequests==1); // positive ID alone is not model publication
+ State s;gPlace=&s;starCode=LLAdmission::Code::Accepted;starSync=false;starRequests=0;starPostOOM=true;
+ try{starClick(false);assert(false);}catch(const std::bad_alloc&){}assert(s.favoriteCreatePending&&s.heldFilled&&starRequests==1);starClick(false);assert(starRequests==1);
+ gPlace=nullptr;
+}

@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// vkclean -- FUSED COMPUTE LDS BLOOM DOWNSAMPLE (r11f_g11f_b10f, mono + layered stereo).
+// Computes up to 4 downsample mip levels (dst1..dst4) from uSrc in one 16x16 workgroup:
+//   - dst1 (1/2): 13-tap Jimenez filter (Karis-weighted when karis != 0 on mip 0 -> 1)
+//   - dst2 (1/4): 2x2 LDS box reduction from sTile1[16][16] -> sTile2[8][8]
+//   - dst3 (1/8): 2x2 LDS box reduction from sTile2[8][8]   -> sTile3[4][4]
+//   - dst4 (1/16): 2x2 LDS box reduction from sTile3[4][4]  -> store
+// Eliminates intermediate render passes, global reads of intermediate mips, and ~8-10 barriers.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#define CLEAN_VIEW CLEAN_VIEW_Z
+#include "clean_view.glsl"
+#define BD_L int(CLEAN_VIEW)
+
+layout(set = 0, binding = 0) uniform sampler2DArray uSrc;
+layout(r11f_g11f_b10f, set = 0, binding = 1) writeonly uniform image2DArray uDst1;
+layout(r11f_g11f_b10f, set = 0, binding = 2) writeonly uniform image2DArray uDst2;
+layout(r11f_g11f_b10f, set = 0, binding = 3) writeonly uniform image2DArray uDst3;
+layout(r11f_g11f_b10f, set = 0, binding = 4) writeonly uniform image2DArray uDst4;
+
+layout(push_constant) uniform BloomDownPush {
+    vec2  invSrc;    // 1 / srcW, 1 / srcH
+    uint  numLevels; // 1..4 outputs written in this dispatch
+    uint  karis;     // 1 on mip 0 -> 1 (Karis average), 0 on subsequent chain
+    uvec2 dst1Size;
+    uvec2 dst2Size;
+    uvec2 dst3Size;
+    uvec2 dst4Size;
+} pc;
+
+shared vec3 sTile1[16][16];
+shared vec3 sTile2[8][8];
+shared vec3 sTile3[4][4];
+
+float maxLum(vec3 c) { return max(max(c.r, c.g), c.b); }
+vec3 karisBox(vec3 a, vec3 b, vec3 c, vec3 d)
+{
+    float la = maxLum(a), lb = maxLum(b), lc = maxLum(c), ld = maxLum(d);
+    float wa = 1.0 / (1.0 + max(la - max(max(lb, lc), ld), 0.0));
+    float wb = 1.0 / (1.0 + max(lb - max(max(la, lc), ld), 0.0));
+    float wc = 1.0 / (1.0 + max(lc - max(max(la, lb), ld), 0.0));
+    float wd = 1.0 / (1.0 + max(ld - max(max(la, lb), lc), 0.0));
+    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+}
+
+vec3 sampleSrc(vec2 uv)
+{
+    return max(textureLod(uSrc, vec3(uv, float(BD_L)), 0.0).rgb, vec3(0.0));
+}
+
+void main()
+{
+    const int lx = int(gl_LocalInvocationID.x);
+    const int ly = int(gl_LocalInvocationID.y);
+    const ivec2 wg = ivec2(gl_WorkGroupID.xy);
+
+    // ---- Level 1 (1/2): 13-tap Jimenez downsample (Karis on mip 0 -> 1) ----
+    const ivec2 p1 = wg * 16 + ivec2(lx, ly);
+    vec3 c1 = vec3(0.0);
+    if (p1.x < int(pc.dst1Size.x) && p1.y < int(pc.dst1Size.y))
+    {
+        const vec2 uv = (vec2(p1) + 0.5) / vec2(pc.dst1Size);
+        const vec2 t = pc.invSrc;
+        const vec3 a = sampleSrc(uv + t * vec2(-2.0, -2.0));
+        const vec3 b = sampleSrc(uv + t * vec2( 0.0, -2.0));
+        const vec3 c = sampleSrc(uv + t * vec2( 2.0, -2.0));
+        const vec3 d = sampleSrc(uv + t * vec2(-1.0, -1.0));
+        const vec3 e = sampleSrc(uv + t * vec2( 1.0, -1.0));
+        const vec3 f = sampleSrc(uv + t * vec2(-2.0,  0.0));
+        const vec3 g = sampleSrc(uv);
+        const vec3 h = sampleSrc(uv + t * vec2( 2.0,  0.0));
+        const vec3 i = sampleSrc(uv + t * vec2(-1.0,  1.0));
+        const vec3 j = sampleSrc(uv + t * vec2( 1.0,  1.0));
+        const vec3 k = sampleSrc(uv + t * vec2(-2.0,  2.0));
+        const vec3 l = sampleSrc(uv + t * vec2( 0.0,  2.0));
+        const vec3 m = sampleSrc(uv + t * vec2( 2.0,  2.0));
+        vec3 grp0, grp1, grp2, grp3, grp4;
+        if (pc.karis != 0u)
+        {
+            grp0 = karisBox(d, e, i, j); grp1 = karisBox(a, b, f, g); grp2 = karisBox(b, c, g, h);
+            grp3 = karisBox(f, g, k, l); grp4 = karisBox(g, h, l, m);
+        }
+        else
+        {
+            grp0 = (d + e + i + j) * 0.25; grp1 = (a + b + f + g) * 0.25; grp2 = (b + c + g + h) * 0.25;
+            grp3 = (f + g + k + l) * 0.25; grp4 = (g + h + l + m) * 0.25;
+        }
+        c1 = max(grp0 * 0.5 + (grp1 + grp2 + grp3 + grp4) * 0.125, vec3(0.0));
+        imageStore(uDst1, ivec3(p1, BD_L), vec4(c1, 0.0));
+    }
+    sTile1[ly][lx] = c1;
+    if (pc.numLevels <= 1u) return;
+    barrier();
+
+    // ---- Level 2 (1/4): 2x2 LDS reduction ----
+    if (lx < 8 && ly < 8)
+    {
+        const ivec2 p2 = wg * 8 + ivec2(lx, ly);
+        vec3 c2 = vec3(0.0);
+        if (p2.x < int(pc.dst2Size.x) && p2.y < int(pc.dst2Size.y))
+        {
+            const ivec2 mx1 = max(ivec2(pc.dst1Size) - 1 - wg * 16, ivec2(0));
+            const int sx0 = 2 * lx, sx1 = min(sx0 + 1, mx1.x);
+            const int sy0 = 2 * ly, sy1 = min(sy0 + 1, mx1.y);
+            c2 = 0.25 * (sTile1[sy0][sx0] + sTile1[sy0][sx1] + sTile1[sy1][sx0] + sTile1[sy1][sx1]);
+            imageStore(uDst2, ivec3(p2, BD_L), vec4(c2, 0.0));
+        }
+        sTile2[ly][lx] = c2;
+    }
+    if (pc.numLevels <= 2u) return;
+    barrier();
+
+    // ---- Level 3 (1/8): 2x2 LDS reduction ----
+    if (lx < 4 && ly < 4)
+    {
+        const ivec2 p3 = wg * 4 + ivec2(lx, ly);
+        vec3 c3 = vec3(0.0);
+        if (p3.x < int(pc.dst3Size.x) && p3.y < int(pc.dst3Size.y))
+        {
+            const ivec2 mx2 = max(ivec2(pc.dst2Size) - 1 - wg * 8, ivec2(0));
+            const int sx0 = 2 * lx, sx1 = min(sx0 + 1, mx2.x);
+            const int sy0 = 2 * ly, sy1 = min(sy0 + 1, mx2.y);
+            c3 = 0.25 * (sTile2[sy0][sx0] + sTile2[sy0][sx1] + sTile2[sy1][sx0] + sTile2[sy1][sx1]);
+            imageStore(uDst3, ivec3(p3, BD_L), vec4(c3, 0.0));
+        }
+        sTile3[ly][lx] = c3;
+    }
+    if (pc.numLevels <= 3u) return;
+    barrier();
+
+    // ---- Level 4 (1/16): 2x2 LDS reduction ----
+    if (lx < 2 && ly < 2)
+    {
+        const ivec2 p4 = wg * 2 + ivec2(lx, ly);
+        if (p4.x < int(pc.dst4Size.x) && p4.y < int(pc.dst4Size.y))
+        {
+            const ivec2 mx3 = max(ivec2(pc.dst3Size) - 1 - wg * 4, ivec2(0));
+            const int sx0 = 2 * lx, sx1 = min(sx0 + 1, mx3.x);
+            const int sy0 = 2 * ly, sy1 = min(sy0 + 1, mx3.y);
+            const vec3 c4 = 0.25 * (sTile3[sy0][sx0] + sTile3[sy0][sx1] + sTile3[sy1][sx0] + sTile3[sy1][sx1]);
+            imageStore(uDst4, ivec3(p4, BD_L), vec4(c4, 0.0));
+        }
+    }
+}

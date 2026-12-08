@@ -1,0 +1,518 @@
+// Actual changed producer bodies. UI/model/network are controlled boundaries.
+#include <algorithm>
+#include <cstdlib>
+#include <new>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+bool denyAllocation=false;
+void* operator new(std::size_t bytes)
+{ if(denyAllocation) throw std::bad_alloc(); if(auto* p=std::malloc(bytes?bytes:1)) return p; throw std::bad_alloc(); }
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer,std::size_t) noexcept { std::free(pointer); }
+struct LLUUID
+{
+    unsigned value=0;
+    LLUUID()=default; explicit LLUUID(unsigned v):value(v) {}
+    bool isNull() const { return !value; } bool notNull() const { return value; }
+    bool operator==(LLUUID v) const { return value==v.value; }
+    bool operator!=(LLUUID v) const { return value!=v.value; }
+    bool operator<(LLUUID v) const { return value<v.value; }
+    std::string asString() const { return std::to_string(value); }
+    static LLUUID generateNewID() { static unsigned next=100000; return LLUUID(++next); }
+    static const LLUUID null, tnull;
+};
+inline const LLUUID LLUUID::null{}, LLUUID::tnull{};
+using LLTransactionID=LLUUID;
+@ADMISSION@
+using U32=unsigned; using S32=int; using F32=float; using F64=double; using U8=unsigned char;
+using MASK=unsigned;
+using uuid_vec_t=std::vector<LLUUID>; using uuid_set_t=std::set<LLUUID>;
+struct LLRefCount
+{
+    mutable unsigned refs=0;
+    LLRefCount()=default; LLRefCount(const LLRefCount&) {}
+    virtual ~LLRefCount()=default;
+    void ref() const { ++refs; } void unref() const { assert(refs); if (!--refs) delete this; }
+};
+template<class T> struct LLPointer
+{
+    T* value=nullptr;
+    LLPointer()=default; LLPointer(T* p):value(p) { if (value) value->ref(); }
+    LLPointer(const LLPointer& p):LLPointer(p.value) {}
+    template<class U> LLPointer(const LLPointer<U>& p):LLPointer(p.get()) {}
+    ~LLPointer() { if (value) value->unref(); }
+    LLPointer& operator=(const LLPointer& p) { auto* next=p.value; if (next) next->ref(); if (value) value->unref(); value=next; return *this; }
+    LLPointer& operator=(T* next) { return *this=LLPointer(next); }
+    T* get() const { return value; } T* operator->() const { return value; }
+    operator T*() const { return value; }
+};
+template<class T> using LLConstPointer=LLPointer<const T>;
+@CALLBACK_BASE@
+using inventory_func_type=std::function<void(const LLUUID&)>;
+using nullary_func_type=std::function<void()>;
+void no_op() {}
+@CALLBACK_FUNCTION@
+namespace boost { using std::bind; }
+inline auto _1=std::placeholders::_1; inline auto _2=std::placeholders::_2;
+struct LLSD
+{
+    std::map<std::string,LLSD> fields; std::string text; LLUUID uuid;
+    LLSD()=default; LLSD(const LLUUID& v):uuid(v) {} LLSD(const std::string& v):text(v) {} LLSD(const char* v):text(v) {}
+    LLSD& operator[](const std::string& name) { return fields[name]; }
+    const LLSD& operator[](const std::string& name) const { static LLSD empty; auto found=fields.find(name); return found==fields.end()?empty:found->second; }
+    LLSD& with(const std::string& name,const LLSD& value) { fields[name]=value; return *this; }
+    std::string asString() const { return text; } LLUUID asUUID() const { return uuid; }
+};
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) Log()
+#define LL_DEBUGS(...) Log()
+#define LL_WARNS(...) Log()
+#define LL_ERRS(...) Log()
+#define LL_ENDL 0
+#define LL_NEWLINE 0
+#define LOG_CLASS(name)
+#define llassert(expr) assert(expr)
+std::string llformat(const char*,unsigned value) { return std::to_string(value); }
+struct LLStringUtil
+{
+    using format_map_t=std::map<std::string,std::string>;
+    static void trim(std::string&) {}
+};
+namespace LLAssetType { enum EType { AT_LANDMARK, AT_GESTURE, AT_CLOTHING, AT_BODYPART, AT_OBJECT, AT_CATEGORY }; }
+namespace LLInventoryType { enum EType { IT_GESTURE, IT_OTHER }; }
+namespace LLFolderType { enum EType { FT_CURRENT_OUTFIT, FT_MY_OUTFITS, FT_FAVORITE }; }
+namespace LLWearableType
+{
+    enum EType { WT_NONE, WT_EYES };
+    struct Names { std::string getTypeName(EType) { return "type"; } };
+    Names* getInstance() { static Names value; return &value; }
+}
+struct LLPermissions
+{
+    LLUUID getOwner() const { return LLUUID(1); }
+    void setMaskNext(U32) {} void setMaskEveryone(U32) {} void setMaskGroup(U32) {}
+};
+struct LLInventoryObject:LLRefCount
+{
+    using const_object_list_t=std::vector<LLConstPointer<LLInventoryObject>>;
+    LLUUID id,parent,linked,thumbnail;
+    std::string name="original",desc;
+    LLAssetType::EType type=LLAssetType::AT_OBJECT;
+    LLUUID getUUID() const { return id; } LLUUID getParentUUID() const { return parent; }
+    LLUUID getLinkedUUID() const { return linked.isNull()?id:linked; }
+    const std::string& getName() const { return name; }
+    LLUUID getThumbnailUUID() const { return thumbnail; }
+    LLAssetType::EType getType() const { return type; }
+    static void correctInventoryName(std::string&) {}
+};
+struct LLInventoryItem:LLInventoryObject
+{
+    LLInventoryItem()=default;
+    explicit LLInventoryItem(const LLInventoryItem* other):LLInventoryObject(*other) {}
+    LLPermissions getPermissions() const { return {}; }
+    void setPermissions(const LLPermissions&) {}
+    LLUUID getAssetUUID() const { return LLUUID(44); }
+    LLInventoryType::EType getInventoryType() const { return type==LLAssetType::AT_GESTURE ? LLInventoryType::IT_GESTURE:LLInventoryType::IT_OTHER; }
+    void rename(const std::string& value) { name=value; }
+    void setComplete(bool) {}
+    void setType(LLAssetType::EType value) { type=value; }
+    const std::string& getActualDescription() const { return desc; }
+    bool isWearableType() const { return type==LLAssetType::AT_CLOTHING || type==LLAssetType::AT_BODYPART; }
+    LLWearableType::EType getWearableType() const { return LLWearableType::WT_EYES; }
+    LLAdmission updateServer(bool) const;
+};
+struct LLViewerInventoryItem:LLInventoryItem
+{
+    LLViewerInventoryItem()=default;
+    explicit LLViewerInventoryItem(const LLInventoryItem* other):LLInventoryItem(other) {}
+};
+struct LLInventoryCategory:LLInventoryObject {};
+struct LLViewerInventoryCategory:LLInventoryCategory {};
+struct LLLinkedItemIDMatches { LLUUID target; explicit LLLinkedItemIDMatches(LLUUID v):target(v) {} };
+struct LLInventoryObserver { enum { SORT=1 }; };
+struct LLInventoryModel
+{
+    using item_array_t=std::vector<LLPointer<LLViewerInventoryItem>>;
+    using cat_array_t=std::vector<LLPointer<LLViewerInventoryCategory>>;
+    enum { INCLUDE_TRASH, EXCLUDE_TRASH };
+    std::map<LLUUID,LLPointer<LLViewerInventoryItem>> items;
+    std::map<LLUUID,LLPointer<LLViewerInventoryCategory>> cats;
+    unsigned published=0, observers=0;
+    LLViewerInventoryItem* getItem(LLUUID id) { auto found=items.find(id); return found==items.end()?nullptr:found->second.get(); }
+    LLInventoryCategory* getCategory(LLUUID id) { auto found=cats.find(id); return found==cats.end()?nullptr:found->second.get(); }
+    LLInventoryObject* getObject(LLUUID id) { if (auto* item=getItem(id)) return item; return getCategory(id); }
+    bool isCategoryComplete(LLUUID) const { return true; }
+    LLUUID getRootFolderID() const { return LLUUID(1); }
+    LLUUID getLinkedItemID(LLUUID id) { auto* item=getItem(id); return item?item->getLinkedUUID():id; }
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type) { return LLUUID(type==LLFolderType::FT_CURRENT_OUTFIT?100:type==LLFolderType::FT_MY_OUTFITS?200:300); }
+    bool isObjectDescendentOf(LLUUID folder,LLUUID root) const { return folder==LLUUID(500) && root==LLUUID(200); }
+    void collectDescendentsIf(LLUUID folder,cat_array_t&,item_array_t& output,int,const LLLinkedItemIDMatches& match)
+    { for (const auto& entry:items) if ((folder==LLUUID(1)||entry.second->parent==folder) && entry.second->linked==match.target) output.push_back(entry.second); }
+    void updateItem(LLViewerInventoryItem* item) { ++published; items[item->id]=item; }
+    void notifyObservers() { ++observers; }
+    void addChangedMask(int,LLUUID) {}
+} gInventory;
+struct Agent { LLUUID getID() const { return LLUUID(1); } LLUUID getSessionID() const { return LLUUID(2); } } gAgent;
+struct LLClipboard
+{
+    std::vector<LLUUID> ids;
+    static LLClipboard& instance() { static LLClipboard value; return value; }
+    void pasteFromClipboard(std::vector<LLUUID>& out) const { out=ids; }
+    void reset() { ids.clear(); }
+    void addToClipboard(LLUUID id) { ids.push_back(id); }
+    void copyToClipboard(LLUUID id,LLAssetType::EType) { ids={id}; }
+};
+struct LLView;
+template<class T> struct LLHandle
+{
+    T* value=nullptr; std::weak_ptr<bool> alive;
+    T* get() const { return alive.expired()?nullptr:value; }
+    bool isDead() const { return !get(); }
+};
+struct LLView
+{
+    std::shared_ptr<bool> alive=std::make_shared<bool>(true);
+    virtual ~LLView()=default;
+    template<class T> LLHandle<T> getDerivedHandle() { return {static_cast<T*>(this),alive}; }
+    bool isDead() const { return false; } bool getVisible() const { return false; }
+    struct Window { void setCursor(int) {} };
+    static Window* getWindow() { static Window value; return &value; }
+};
+struct LLButton { bool enabled=true; void setEnabled(bool value) { enabled=value; } };
+struct LLTextBox { std::string value; void setText(const std::string& text) { value=text; } };
+struct LLInventoryLinkReplaceDropTarget:LLButton {};
+struct LLFloater:LLView
+{
+    explicit LLFloater(const LLSD&) {}
+    template<class... Args> std::string getString(const std::string& name,Args&&...) const { return name; }
+};
+struct FakeTimer { bool running=false; void start() { running=true; } void stop() { running=false; } };
+struct LLEventTimer { FakeTimer mEventTimer; explicit LLEventTimer(float) {} virtual ~LLEventTimer()=default; virtual bool tick()=0; };
+struct Settings { float getF32(const char*) const { return .25f; } U32 getU32(const char*) const { return 2; } } gSavedSettings;
+struct LLTimer { static double getTotalSeconds() { return 1.; } };
+struct LLNotification
+{
+    struct Params
+    {
+        explicit Params(const char*) {}
+        struct Functor { template<class T> void function(T) {} } functor;
+        void substitutions(const LLSD&) {}
+    };
+};
+struct LLNotifications
+{
+    static LLNotifications& instance() { static LLNotifications value; return value; }
+    void forceResponse(const LLNotification::Params&,int) {} void add(const LLNotification::Params&) {}
+};
+namespace fixture
+{
+using Code=LLAdmission::Code;
+inline std::vector<Code> copyCodes,writeCodes,linkCodes,removeCodes;
+inline unsigned copyCalls=0,writeCalls=0,linkCalls=0,removeCalls=0,notices=0;
+inline std::vector<LLUUID> copied,updated,removed;
+inline std::vector<const LLInventoryCallback*> callbackOffers;
+inline std::vector<LLPointer<LLInventoryCallback>> copyCallbacks,linkCallbacks,removeCallbacks;
+inline LLSD lastArgs,lastPayload;
+inline unsigned nameCalls=0; inline bool failSecondName=false;
+Code next(const std::vector<Code>& codes,unsigned index) { return codes.empty()?Code::Accepted:codes[(std::min)(size_t(index),codes.size()-1)]; }
+LLAdmission status(Code code) { return code==Code::Accepted?LLAdmission::admitted():LLAdmission::refused(code); }
+void reset()
+{
+    copyCodes.clear();writeCodes.clear();linkCodes.clear();removeCodes.clear();
+    copyCalls=writeCalls=linkCalls=removeCalls=notices=0;
+    copied.clear();updated.clear();removed.clear();callbackOffers.clear();
+    copyCallbacks.clear();linkCallbacks.clear();removeCallbacks.clear();
+    lastArgs=LLSD();lastPayload=LLSD();nameCalls=0;failSecondName=false;
+}
+}
+struct LLNotificationsUtil
+{
+    static int getSelectedOption(const LLSD&,const LLSD&) { return 0; }
+    template<class...Args> static void add(const std::string& name,const LLSD& args,Args&&...) { if(name=="GenericAlert") ++fixture::notices; fixture::lastArgs=args; }
+};
+bool gDisconnected=false;
+@NOTICE@
+LLAdmission LLInventoryItem::updateServer(bool) const
+{ const auto code=fixture::next(fixture::writeCodes,fixture::writeCalls++); if(code==fixture::Code::Accepted) fixture::updated.push_back(id); return fixture::status(code); }
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID id,LLUUID,const std::string&,const LLPointer<LLInventoryCallback>& cb)
+{
+    const auto code=fixture::next(fixture::copyCodes,fixture::copyCalls++); fixture::callbackOffers.push_back(cb.get());
+    if(code==fixture::Code::Accepted) { fixture::copied.push_back(id); fixture::copyCallbacks.push_back(cb); }
+    return fixture::status(code);
+}
+LLAdmission update_inventory_item(LLUUID id,const LLSD&,const LLPointer<LLInventoryCallback>&)
+{ const auto code=fixture::next(fixture::writeCodes,fixture::writeCalls++); if(code==fixture::Code::Accepted) fixture::updated.push_back(id); return fixture::status(code); }
+LLAdmission update_inventory_category(LLUUID id,const LLSD& data,const LLPointer<LLInventoryCallback>& cb) { return update_inventory_item(id,data,cb); }
+LLAdmission link_inventory_array(LLUUID,const LLInventoryObject::const_object_list_t&,const LLPointer<LLInventoryCallback>& cb)
+{
+    const auto code=fixture::next(fixture::linkCodes,fixture::linkCalls++); fixture::callbackOffers.push_back(cb.get());
+    if(code==fixture::Code::Accepted) fixture::linkCallbacks.push_back(cb);
+    return fixture::status(code);
+}
+LLAdmission remove_inventory_object(LLUUID id,const LLPointer<LLInventoryCallback>& cb)
+{
+    const auto code=fixture::next(fixture::removeCodes,fixture::removeCalls++); fixture::callbackOffers.push_back(cb.get());
+    if(code==fixture::Code::Accepted) { fixture::removed.push_back(id); fixture::removeCallbacks.push_back(cb); }
+    return fixture::status(code);
+}
+LLAdmission create_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,const std::string&,LLAssetType::EType,LLInventoryType::EType,U8,U32,const LLPointer<LLInventoryCallback>& cb)
+{ return copy_inventory_item(LLUUID(),LLUUID(),LLUUID(),LLUUID(),"",cb); }
+struct LLInventoryCallbacks { U32 registerCB(const LLPointer<LLInventoryCallback>& cb) { fixture::copyCallbacks.push_back(cb); return 1; } } gInventoryCallbacks;
+void copy_inventory_from_notecard(LLUUID,LLUUID,LLUUID,const LLInventoryItem*,U32) {}
+constexpr U8 NO_INV_SUBTYPE=0; constexpr U32 PERM_MOVE=1;
+struct LLFloaterPerms { static U32 getNextOwnerPerms(const char*) { return 0; } static U32 getEveryonePerms(const char*) { return 0; } static U32 getGroupPerms(const char*) { return 0; } };
+struct LLPreviewGesture { static void show(LLUUID,LLUUID) {} };
+struct LLScrollListCtrl {};
+struct LLFloaterGesture:LLView
+{
+    LLUUID mGestureFolderID{300};
+    struct GestureList { LLUUID getCurrentID() const { return LLUUID(10); } } list;
+    GestureList* mGestureList=&list;
+    unsigned refreshed=0;
+    void getSelectedIds(uuid_vec_t& out) { out=LLClipboard::instance().ids; }
+    template<class T> T* getChild(const char*) { static T value; return &value; }
+    template<class...Args> std::string getString(const std::string& name,Args&&...) { if (name=="copy_name" && fixture::failSecondName && ++fixture::nameCalls==2) throw std::bad_alloc(); return name; }
+    void addGesture(LLUUID,void*,LLScrollListCtrl*) {} void refreshAll() { ++refreshed; }
+    void onClickNew(); static void onGestureRename(const LLSD&,const LLSD&); void onCopyPasteAction(const LLSD&);
+};
+struct LLFavoritesOrderStorage
+{
+    std::map<LLUUID,S32> indexes;
+    static LLFavoritesOrderStorage& instance() { static LLFavoritesOrderStorage value; return value; }
+    void setSortIndex(const LLViewerInventoryItem* item,S32 index) { indexes[item->id]=index; }
+    S32 getSortIndex(LLUUID id) { return indexes[id]; }
+    void saveOrder() {} void saveItemsOrder(const LLInventoryModel::item_array_t&);
+};
+struct LLFavoritesBarCtrl:LLView
+{
+    inline static F64 sWaitingForCallabck=0;
+    LLInventoryModel::item_array_t mItems; LLUUID mDragItemId,mFavoriteFolderId{300};
+    LLHandle<LLView> mOverflowMenuHandle;
+    bool findDragAndDropTarget(LLUUID&,bool&,S32,S32) { return false; }
+    static void insertItem(LLInventoryModel::item_array_t& out,LLUUID,LLViewerInventoryItem* item,bool) { out.push_back(item); }
+    void updateButtons() {} void updateOverflowMenuItems() {} void positionAndShowOverflowMenu() {}
+    bool isClipboardPasteable() const { return true; }
+    void handleNewFavoriteDragAndDrop(LLInventoryItem*,const LLUUID&,S32,S32);
+    static bool onRenameCommit(const LLSD&,const LLSD&); void pasteFromClipboard() const;
+};
+struct LLToolDragAndDrop
+{
+    enum { SOURCE_NOTECARD, SOURCE_INVENTORY };
+    static LLToolDragAndDrop* getInstance() { static LLToolDragAndDrop value; return &value; }
+    int getSource() const { return SOURCE_INVENTORY; }
+    LLUUID getObjectID() const { return LLUUID(); } LLUUID getSourceID() const { return LLUUID(); }
+};
+constexpr int UI_CURSOR_ARROW=0;
+@FAVORITE_CALLBACK@
+@GESTURE_CALLBACKS@
+@FAVORITES@
+@GESTURES@
+struct LLFloaterChangeItemThumbnail:LLFloater
+{
+    LLFloaterChangeItemThumbnail():LLFloater(LLSD()) {}
+    struct ThumbnailCtrl { LLUUID value; void setValue(LLUUID v) { value=v; } } ctrl;
+    struct MultipleBox { bool visible=true; void setVisible(bool v) { visible=v; } } box;
+    ThumbnailCtrl* mThumbnailCtrl=&ctrl; MultipleBox* mMultipleTextBox=&box;
+    bool mMultipleThumbnails=true;
+    LLUUID mInventoryId{10},mTaskId,mPendingThumbnailId;
+    bool mThumbnailWritePending=false;
+    uuid_set_t mItemList;
+    LLInventoryObject* getInventoryObject() { return gInventory.getObject(mInventoryId); }
+    void setThumbnailId(const LLUUID&);
+    static void setThumbnailId(const LLUUID&,const LLUUID&,const LLUUID&);
+    static void setThumbnailId(const LLUUID&,const LLUUID&,LLInventoryObject*);
+    static void onUploadComplete(const LLUUID&,const LLUUID&,const uuid_set_t&,LLHandle<LLFloater>);
+};
+@THUMBNAILS@
+struct LLAppearanceMgr { bool fail=false; unsigned updates=0; static LLAppearanceMgr* getInstance() { static LLAppearanceMgr value; return &value; } void updateClothingOrderingInfo(LLUUID) { if(fail) throw std::bad_alloc(); ++updates; } };
+@LINK_ONCE@
+@LINK_CLASS@
+bool LLFloaterLinkReplace::postBuild() { return true; }
+void LLFloaterLinkReplace::onOpen(const LLSD&) {}
+void LLFloaterLinkReplace::updateFoundLinks() {}
+@LINK_METHODS@
+LLPointer<LLViewerInventoryItem> item(unsigned id,unsigned parent,LLAssetType::EType type=LLAssetType::AT_GESTURE,unsigned linked=0)
+{
+    LLPointer<LLViewerInventoryItem> value=new LLViewerInventoryItem();
+    value->id=LLUUID(id);value->parent=LLUUID(parent);value->type=type;value->linked=LLUUID(linked);
+    gInventory.items[value->id]=value;
+    return value;
+}
+void resetModel()
+{
+    fixture::reset();gInventory.items.clear();gInventory.cats.clear();gInventory.published=gInventory.observers=0;
+    LLPointer<LLViewerInventoryCategory> folder=new LLViewerInventoryCategory();folder->id=LLUUID(300);gInventory.cats[folder->id]=folder;
+    LLClipboard::instance().reset();
+}
+struct LinkControls
+{
+    LLButton start,refresh; LLTextBox status; LLInventoryLinkReplaceDropTarget source,target;
+    void bind(LLFloaterLinkReplace& floater)
+    { floater.mStartBtn=&start;floater.mRefreshBtn=&refresh;floater.mStatusText=&status;floater.mSourceEditor=&source;floater.mTargetEditor=&target; }
+};
+void pasteAndDrafts()
+{
+    resetModel();item(10,300);item(11,300);item(12,300);
+    LLFavoritesBarCtrl favorites;
+    LLClipboard::instance().ids={LLUUID(10),LLUUID(11),LLUUID(12)};
+    fixture::copyCodes={fixture::Code::Accepted,fixture::Code::Busy};
+    favorites.pasteFromClipboard();
+    assert(fixture::copied==std::vector<LLUUID>{LLUUID(10)} && LLClipboard::instance().ids==std::vector<LLUUID>({LLUUID(11),LLUUID(12)}));
+    fixture::copyCodes={fixture::Code::Accepted};favorites.pasteFromClipboard();
+    assert(fixture::copied==std::vector<LLUUID>({LLUUID(10),LLUUID(11),LLUUID(12)}));
+    fixture::reset(); LLClipboard::instance().ids={LLUUID(10),LLUUID(11),LLUUID(12)};
+    fixture::copyCodes={fixture::Code::Accepted,fixture::Code::Busy};
+    auto gesture=std::make_unique<LLFloaterGesture>();gesture->onCopyPasteAction(LLSD("paste"));
+    assert(fixture::copied==std::vector<LLUUID>{LLUUID(10)} && LLClipboard::instance().ids==std::vector<LLUUID>({LLUUID(11),LLUUID(12)}));
+    assert(fixture::copyCallbacks.size()==1 && fixture::copyCallbacks[0].get());
+    auto callback=fixture::copyCallbacks[0];gesture.reset();callback->fire(LLUUID(10)); // closed target is weak
+    fixture::reset(); LLClipboard::instance().ids={LLUUID(10),LLUUID(11),LLUUID(12)};
+    LLFloaterGesture allocation;fixture::failSecondName=true;allocation.onCopyPasteAction(LLSD("paste"));
+    assert(fixture::copied==std::vector<LLUUID>{LLUUID(10)} && LLClipboard::instance().ids==std::vector<LLUUID>({LLUUID(11),LLUUID(12)}));
+    fixture::reset(); LLSD notification,response;
+    notification["payload"]["id"]=LLUUID(10);response["new_name"]="draft name";
+    fixture::writeCodes={fixture::Code::Busy};
+    assert(!LLFavoritesBarCtrl::onRenameCommit(notification,response));
+    assert(gInventory.getItem(LLUUID(10))->getName()=="original" && gInventory.published==0 && fixture::lastArgs["NAME"].asString()=="draft name");
+    fixture::writeCodes={fixture::Code::Accepted};LLFavoritesBarCtrl::onRenameCommit(notification,response);
+    assert(gInventory.getItem(LLUUID(10))->getName()=="draft name" && gInventory.published==1);
+    fixture::reset();notification["payload"]["gesture_id"]=LLUUID(11);fixture::writeCodes={fixture::Code::Closed};
+    LLFloaterGesture::onGestureRename(notification,response);assert(fixture::lastArgs["NAME"].asString()=="draft name");
+    assert(gInventory.getItem(LLUUID(11))->getName()=="original");
+    fixture::reset();fixture::copyCodes={fixture::Code::Busy};favorites.mItems.clear();
+    favorites.handleNewFavoriteDragAndDrop(gInventory.getItem(LLUUID(10)),LLUUID(300),0,0);
+    assert(favorites.mItems.empty() && !LLFavoritesBarCtrl::sWaitingForCallabck && fixture::copyCallbacks.empty());
+    fixture::reset(); LLFloaterGesture fresh; fixture::copyCodes={fixture::Code::Closed};fresh.onClickNew();
+    assert(fixture::notices==1 && fixture::copyCallbacks.empty());
+    fixture::reset();fixture::writeCodes={fixture::Code::Busy};const auto before=gInventory.published;
+    GestureShowCallback shown;shown.fire(LLUUID(11));assert(gInventory.published==before && fixture::updated.empty());
+    fixture::reset();fixture::writeCodes={fixture::Code::Accepted,fixture::Code::Busy};
+    LLInventoryModel::item_array_t order{gInventory.getItem(LLUUID(10)),gInventory.getItem(LLUUID(11))};
+    LLFavoritesOrderStorage::instance().saveItemsOrder(order);
+    assert(fixture::updated==std::vector<LLUUID>{LLUUID(10)});
+}
+void thumbnails()
+{
+    resetModel();item(10,300);item(11,300);item(12,300);
+    LLFloaterChangeItemThumbnail ui;ui.mItemList={LLUUID(10),LLUUID(11),LLUUID(12)};
+    fixture::writeCodes={fixture::Code::Accepted,fixture::Code::Busy};ui.setThumbnailId(LLUUID(900));
+    assert(ui.mItemList==uuid_set_t({LLUUID(11),LLUUID(12)}) && ui.ctrl.value==LLUUID(900) && ui.mThumbnailWritePending && ui.mPendingThumbnailId==LLUUID(900));
+    assert(fixture::updated==std::vector<LLUUID>{LLUUID(10)});
+    fixture::writeCodes={fixture::Code::Accepted};ui.setThumbnailId(LLUUID(900));
+    assert(fixture::updated==std::vector<LLUUID>({LLUUID(10),LLUUID(11),LLUUID(12)}));
+    fixture::reset();fixture::writeCodes={fixture::Code::Busy};
+    ui.mItemList={LLUUID(10),LLUUID(11),LLUUID(12)};
+    LLFloaterChangeItemThumbnail::onUploadComplete(LLUUID(901),LLUUID(),ui.mItemList,ui.getDerivedHandle<LLFloater>());
+    assert(ui.mItemList==uuid_set_t({LLUUID(11),LLUUID(12)}) && ui.ctrl.value==LLUUID(901) && ui.mMultipleThumbnails);
+    assert(fixture::updated.empty());
+    assert(ui.mThumbnailWritePending && ui.mPendingThumbnailId==LLUUID(901));
+    auto closed=ui.getDerivedHandle<LLFloater>();ui.alive.reset();fixture::reset();
+    LLFloaterChangeItemThumbnail::onUploadComplete(LLUUID(901),LLUUID(),ui.mItemList,closed);
+    assert(!fixture::writeCalls);
+    assert(!submitThumbnailChange(LLUUID(902),LLUUID(999),nullptr) && fixture::notices==1);
+}
+void linkPrefixAndRemoval()
+{
+    resetModel();item(10,500,LLAssetType::AT_OBJECT,1);item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_CLOTHING);
+    LLFloaterLinkReplace ui{LLSD()};LinkControls controls;controls.bind(ui);
+    ui.mSourceUUID=LLUUID(1);ui.mTargetUUID=LLUUID(99);
+    fixture::linkCodes={fixture::Code::Accepted,fixture::Code::Busy};ui.onStartClickedResponse(LLSD(),LLSD());
+    assert(fixture::linkCalls==2 && ui.mRemainingInventoryItems.size()==1 && fixture::linkCallbacks.size()==1 && ui.mPendingReplacements.size()==2);
+    const auto* held=fixture::callbackOffers.back();fixture::linkCodes={fixture::Code::Accepted};ui.tick();
+    assert(fixture::linkCalls==3 && fixture::linkCallbacks.size()==2 && fixture::callbackOffers.back()==held && ui.mRemainingInventoryItems.empty());
+    item(1001,500,LLAssetType::AT_CLOTHING,99);item(1002,500,LLAssetType::AT_CLOTHING,99);
+    fixture::linkCallbacks[0]->fire(LLUUID(1001));fixture::linkCallbacks[1]->fire(LLUUID(1002));
+    fixture::removeCodes={fixture::Code::Busy,fixture::Code::Accepted};ui.tick();
+    assert(fixture::linkCalls==3 && fixture::removeCalls==2 && fixture::removed==std::vector<LLUUID>{LLUUID(11)});
+    const auto pending=ui.mPendingReplacements.at(LLUUID(10));const auto* removal=pending->callback.get();
+    fixture::removeCodes={fixture::Code::Accepted};ui.tick();
+    assert(fixture::removed==std::vector<LLUUID>({LLUUID(11),LLUUID(10)}) && fixture::callbackOffers.back()==removal && fixture::linkCalls==3);
+    const auto ordering=LLAppearanceMgr::getInstance()->updates;
+    gInventory.items.erase(LLUUID(11));gInventory.items.erase(LLUUID(10));
+    fixture::removeCallbacks[0]->fire(LLUUID());fixture::removeCallbacks[0]->fire(LLUUID());
+    fixture::removeCallbacks[1]->fire(LLUUID());
+    assert(ui.mRemainingItems==2);ui.tick();
+    assert(!ui.mRemainingItems && LLAppearanceMgr::getInstance()->updates==ordering+2);
+    ui.tick();assert(ui.mPendingReplacements.empty() && !ui.mEventTimer.running);
+    auto newer=std::make_shared<LLFloaterLinkReplace::PendingReplacement>();
+    ui.mPendingReplacements[LLUUID(11)]=newer;ui.mRemainingItems=1;
+    fixture::removeCallbacks[0]->fire(LLUUID(11));assert(ui.mRemainingItems==1 && newer->phase==LLFloaterLinkReplace::PendingReplacement::Phase::OfferLink);
+}
+void descriptionCursorAndPause()
+{
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace ui{LLSD()};LinkControls controls;controls.bind(ui);ui.mSourceUUID=LLUUID(1);ui.mTargetUUID=LLUUID(99);
+    ui.onStartClickedResponse(LLSD(),LLSD());assert(fixture::linkCalls==1);
+    item(1001,500,LLAssetType::AT_OBJECT,99)->desc="dirty";item(1002,500,LLAssetType::AT_OBJECT,99)->desc="dirty";
+    fixture::linkCallbacks[0]->fire(LLUUID(1001));fixture::writeCodes={fixture::Code::Accepted,fixture::Code::Busy};ui.tick();
+    assert(fixture::updated==std::vector<LLUUID>{LLUUID(1001)} && !fixture::removeCalls);
+    fixture::writeCodes={fixture::Code::Accepted};fixture::removeCodes={fixture::Code::AllocationDeferred};
+    ui.tick();assert(fixture::updated==std::vector<LLUUID>({LLUUID(1001),LLUUID(1002)}));
+    ui.tick();ui.tick();assert(ui.mAdmissionPaused && controls.start.enabled && fixture::linkCalls==1 && fixture::removeCalls==3);
+    const auto cb=ui.mPendingReplacements.at(LLUUID(11))->callback;
+    fixture::removeCodes={fixture::Code::Accepted};ui.onStartClicked();
+    assert(!ui.mAdmissionPaused && fixture::linkCalls==1 && fixture::removeCalls==4 && fixture::callbackOffers.back()==cb.get());
+    assert(fixture::updated.size()==2);gInventory.items.erase(LLUUID(11));fixture::removeCallbacks.back()->fire(LLUUID());ui.tick();assert(!ui.mRemainingItems);
+}
+void boundedAndAllocation()
+{
+    resetModel();auto source=item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace ui{LLSD()};LinkControls controls;controls.bind(ui);ui.mActiveTarget=LLUUID(99);ui.mRemainingItems=1;ui.mRemainingInventoryItems.push_back(source);
+    for(unsigned index=0;index<ui.MAX_PENDING_REPLACEMENTS;++index)
+    { auto pending=std::make_shared<LLFloaterLinkReplace::PendingReplacement>();pending->phase=LLFloaterLinkReplace::PendingReplacement::Phase::AwaitLink;ui.mPendingReplacements[LLUUID(2000+index)]=pending; }
+    ui.processBatch({source});assert(!fixture::linkCalls && ui.mRemainingInventoryItems.size()==1 && ui.mPendingReplacements.size()==64);
+    ui.mPendingReplacements.clear();denyAllocation=true;ui.tick();ui.tick();ui.tick();denyAllocation=false;
+    assert(ui.mAdmissionPaused && !fixture::linkCalls && ui.mRemainingInventoryItems.size()==1);
+    ui.onStartClicked();assert(!ui.mAdmissionPaused && fixture::linkCalls==1 && ui.mRemainingInventoryItems.empty());
+}
+void targetAndReorderSafety()
+{
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace ui{LLSD()};LinkControls controls;controls.bind(ui);ui.mSourceUUID=LLUUID(1);ui.mTargetUUID=LLUUID(99);
+    ui.onStartClickedResponse(LLSD(),LLSD());item(1001,500,LLAssetType::AT_OBJECT,99);fixture::linkCallbacks[0]->fire(LLUUID(1001));
+    gInventory.items.erase(LLUUID(99));ui.tick();
+    assert(ui.mAdmissionPaused && !fixture::removeCalls && fixture::linkCalls==1 && gInventory.getItem(LLUUID(11)));
+    item(99,600,LLAssetType::AT_OBJECT);ui.onStartClicked();
+    assert(fixture::linkCalls==1 && fixture::removeCalls==1);
+    gInventory.items.erase(LLUUID(11));fixture::removeCallbacks[0]->fire(LLUUID());ui.tick();
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_CLOTHING);
+    LLFloaterLinkReplace ordered{LLSD()};LinkControls orderControls;orderControls.bind(ordered);ordered.mSourceUUID=LLUUID(1);ordered.mTargetUUID=LLUUID(99);
+    ordered.onStartClickedResponse(LLSD(),LLSD());item(1001,500,LLAssetType::AT_CLOTHING,99);fixture::linkCallbacks[0]->fire(LLUUID(1001));ordered.tick();gInventory.items.erase(LLUUID(11));fixture::removeCallbacks[0]->fire(LLUUID());
+    LLAppearanceMgr::getInstance()->fail=true;ordered.tick();ordered.tick();ordered.tick();LLAppearanceMgr::getInstance()->fail=false;
+    assert(ordered.mAdmissionPaused && fixture::linkCalls==1 && fixture::removeCalls==1 && ordered.mRemainingItems==1);
+    ordered.onStartClicked();ordered.tick();assert(!ordered.mRemainingItems && fixture::linkCalls==1 && fixture::removeCalls==1);
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace snapshot{LLSD()};LinkControls snapshotControls;snapshotControls.bind(snapshot);snapshot.mSourceUUID=LLUUID(1);snapshot.mTargetUUID=LLUUID(99);
+    denyAllocation=true;snapshot.onStartClickedResponse(LLSD(),LLSD());denyAllocation=false;
+    assert(snapshot.mRemainingInventoryItems.empty() && snapshot.mPendingReplacements.empty() && !fixture::linkCalls);
+    snapshot.onStartClickedResponse(LLSD(),LLSD());assert(fixture::linkCalls==1);
+}
+void unconfirmedTerminalSafety()
+{
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace failed{LLSD()};LinkControls controls;controls.bind(failed);failed.mSourceUUID=LLUUID(1);failed.mTargetUUID=LLUUID(99);
+    failed.onStartClickedResponse(LLSD(),LLSD());fixture::linkCallbacks[0]->fire(LLUUID());failed.tick();controls.start.setEnabled(true);failed.checkEnableStart();failed.onStartClicked();
+    assert(failed.mTerminalFailure && failed.mAdmissionPaused && !controls.start.enabled && !fixture::removeCalls && fixture::linkCalls==1 && gInventory.getItem(LLUUID(11)));
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace unconfirmed{LLSD()};LinkControls next;next.bind(unconfirmed);unconfirmed.mSourceUUID=LLUUID(1);unconfirmed.mTargetUUID=LLUUID(99);
+    unconfirmed.onStartClickedResponse(LLSD(),LLSD());item(1001,500,LLAssetType::AT_OBJECT,99);fixture::linkCallbacks[0]->fire(LLUUID(1001));unconfirmed.tick();
+    assert(fixture::removeCalls==1);fixture::removeCallbacks[0]->fire(LLUUID());unconfirmed.tick();unconfirmed.onStartClicked();
+    assert(unconfirmed.mTerminalFailure && unconfirmed.mRemainingItems==1 && fixture::removeCalls==1 && fixture::linkCalls==1);
+    resetModel();item(11,500,LLAssetType::AT_OBJECT,1);item(99,600,LLAssetType::AT_OBJECT);
+    LLFloaterLinkReplace wrongFolder{LLSD()};LinkControls folderControls;folderControls.bind(wrongFolder);wrongFolder.mSourceUUID=LLUUID(1);wrongFolder.mTargetUUID=LLUUID(99);
+    wrongFolder.onStartClickedResponse(LLSD(),LLSD());item(1001,600,LLAssetType::AT_OBJECT,99);fixture::linkCallbacks[0]->fire(LLUUID(1001));wrongFolder.tick();
+    assert(wrongFolder.mTerminalFailure && !fixture::removeCalls && gInventory.getItem(LLUUID(11)));
+}
+int main()
+{
+    pasteAndDrafts();thumbnails();linkPrefixAndRemoval();descriptionCursorAndPause();boundedAndAllocation();targetAndReorderSafety();unconfirmedTerminalSafety();
+    fixture::reset();gInventory.items.clear();gInventory.cats.clear();
+}

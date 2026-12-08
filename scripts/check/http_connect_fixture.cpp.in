@@ -1,0 +1,295 @@
+// Production prepare/options/cache bodies with fake libcurl; no sockets or viewer.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+#include <curl/curl.h>
+#define _LLCORE_HTTP_COMMON_H_
+#define LLCOREINT__REFCOUNTED_H_
+namespace boost { struct noncopyable {}; }
+namespace LLCore { using HttpTime = std::uint64_t; }
+#include "httpoptions.cpp"
+#define LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK
+#define LL_WINDOWS 0
+#define LL_WARNS(...) std::cerr
+#define LL_ERRS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+static constexpr const char* LOG_CORE = "fixture";
+static constexpr const char* HTTP_ALLOWED_PROTOCOLS = "http,https";
+template<class T> T llclamp(T value, T low, T high) { return (std::max)(low, (std::min)(value, high)); }
+
+struct FakeEasy
+{
+    std::array<long, 1024> values{};
+    std::array<unsigned, 1024> calls{};
+    unsigned resets = 0;
+};
+static std::array<FakeEasy, 256> easies;
+static unsigned nextEasy = 0;
+static CURLoption failOption = CURLOPT_LASTENTRY;
+static CURLcode failCode = CURLE_UNKNOWN_OPTION;
+static unsigned ignoredErrors = 0;
+static FakeEasy& easy(CURL* handle) { return *reinterpret_cast<FakeEasy*>(handle); }
+static std::size_t indexOf(CURLoption option) { return unsigned(option) % 10000; }
+template<class T> static CURLcode fixtureSetopt(CURL* handle, CURLoption option, T value)
+{
+    auto& state = easy(handle);
+    if (option == CURLOPT_TIMEOUT || option == CURLOPT_CONNECTTIMEOUT ||
+        option == CURLOPT_TCP_KEEPALIVE || option == CURLOPT_TCP_KEEPIDLE || option == CURLOPT_TCP_KEEPINTVL)
+    {
+        assert((std::is_same_v<T, long>)); // libcurl requires long even on LLP64
+    }
+    assert(indexOf(option) < state.calls.size());
+    ++state.calls[indexOf(option)];
+    if (option == failOption) return failCode;
+    if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) state.values[indexOf(option)] = static_cast<long>(value);
+    return CURLE_OK;
+}
+static CURL* fixtureInit() { assert(nextEasy < easies.size()); return reinterpret_cast<CURL*>(&easies[nextEasy++]); }
+static void fixtureReset(CURL* handle) { auto& state = easy(handle); state.values.fill(0); state.calls.fill(0); ++state.resets; }
+static CURL* fixtureDup(CURL* handle) { CURL* copy = fixtureInit(); easy(copy) = easy(handle); return copy; }
+static void fixtureCleanup(CURL*) {}
+static curl_slist* fixtureAppend(curl_slist*, const char*) { static curl_slist header{}; return &header; }
+static void fixtureFree(curl_slist*) {}
+#undef curl_easy_setopt
+#define curl_easy_setopt fixtureSetopt
+#define curl_easy_init fixtureInit
+#define curl_easy_duphandle fixtureDup
+#define curl_easy_reset fixtureReset
+#define curl_easy_cleanup fixtureCleanup
+#define curl_slist_append fixtureAppend
+#define curl_slist_free_all fixtureFree
+static void check_curl_easy_code(CURLcode code, int) { ignoredErrors += code != CURLE_OK; }
+@SETOPT_HELPER@
+#include "httpassettrial.h"
+static void counting_open_socket() {}
+static void counting_close_socket() {}
+struct LLProxy { static void applyProxySettings(CURL*) {} static bool isHTTPProxyEnabled() { return false; } };
+
+namespace LLCore
+{
+@ERRORS@
+struct HttpStatus
+{
+    static constexpr unsigned LLCORE = 2, EXT_CURL_EASY = 0;
+    unsigned type = LLCORE;
+    short code = 0;
+    bool possiblySent = false;
+    HttpStatus() = default;
+    HttpStatus(unsigned kind, short status) : type(kind), code(status) {}
+    static HttpStatus fromCodeNoAlloc(unsigned kind, short status) noexcept { return {kind, status}; }
+    bool mayHaveBeenSent() const noexcept { return possiblySent; }
+    void markMayHaveBeenSent() noexcept { possiblySent = true; }
+    explicit operator bool() const { return code == 0; }
+};
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; };
+struct BufferArray { std::size_t size() const { return 42; } void release() {} };
+struct HttpPolicyGlobal
+{
+    int mSslCtxCallback = 0;
+    bool mUseLLProxy = false;
+    std::string mHttpProxy, mCAFile, mCAPath;
+};
+struct HttpPolicyClass { bool mRawContent = false; };
+struct HttpPolicy
+{
+    HttpPolicyGlobal global;
+    std::array<HttpPolicyClass, 32> classes{};
+    HttpPolicyRole classRole(unsigned) const { return HttpPolicyRole::Ordinary; }
+    HttpPolicyGlobal& getGlobalOptions() { return global; }
+    const HttpPolicyClass& getClassOptions(unsigned policy) { return classes[policy]; }
+};
+struct HttpService;
+struct HttpLibcurl
+{
+    struct HandleCache
+    {
+        using handle_cache_t = std::vector<CURL*>;
+        CURL* mHandleTemplate = nullptr;
+        handle_cache_t mCache;
+        HandleCache();
+        ~HandleCache();
+        CURL* getHandle();
+        void freeHandle(CURL*);
+    } cache;
+    CURL* getHandle() { return cache.getHandle(); }
+};
+struct HttpService
+{
+    HttpPolicy policy;
+    HttpLibcurl transport;
+    HttpPolicy& getPolicy() { return policy; }
+    HttpLibcurl& getTransport() { return transport; }
+};
+struct HttpOpRequest
+{
+    enum EMethod { HOR_GET, HOR_POST, HOR_PUT, HOR_DELETE, HOR_PATCH, HOR_COPY, HOR_MOVE };
+    EMethod mReqMethod = HOR_GET;
+    HttpOptions::ptr_t mReqOptions;
+    HttpHeaders::ptr_t mReqHeaders, mReplyHeaders;
+    BufferArray* mReqBody = nullptr;
+    BufferArray* mReplyBody = nullptr;
+    bool mCurlActive = false;
+    CURL* mCurlHandle = nullptr;
+    HttpService* mCurlService = nullptr;
+    curl_slist* mCurlHeaders = nullptr;
+    std::size_t mCurlBodyPos = 0, mReqLength = 0, mReplyLength = 0, mReplyFullLength = 0;
+    std::int64_t mReqOffset = 0, mReplyOffset = 0;
+    std::string mReqURL = "https://example.invalid/fixture", mReplyConType;
+    unsigned mReqPolicy = 0, mProcFlags = 0;
+    static constexpr unsigned PF_SCAN_RANGE_HEADER = 1, PF_SAVE_HEADERS = 2, PF_USE_RETRY_AFTER = 4;
+    int mCallbackSSLVerify = 0, mTracing = 0;
+    HttpStatus mStatus;
+    bool mPreRequestArmed = false, mRequestMayHaveBeenSent = false;
+    bool mRequestResultRecorded = false, mConfirmedNoRequest = false;
+    CURLcode mRequestResult = CURLE_OK;
+    void configurePreRequest(CURL*) noexcept;
+    static int preRequestCallback(void*, char*, char*, int, int) noexcept;
+    void* getHandle() { return this; }
+    static void writeCallback() {} static void readCallback() {} static void seekCallback() {}
+    static void curlSslCtxCallback() {} static void debugCallback() {} static void headerCallback() {}
+    HttpStatus prepareRequest(HttpService*);
+};
+static curl_slist* append_headers_to_slist(const HttpHeaders::ptr_t&, curl_slist* headers) { return headers; }
+@CAP@
+@CACHE@
+@PRE_REQUEST@
+@PREPARE@
+}
+using namespace LLCore;
+static long value(CURL* handle, CURLoption option) { return easy(handle).values[indexOf(option)]; }
+static unsigned calls(CURL* handle, CURLoption option) { return easy(handle).calls[indexOf(option)]; }
+static void assertPolicy(CURL* handle, long total, long connect)
+{
+    assert(value(handle, CURLOPT_TIMEOUT) == total);
+    assert(value(handle, CURLOPT_CONNECTTIMEOUT) == connect);
+#if CONNECT_BASELINE
+    assert(calls(handle, CURLOPT_TCP_KEEPALIVE) == 0);
+#else
+    assert(value(handle, CURLOPT_TCP_KEEPALIVE) == 1);
+    assert(value(handle, CURLOPT_TCP_KEEPIDLE) == 30);
+    assert(value(handle, CURLOPT_TCP_KEEPINTVL) == 15);
+#endif
+    assert(calls(handle, CURLOPT_LOW_SPEED_LIMIT) == 0 && calls(handle, CURLOPT_LOW_SPEED_TIME) == 0);
+}
+int main()
+{
+    (void)LOG_CORE;
+    HttpService service;
+    HttpOpRequest op;
+    assert(op.prepareRequest(&service));
+    assertPolicy(op.mCurlHandle, 30, CONNECT_BASELINE ? 30 : 10);
+    auto options = std::make_shared<HttpOptions>();
+#if !CONNECT_BASELINE
+    assert(options->getConnectTimeout() == 10);
+    options->setConnectTimeout(0); assert(options->getConnectTimeout() == 10);
+    options->setConnectTimeout(std::numeric_limits<unsigned>::max());
+    assert(options->getConnectTimeout() == 3600);
+    for (unsigned requested : {0U, 1U, 7U, 10U, 60U, 3600U, std::numeric_limits<unsigned>::max()})
+    {
+        options->setConnectTimeout(requested);
+        const unsigned expected = requested == 0 ? 10U : (std::min)(requested, 3600U);
+        assert(options->getConnectTimeout() == expected);
+        op.mReqOptions = options;
+        options->setTimeout(180); options->setTransferTimeout(600);
+        assert(op.prepareRequest(&service));
+        assertPolicy(op.mCurlHandle, 600, expected);
+    }
+    options->setConnectTimeout(10);
+#endif
+    op.mReqOptions = options;
+    for (auto method : {HttpOpRequest::HOR_GET, HttpOpRequest::HOR_POST, HttpOpRequest::HOR_PUT,
+                       HttpOpRequest::HOR_DELETE, HttpOpRequest::HOR_PATCH, HttpOpRequest::HOR_COPY, HttpOpRequest::HOR_MOVE})
+    {
+        op.mReqMethod = method;
+        for (unsigned total : {0U, 5U, 30U, 65U, 120U, 180U, 600U})
+        {
+            options->setTimeout(total); options->setTransferTimeout(0);
+            assert(op.prepareRequest(&service));
+            assertPolicy(op.mCurlHandle, total, CONNECT_BASELINE ? total : 10);
+        }
+    }
+    op.mReqMethod = HttpOpRequest::HOR_GET;
+    options->setHeadersOnly(true);
+    options->setTimeout(65);
+    assert(op.prepareRequest(&service));
+    assert(value(op.mCurlHandle, CURLOPT_NOBODY) == 1);
+    assertPolicy(op.mCurlHandle, 65, CONNECT_BASELINE ? 65 : 10);
+    options->setHeadersOnly(false);
+    for (unsigned transfer : {120U, 600U})
+    {
+        options->setTimeout(30); options->setTransferTimeout(transfer);
+        service.policy.classes[0].mRawContent = true;
+        assert(op.prepareRequest(&service));
+        assertPolicy(op.mCurlHandle, transfer, CONNECT_BASELINE ? 30 : 10);
+    }
+    // Class IDs are assigned at runtime; transport settings must be uniform
+    // for every possible class while each request keeps its own total budget.
+    const unsigned totals[] = {0, 5, 30, 65, 120, 180, 600};
+    for (unsigned policy = 0; policy < service.policy.classes.size(); ++policy)
+    {
+        op.mReqPolicy = policy;
+        const unsigned total = totals[policy % 7];
+        const unsigned transfer = policy % 3 == 0 ? 120 : (policy % 3 == 1 ? 600 : 0);
+        options->setTimeout(total); options->setTransferTimeout(transfer);
+        service.policy.classes[policy].mRawContent = transfer != 0;
+        assert(op.prepareRequest(&service));
+        assertPolicy(op.mCurlHandle, transfer ? transfer : total, CONNECT_BASELINE ? total : 10);
+    }
+    op.mReqPolicy = 0;
+    // The actual production cache reset and reuse paths, not a label on a new op.
+    auto& cache = service.transport.cache;
+    CURL* seed = cache.getHandle(); cache.freeHandle(seed); // template
+    CURL* pooled = cache.getHandle(); cache.freeHandle(pooled); // cached
+    unsigned resets = easy(pooled).resets;
+    assert(resets > 0);
+    options->setTimeout(180); options->setTransferTimeout(0);
+    assert(op.prepareRequest(&service));
+    assert(op.mCurlHandle == pooled);
+    assertPolicy(pooled, 180, CONNECT_BASELINE ? 180 : 10);
+    assert(easy(pooled).resets == resets);
+    for (unsigned prior = 0; prior < 4; ++prior)
+    for (CURLcode error : {CURLE_UNKNOWN_OPTION, CURLE_BAD_FUNCTION_ARGUMENT, CURLE_OUT_OF_MEMORY})
+    for (CURLoption option : {CURLOPT_TIMEOUT, CURLOPT_CONNECTTIMEOUT, CURLOPT_TCP_KEEPALIVE,
+                              CURLOPT_TCP_KEEPIDLE, CURLOPT_TCP_KEEPINTVL})
+    {
+        HttpOpRequest failed;
+        failed.mReqMethod = HttpOpRequest::HOR_POST;
+        failed.mReqOptions = options;
+        failCode = error;
+        failOption = option;
+        if (prior & 1) failed.mStatus.markMayHaveBeenSent();
+        failed.mRequestMayHaveBeenSent = bool(prior & 2);
+        auto status = failed.prepareRequest(&service);
+#if CONNECT_BASELINE
+        assert(status); // baseline helper logs/discards setopt failures
+#else
+        assert(!status && status.type == HttpStatus::EXT_CURL_EASY && status.code == failCode);
+        assert(status.mayHaveBeenSent() == bool(prior));
+        assert(failed.mStatus.mayHaveBeenSent() == bool(prior & 1));
+        assert(failed.mRequestMayHaveBeenSent == bool(prior & 2));
+        assert(!failed.mConfirmedNoRequest);
+        assert(failed.mCurlService == nullptr);
+#endif
+    }
+    failOption = CURLOPT_LASTENTRY;
+#if !CONNECT_BASELINE
+    // Fake-clock bound from configured libcurl semantics, not a network test.
+    options->setTimeout(600); options->setTransferTimeout(0);
+    assert(op.prepareRequest(&service));
+    const long handshakeDeadline = (std::min)(value(op.mCurlHandle, CURLOPT_TIMEOUT), value(op.mCurlHandle, CURLOPT_CONNECTTIMEOUT));
+    assert(handshakeDeadline == 10);
+    assert(value(op.mCurlHandle, CURLOPT_TIMEOUT) == 600); // later idle/write budget preserved
+#else
+    assert(ignoredErrors >= 2);
+#endif
+}

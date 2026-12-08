@@ -1,0 +1,955 @@
+// CLASS
+using U64 = std::uint64_t;
+using F64 = double;
+using LLAtomicU32 = std::atomic<unsigned>;
+constexpr int LL_NEWLINE = 0;
+namespace fixture
+{
+inline unsigned threadObjects = 0, easyObjects = 0, multiObjects = 0, prepareCalls = 0;
+inline bool failThread = false, partialAddFailure = false, failPreparation = false;
+inline unsigned sends = 0;
+inline long observedVersion = 0, observedConnects = 0;
+inline bool failNativeInfo = false;
+inline int prepareError = 0;
+inline bool failDebug = false;
+inline bool failBodyBudget = false;
+inline QuietLog debugLog()
+{
+    if (failDebug) throw std::bad_alloc();
+    return {};
+}
+}
+#undef LL_INFOS
+#define LL_INFOS(category) ((void)(category), fixture::debugLog())
+namespace LLCoreInt
+{
+class HttpThread : public RefCounted
+{
+public:
+    template <typename Function> explicit HttpThread(Function) : RefCounted(true)
+    {
+        if (fixture::failThread) throw std::bad_alloc();
+        ++fixture::threadObjects;
+    }
+    ~HttpThread() override { --fixture::threadObjects; }
+    bool timedJoin(unsigned) { return true; }
+    bool joinable() { return false; }
+    void cancel() { assert(false); }
+};
+}
+namespace boost
+{
+template <typename Function, typename Object> auto bind(Function function, Object object, int)
+{ return [function, object](auto* thread) { (object->*function)(thread); }; }
+}
+constexpr int _1 = 0;
+namespace LLCore
+{
+struct HttpPolicyGlobal
+{
+    HttpStatus get(HttpRequest::EPolicyOption, long* value)
+    {
+        *value = 0;
+        return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS);
+    }
+};
+struct HttpPolicyClass
+{
+    long mThrottleRate = 0, mBusyBackoffMaxMs = 0, mConnectionLimit = 8;
+};
+}
+@SERVICE_HEADER@
+
+// EXTRA
+// Curl/thread/logging boundaries are inert. Every ownership/transaction method
+// below is production source. No sockets, viewer, real OOM, or real threads run.
+#include "llnetworkmetrics.h"
+#include "llsafeurldisplay.h"
+struct CURLM { unsigned attached = 0; };
+struct CURL
+{
+    CURLM* multi = nullptr;
+    void* operation = nullptr;
+};
+struct curl_slist {};
+using CURLcode = int;
+using CURLMcode = int;
+using curl_off_t = long long;
+using curl_infotype = int;
+constexpr CURLMcode CURLM_OK = 0, CURLM_OUT_OF_MEMORY = 3;
+constexpr int CURLINFO_HTTP_VERSION = 11, CURLINFO_CONN_ID = 12;
+constexpr long CURL_HTTP_VERSION_1_0 = 1, CURL_HTTP_VERSION_1_1 = 2, CURL_HTTP_VERSION_2_0 = 3;
+struct FixtureVersion { unsigned version_num = 0x081600; };
+constexpr int CURLVERSION_NOW = 0;
+inline FixtureVersion* curl_version_info(int) { static FixtureVersion value; return &value; }
+
+constexpr CURLcode CURLE_OK = 0;
+constexpr CURLcode CURLE_OUT_OF_MEMORY = 27, CURLE_FILESIZE_EXCEEDED = 63;
+constexpr CURLcode CURLE_COULDNT_RESOLVE_PROXY = 5, CURLE_COULDNT_RESOLVE_HOST = 6, CURLE_COULDNT_CONNECT = 7;
+constexpr size_t CURL_READFUNC_ABORT = 0x10000000;
+constexpr int CURL_SEEKFUNC_FAIL = 2;
+constexpr int CURLINFO_PRIVATE = 0, CURLINFO_NUM_CONNECTS = 1, CURLINFO_RESPONSE_CODE = 2, CURLINFO_CONTENT_TYPE = 3;
+constexpr int CURLINFO_SIZE_DOWNLOAD_T = 4, CURLINFO_TOTAL_TIME = 5, CURLINFO_SPEED_DOWNLOAD_T = 6;
+constexpr int CURLINFO_REQUEST_SIZE = 7, CURLINFO_SIZE_UPLOAD_T = 8, CURLINFO_HTTP_CONNECTCODE = 9, CURLINFO_USED_PROXY = 10;
+constexpr int CURLINFO_TEXT = 0, CURLINFO_HEADER_IN = 1, CURLINFO_HEADER_OUT = 2, CURLINFO_DATA_IN = 3, CURLINFO_DATA_OUT = 4;
+struct SSL_CTX {};
+struct X509_STORE_CTX { int error = 0; };
+constexpr int SSL_VERIFY_PEER = 1, SSL_VERIFY_NONE = 0, X509_V_OK = 0, X509_V_ERR_APPLICATION_VERIFICATION = 50;
+void SSL_CTX_set_verify(SSL_CTX*, int, void*) {}
+void SSL_CTX_set_cert_verify_callback(SSL_CTX*, int (*)(X509_STORE_CTX*, void*), void*) {}
+int X509_STORE_CTX_get_error(X509_STORE_CTX* context) { return context->error; }
+void X509_STORE_CTX_set_error(X509_STORE_CTX* context, int error) { context->error = error; }
+CURLM* curl_multi_init() { auto* multi = new CURLM(); ++fixture::multiObjects; return multi; }
+CURLMcode curl_multi_wakeup(CURLM*) { return CURLM_OK; }
+void curl_multi_cleanup(CURLM* multi)
+{ assert(!multi->attached); delete multi; --fixture::multiObjects; }
+CURL* curl_easy_init() { auto* easy = new CURL(); ++fixture::easyObjects; return easy; }
+CURL* curl_easy_duphandle(CURL*) { return curl_easy_init(); }
+void curl_easy_reset(CURL* easy) { assert(!easy->multi); easy->operation = nullptr; }
+void curl_easy_cleanup(CURL* easy)
+{ assert(!easy->multi); delete easy; --fixture::easyObjects; }
+void curl_slist_free_all(curl_slist* list) { delete list; }
+CURLMcode curl_multi_add_handle(CURLM* multi, CURL* easy)
+{
+    assert(!easy->multi);
+    easy->multi = multi;
+    ++multi->attached;
+    return fixture::partialAddFailure ? CURLM_OUT_OF_MEMORY : CURLM_OK;
+}
+CURLMcode curl_multi_remove_handle(CURLM* multi, CURL* easy)
+{
+    if (easy->multi) { assert(easy->multi == multi); --multi->attached; easy->multi = nullptr; }
+    return CURLM_OK;
+}
+template <typename Value> CURLcode curl_easy_getinfo(CURL* easy, int info, Value* value)
+{
+    if ((info == CURLINFO_HTTP_VERSION || info == CURLINFO_NUM_CONNECTS) && fixture::failNativeInfo) return 48;
+    if constexpr (std::is_same_v<Value, void*>)
+        *value = easy->operation;
+    else if constexpr (std::is_same_v<Value, char*>)
+        *value = nullptr;
+    else
+        *value = info == CURLINFO_RESPONSE_CODE ? 200 : info == CURLINFO_HTTP_VERSION ? fixture::observedVersion :
+                 info == CURLINFO_NUM_CONNECTS ? fixture::observedConnects : 0;
+    return CURLE_OK;
+}
+
+namespace LLCore
+{
+constexpr unsigned HTTP_POLICY_CLASS_LIMIT = 32;
+constexpr int HTTP_TRACE_CURL_HEADERS = 2, HTTP_TRACE_CURL_BODIES = 3;
+class BufferArray
+{
+public:
+    static constexpr size_t BLOCK_ALLOC_SIZE = 4;
+    struct Block
+    {
+        size_t mUsed = 0, mAlloced = BLOCK_ALLOC_SIZE;
+        char mData[BLOCK_ALLOC_SIZE]{};
+        static Block* alloc(size_t) { return new Block(); }
+    };
+    std::vector<Block*> mBlocks;
+    size_t mLen = 0;
+    ~BufferArray() { for (auto* block : mBlocks) delete block; }
+    size_t size() const { return mLen; }
+    size_t append(const void*, size_t);
+    bool enableNetworkCharge() { return !fixture::failBodyBudget; } // real storage budget has its own fixture
+    Block* allocateBlock(size_t bytes) { return Block::alloc(bytes); }
+    size_t read(size_t position, char* destination, size_t count)
+    {
+        const size_t length = (std::min)(count, mLen - position);
+        for (size_t index = 0; index != length; ++index)
+            destination[index] = mBlocks[(position + index) / BLOCK_ALLOC_SIZE]->mData[(position + index) % BLOCK_ALLOC_SIZE];
+        return length;
+    }
+};
+@BUFFER_APPEND@
+class HttpHeaders
+{
+public:
+    static constexpr size_t MAX_NETWORK_LINE_BYTES = 64 * 1024;
+    bool enableNetworkCharge() { return true; }
+    using ptr_t = std::shared_ptr<HttpHeaders>;
+    std::vector<std::pair<std::string, std::string>> values;
+    void clear() { values.clear(); }
+    void append(const char* name, const char* value) { values.emplace_back(name, value); }
+};
+class HttpOptions
+{
+public:
+    using ptr_t = std::shared_ptr<HttpOptions>;
+    enum class Priority { Normal, Critical };
+    size_t getMaxBodyBytes() const { return 0; }
+    bool getSSLVerifyPeer() const { return true; }
+};
+class HttpOpRequest : public HttpOperation
+{
+public:
+    using ptr_t = std::shared_ptr<HttpOpRequest>;
+    enum EMethod { HOR_GET, HOR_POST };
+    static constexpr size_t MAX_CONTENT_TYPE_BYTES = 4096;
+    EMethod mReqMethod = HOR_GET;
+    HttpOptions::Priority mReqPriority = HttpOptions::Priority::Normal;
+    bool mPolicyReadyRejected = false;
+    int mPolicyRetries = 0, mPolicy503Retries = 0, mPolicyRetryLimit = 5;
+    HttpTime mPolicyRetryAt = 0;
+    std::uint64_t mMetricsEnqueuedUsec = 0;
+    HttpStatus mStatus; // preserve the real request's shadow status
+    bool mCurlActive = false;
+    bool mCallbackAllocationFailed = false;
+    bool mCallbackCapacityFailed = false;
+    HttpByteCredit mScratchBytes;
+@REQUEST_EVIDENCE@
+    CURL* mCurlHandle = nullptr;
+    curl_slist* mCurlHeaders = nullptr;
+    char* mCurlTemp = nullptr;
+    size_t mCurlTempLen = 0;
+    std::string mReplyConType;
+    std::string mReqURL;
+    BufferArray* mReplyBody = nullptr;
+    BufferArray* mReqBody = nullptr;
+    HttpHeaders::ptr_t mReplyHeaders;
+    HttpOptions::ptr_t mReqOptions;
+    size_t mCurlBodyPos = 0;
+    unsigned mProcFlags = 0;
+    static constexpr unsigned PF_SCAN_RANGE_HEADER = 1, PF_SAVE_HEADERS = 2, PF_USE_RETRY_AFTER = 4;
+    int mReplyRetryAfter = 0;
+    std::function<HttpStatus(const std::string&, HttpHandler::ptr_t, X509_STORE_CTX*)> mCallbackSSLVerify;
+    std::uint64_t mReplyOffset = 0, mReplyLength = 0, mReplyFullLength = 0;
+    static std::string methodToString(EMethod method) { return method == HOR_GET ? "GET" : "POST"; }
+    HttpStatus prepareRequest(HttpService*);
+    void recordRequestResult(CURL*, CURLcode) noexcept;
+    void stageFromReady(HttpService*) override;
+    void stageFromRequest(HttpService*) override;
+    void stageFromActive(HttpService*) override { publishReply(); }
+    HttpStatus cancel() override;
+    void visitNotifier(HttpRequest*) override;
+    static size_t writeCallback(void*, size_t, size_t, void*);
+    static size_t readCallback(void*, size_t, size_t, void*);
+    static size_t headerCallback(void*, size_t, size_t, void*);
+    static int seekCallback(void*, curl_off_t, int);
+    static CURLcode curlSslCtxCallback(CURL*, void*, void*);
+    static int sslCertVerifyCallback(X509_STORE_CTX*, void*);
+    static int debugCallback(CURL*, curl_infotype, char*, size_t, void*);
+};
+}
+@READY_HEADER@
+@RETRY_HEADER@
+@POLICY_HEADER@
+@TRANSPORT_HEADER@
+
+namespace
+{
+std::atomic<unsigned long long> sAllocationFailures[unsigned(LLCore::HttpService::AllocationFailure::Count)]{};
+@FLUSH_FAILURES@
+@ASSIGN_STATUS@
+@CALLBACK_FAILURE@
+@CAPACITY_FAILURE@
+constexpr size_t HTTP_REPLY_BODY_MAX_BYTES = size_t(256) * 1024 * 1024;
+@BODY_CAP@
+char* os_strltrim(char* text) { while (*text && std::isspace(static_cast<unsigned char>(*text))) ++text; return text; }
+char* os_strtrim(char* text) { return os_strltrim(text); }
+void os_strlower(char* text) { for (; *text; ++text) *text = char(std::tolower(static_cast<unsigned char>(*text))); }
+int parse_content_range_header(char*, unsigned*, unsigned*, unsigned*) { return 1; }
+int parse_retry_after_header(char*, int*) { return 1; }
+[[maybe_unused]] void escape_libcurl_debug_data(char* bytes, size_t length, bool, std::string& output)
+{
+    if (fixture::failDebug) throw std::bad_alloc();
+    output.assign(bytes, length);
+}
+}
+namespace LLCore
+{
+bool has_inited = false;
+HttpService* HttpService::sInstance = nullptr;
+volatile HttpService::EState HttpService::sState = HttpService::NOT_INITIALIZED;
+@POLICY_CLASS@
+@POLICY_METHODS@
+
+// Setup and policy completion/retry decisions are explicit dependency boundaries.
+// The service, queue, curl admission/retirement and status methods are real.
+HttpStatus HttpOpRequest::prepareRequest(HttpService* service)
+{
+    ++fixture::prepareCalls;
+    mCurlHandle = service->getTransport().getHandle();
+    if (!mCurlHandle) return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_BAD_ALLOC);
+    mCurlHandle->operation = getHandle();
+    if (fixture::failPreparation) throw std::bad_alloc();
+    if (fixture::prepareError)
+        return HttpStatus::fromCodeNoAlloc(HttpStatus::EXT_CURL_EASY, fixture::prepareError);
+    return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS);
+}
+bool HttpPolicy::stageAfterCompletion(const opReqPtr_t& op)
+{
+    // Fault during response assembly, after a possible send; never retry it.
+    if (fixture::failPreparation) throw std::bad_alloc();
+    op->publishReply();
+    return false;
+}
+void HttpLibcurl::policyUpdated(unsigned) {}
+void HttpLibcurl::sampleConnections() noexcept {} // observation boundary; actual body in event-loop fixture
+void HttpService::threadRun(LLCoreInt::HttpThread*) {} // no real thread runs
+namespace
+{
+std::atomic<U64> sClassConnects[HTTP_POLICY_CLASS_LIMIT]{};
+std::atomic<U64> sClassRequests[HTTP_POLICY_CLASS_LIMIT]{};
+std::atomic<U64> sClassFailed[HTTP_POLICY_CLASS_LIMIT]{};
+std::atomic<U64> sClassRetries[HTTP_POLICY_CLASS_LIMIT]{};
+void count_transfer_bytes(int, CURL*) {}
+}
+@REQUEST_STAGE_METHODS@
+@CALLBACKS@
+void growHeaderScratch(HttpOpRequest* op, size_t wanted_hdr_size)
+{
+@HEADER_SCRATCH@
+}
+@SERVICE_METHODS@
+@TRANSPORT_METHODS@
+@REQUEST_STARTUP_METHODS@
+}
+
+// TESTS
+namespace
+{
+using namespace LLCore;
+void assertClean()
+{
+    assert(!HttpService::instanceOf() && !HttpRequestQueue::instanceOf() && !HTTPStats::allocated);
+    assert(!fixture::threadObjects && !fixture::easyObjects && !fixture::multiObjects);
+}
+void startupFailureSweep()
+{
+    unsigned failures = 0, successes = 0;
+    for (unsigned failureIndex = 0; failureIndex != 24; ++failureIndex)
+    {
+        const auto before = liveAllocationBlocks;
+        allocationsUntilFailure = failureIndex;
+        const auto status = HttpRequest::createService();
+        allocationsUntilFailure = -1;
+        if (status) { ++successes; assert(HttpRequest::destroyService()); }
+        else { ++failures; assert(status.getStatus() == HE_BAD_ALLOC); }
+        assertClean();
+        assert(liveAllocationBlocks == before);
+    }
+    assert(failures && successes);
+    assert(HttpRequest::createService());
+    fixture::failThread = true;
+    assert(!HttpRequest::startThread());
+    assert(HttpService::getState() == HttpService::INITIALIZED);
+    assert(!fixture::threadObjects && !fixture::multiObjects);
+    fixture::failThread = false;
+    assert(HttpRequest::startThread());
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual service/request startup: allocation-index sweep, no partial singleton, launch failure rollback");
+}
+
+auto networkOperation(HttpRequest& request, bool write, unsigned policyClass = 0)
+{
+    auto op = std::make_shared<HttpOpRequest>();
+    op->mReqMethod = write ? HttpOpRequest::HOR_POST : HttpOpRequest::HOR_GET;
+    op->mReqPolicy = policyClass;
+    op->setReplyPath(request.mReplyQueue, {});
+    assert(request.mRequestQueue->addOp(op));
+    return op;
+}
+
+void ingressFailuresPreserveBatch()
+{
+    struct FaultOperation : HttpOpNull
+    {
+        unsigned calls = 0, failures = 0;
+        bool failAfterCommit = false;
+        void stageFromRequest(HttpService* service) override
+        {
+            ++calls;
+            if (failures) { --failures; throw std::bad_alloc(); }
+            HttpOpNull::stageFromRequest(service);
+            if (failAfterCommit) { failAfterCommit = false; throw std::bad_alloc(); }
+        }
+    };
+    for (unsigned scenario = 0; scenario != 5; ++scenario)
+    {
+        assert(HttpRequest::createService());
+        assert(HttpRequest::startThread());
+        auto* service = HttpService::instanceOf();
+        {
+            HttpRequest request;
+            std::array<std::shared_ptr<FaultOperation>, 3> ops;
+            for (auto& op : ops)
+            {
+                op = std::make_shared<FaultOperation>();
+                op->setReplyPath(request.mReplyQueue, {});
+                assert(request.mRequestQueue->addOp(op));
+            }
+            const unsigned index = scenario < 3 ? scenario : 0;
+            if (scenario == 4) ops[index]->failAfterCommit = true;
+            else ops[index]->failures = scenario == 3 ? 100 : 1;
+            denyAllocation = true;
+            unsigned turns = 0;
+            while (++turns <= 6 && service->processRequestQueue(HttpService::NORMAL) != HttpService::REQUEST_SLEEP) {}
+            assert(turns <= 6 && !service->mIngressOp);
+            for (unsigned item = 0; item != 3; ++item)
+            {
+                assert(request.mReplyQueue->fetchOp() == ops[item]);
+                const unsigned expected = item != index ? 1 : scenario == 3 ? 3 : scenario == 4 ? 1 : 2;
+                assert(ops[item]->calls == expected);
+            }
+            assert(!request.mReplyQueue->fetchOp());
+            if (scenario == 3) assert(ops[index]->mStatus.getStatus() == HE_BAD_ALLOC);
+            service->shutdown();
+            denyAllocation = false;
+        }
+        assert(HttpRequest::destroyService());
+        assertClean();
+    }
+    std::puts("PASS actual ingress: every batch position retains current/suffix, bounded retry, postcommit throw never duplicates");
+}
+
+void controlsSurviveRetainedIngressAndFullData()
+{
+    struct Held : HttpOpNull
+    {
+        unsigned calls = 0;
+        void stageFromRequest(HttpService*) override { ++calls; throw std::bad_alloc(); }
+    };
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest request;
+        auto held = std::make_shared<Held>();
+        held->setReplyPath(request.mReplyQueue, {});
+        assert(request.mRequestQueue->addOp(held));
+        auto unstarted = networkOperation(request, true);
+        service->processRequestQueue(HttpService::NORMAL);
+        assert(service->mIngressOp == held && held->calls == 1);
+        for (auto& target : {HttpOperation::ptr_t(held), HttpOperation::ptr_t(unstarted)})
+        {
+            auto cancel = std::make_shared<HttpOpCancel>(target->getHandle());
+            cancel->setReplyPath(request.mReplyQueue, {});
+            assert(request.mRequestQueue->addOp(cancel));
+        }
+        assert(service->processControlQueue());
+        assert(held->replyState() == HttpOperation::ReplyState::Committed);
+        assert(unstarted->replyState() == HttpOperation::ReplyState::Committed);
+        assert(!unstarted->mCurlHandle && fixture::sends == 0 && held->calls == 1);
+        unsigned receipts = 0;
+        while (request.mReplyQueue->fetchOp()) ++receipts;
+        assert(receipts == 4);
+        assert(service->processRequestQueue(HttpService::NORMAL) == HttpService::REQUEST_SLEEP);
+        held.reset();
+        unstarted.reset();
+
+        // Keep a terminal cancellation's notification wake unresolved. Data may
+        // fill its entire lifetime budget; shutdown must still overtake both.
+        request.mReplyQueue->setNotifier([]() { throw std::bad_alloc(); });
+        auto retained = std::make_shared<HttpOpCancel>(LLCORE_HTTP_HANDLE_INVALID);
+        retained->setReplyPath(request.mReplyQueue, {});
+        assert(request.mRequestQueue->addOp(retained));
+        assert(service->processControlQueue() && service->mControlOp == retained);
+        for (size_t index = 0; index < HttpOperation::DATA_CAPACITY; ++index)
+            networkOperation(request, true, static_cast<unsigned>(index % HttpOperation::POLICY_CLASS_CAPACITY));
+        auto stop = std::make_shared<HttpOpStop>();
+        stop->setReplyPath(request.mReplyQueue, {});
+        assert(request.mRequestQueue->addOp(stop));
+        denyAllocation = true;
+        assert(service->processControlQueue() && service->mExitRequested);
+        assert(service->mControlOp == retained && service->mShutdownOp == stop);
+        service->shutdown();
+        assert(!service->mControlOp && !service->mShutdownOp && !service->mIngressOp);
+        assert(!request.mRequestQueue->fetchOp(false) && fixture::sends == 0);
+        denyAllocation = false;
+        request.mReplyQueue->setNotifier({});
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual urgent lanes: cancel queued/retained ingress, full data + failed control wake cannot block heap-disabled shutdown");
+}
+
+void reservedShutdownNeedsNoAllocation()
+{
+    struct StopReceipt : HttpHandler
+    {
+        unsigned calls = 0;
+        void onCompleted(HttpHandle, HttpResponse*) override { ++calls; }
+    };
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    assert(service->mReservedStop);
+    {
+        HttpRequest closed;
+        closed.mReplyQueue->close();
+        assert(!closed.requestStopThread({}) && service->mReservedStop);
+    }
+    {
+        HttpRequest request;
+        auto receipt = std::make_shared<StopReceipt>();
+        for (size_t index = 0; index < HttpOperation::DATA_CAPACITY; ++index)
+            networkOperation(request, true, static_cast<unsigned>(index % HttpOperation::POLICY_CLASS_CAPACITY));
+        HttpRequestQueue::OpContainer batch;
+        request.mRequestQueue->fetchAll(false, batch);
+        assert(batch.size() == HttpOperation::DATA_CAPACITY);
+        for (auto& op : batch) op->cancel(); // terminal receipts still hold every data credit
+        denyAllocation = true;
+        const auto handle = request.requestStopThread(receipt);
+        assert(handle && !service->mReservedStop);
+        assert(!request.requestStopThread(receipt)); // duplicate owns no new callback/operation
+        assert(service->processControlQueue() && service->mExitRequested);
+        service->shutdown();
+        assert(receipt->calls == 0 && !request.mRequestQueue->fetchOp(false));
+        denyAllocation = false;
+        for (unsigned turn = 0; turn < 17; ++turn) assert(request.update(0));
+        assert(receipt->calls == 1 && !request.mReplyQueue->fetchOp() && !request.mPendingReply);
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual reserved stop API: closed-source rollback, full data+terminal+batch, heap disabled, one receipt and no duplicate");
+}
+
+void boundedDerivedPreparation()
+{
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest request;
+        auto op = networkOperation(request, false);
+        service->processRequestQueue(HttpService::NORMAL);
+        denyAllocation = true;
+        bool threw = false;
+        try { service->getPolicy().processReadyQueue(); }
+        catch (const std::bad_alloc&) { threw = true; }
+        assert(threw && service->getTransport().mPendingOp == op && op->mAllocationRetries == 1);
+        assert(!service->getTransport().resumePending() && op->mAllocationRetries == 1);
+        fixtureClock += 10000;
+        assert(!service->getTransport().resumePending() && op->mAllocationRetries == 2);
+        fixtureClock += 20000;
+        assert(service->getTransport().resumePending() && op->mAllocationRetries == 3);
+        assert(request.mReplyQueue->fetchOp() == op && !request.mReplyQueue->fetchOp());
+        assert(op->mStatus.getStatus() == HE_BAD_ALLOC && !op->mStatus.mayHaveBeenSent());
+        service->shutdown();
+        denyAllocation = false;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual derived GET preparation: exactly three attempts at bounded later deadlines, explicit terminal drop");
+}
+
+void ingressAndReadyRetention()
+{
+    assert(HttpRequest::createService());
+    auto* service = HttpService::instanceOf();
+    assert(HttpRequest::startThread());
+    {
+        HttpRequest request;
+        auto first = networkOperation(request, true);
+        auto second = networkOperation(request, true);
+        assert(service->processRequestQueue(HttpService::NORMAL) == HttpService::REQUEST_SLEEP);
+        // The actual policy drain pops before transport. Deny the real set node
+        // allocation and prove transport owns the popped op before unwinding.
+        denyAllocation = true;
+        bool threw = false;
+        try { service->getPolicy().processReadyQueue(); }
+        catch (const std::bad_alloc&) { threw = true; }
+        assert(threw && service->getTransport().mPendingOp == first);
+        assert(service->getPolicy().getReadyCount(0) == 1);
+        assert(service->getTransport().resumePending());
+        assert(first->replyState() == HttpOperation::ReplyState::Committed);
+        assert(first->mStatus.getStatus() == HE_BAD_ALLOC && !first->mStatus.mayHaveBeenSent());
+        assert(request.mReplyQueue->fetchOp() == first);
+        assert(!request.mReplyQueue->fetchOp());
+        // Shutdown must cancel untouched queue suffix and policy suffix with no
+        // allocation, while preserving exactly one terminal result per op.
+        service->shutdown();
+        assert(request.mReplyQueue->fetchOp() == second);
+        assert(second->mStatus.getStatus() == HE_OP_CANCELED);
+        assert(!request.mReplyQueue->fetchOp());
+        denyAllocation = false;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual policy -> transport pop: allocator failure retains current, suffix survives, shutdown cancels once");
+}
+
+void derivedNotifierAndPrepareError()
+{
+    struct Receipt : HttpHandler
+    {
+        unsigned calls = 0;
+        short code = 0;
+        bool fail = false;
+        bool uncertain = false;
+        void onCompleted(HttpHandle, HttpResponse* response) override
+        {
+            ++calls;
+            code = response->getStatus().getStatus();
+            uncertain = response->getStatus().mayHaveBeenSent();
+            if (fail) throw std::bad_alloc();
+        }
+    };
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    for (unsigned index = 0; index != 14; ++index)
+    {
+        HttpRequest request;
+        auto receipt = std::make_shared<Receipt>();
+        auto op = networkOperation(request, true);
+        op->setReplyPath(request.mReplyQueue, receipt);
+        op->mReqURL.assign(512, 'x'); // force production response URL-copy allocation
+        if (index % 2) op->mStatus.markMayHaveBeenSent();
+        service->processRequestQueue(HttpService::NORMAL);
+        fixture::prepareError = 48;
+        const auto sendsBefore = fixture::sends;
+        service->getPolicy().processReadyQueue();
+        assert(op->replyState() == HttpOperation::ReplyState::Committed && !op->mCurlActive && !op->mCurlHandle);
+        const auto blocksBefore = liveAllocationBlocks;
+        allocationsUntilFailure = index;
+        request.update(0);
+        allocationsUntilFailure = -1;
+        if (request.mPendingReply)
+        {
+            assert(!op->callbackStarted() && receipt->calls == 0);
+            request.update(0);
+        }
+        assert(receipt->calls == 1 && receipt->code == 48 && op->callbackStarted());
+        assert(receipt->uncertain == bool(index % 2));
+        assert(!request.mPendingReply && HttpResponse::live == 0 && fixture::sends == sendsBefore);
+        assert(liveAllocationBlocks == blocksBefore);
+        fixture::prepareError = 0;
+    }
+    {
+        HttpRequest request;
+        auto receipt = std::make_shared<Receipt>();
+        auto op = networkOperation(request, true);
+        op->setReplyPath(request.mReplyQueue, receipt);
+        service->processRequestQueue(HttpService::NORMAL);
+        fixture::prepareError = 48;
+        service->getPolicy().processReadyQueue();
+        receipt->fail = true;
+        assert(!request.update(0));
+        assert(receipt->calls == 1 && !request.mPendingReply && HttpResponse::live == 0);
+        receipt->fail = false;
+        assert(request.update(0) && receipt->calls == 1);
+        fixture::prepareError = 0;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual addOp prepare error + visitNotifier: error preserved, response allocation-index cleanup, exactly one callback, no send");
+}
+
+void headerScratchTransaction()
+{
+    auto op = std::make_shared<HttpOpRequest>();
+    op->mCurlTemp = new char[8];
+    op->mCurlTempLen = 8;
+    assert(op->mScratchBytes.grow(8));
+    std::memcpy(op->mCurlTemp, "keep", 5);
+    auto* previous = op->mCurlTemp;
+    denyAllocation = true;
+    bool threw = false;
+    try { LLCore::growHeaderScratch(op.get(), 32); }
+    catch (const std::bad_alloc&) { threw = true; }
+    assert(threw && op->mCurlTemp == previous && op->mCurlTempLen == 8 && !std::strcmp(previous, "keep"));
+    denyAllocation = false;
+    LLCore::growHeaderScratch(op.get(), 32);
+    assert(op->mCurlTemp != previous && op->mCurlTempLen == 65);
+    delete[] op->mCurlTemp;
+    op->mCurlTemp = nullptr;
+    std::puts("PASS actual header scratch replacement block: allocation failure preserves old owner/pointer/length");
+}
+
+void queueFullCompletionSurvivesOom()
+{
+    struct Receipt : HttpHandler
+    {
+        unsigned calls = 0;
+        short code = 0;
+        void onCompleted(HttpHandle, HttpResponse* response) override
+        { ++calls; code = response->getStatus().getStatus(); }
+    };
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest bulkRequest, writeRequest;
+        std::vector<HttpOpRequest::ptr_t> bulk;
+        bulk.reserve(HttpReadyQueue::CAPACITY);
+        for (unsigned index = 0; index != HttpReadyQueue::CAPACITY; ++index)
+        {
+            // Exercise the ready queue's defensive guard directly. Normal
+            // ingress now refuses before this saturation can accept another
+            // operation; that pipeline contract is tested in http-allocation.
+            auto queued = std::make_shared<HttpOpRequest>();
+            queued->mReqMethod = HttpOpRequest::HOR_GET;
+            queued->setReplyPath(bulkRequest.mReplyQueue, {});
+            assert(queued->reserveReplySlot());
+            queued->getHandle();
+            service->getPolicy().addOp(queued);
+            bulk.push_back(queued);
+        }
+        auto receipt = std::make_shared<Receipt>();
+        auto target = networkOperation(writeRequest, true);
+        target->setReplyPath(writeRequest.mReplyQueue, receipt);
+        const auto sendsBefore = fixture::sends;
+        denyAllocation = true;
+        service->processRequestQueue(HttpService::NORMAL);
+        assert(target->mPolicyReadyRejected && target->mStatus.getStatus() == HE_QUEUE_FULL);
+        assert(target->replyState() == HttpOperation::ReplyState::Committed);
+        assert(!writeRequest.update(0) && writeRequest.mPendingReply == target && receipt->calls == 0);
+        auto& ready = service->getPolicy().mClasses[0]->mReadyQueue;
+        auto released = ready.top();
+        ready.pop();
+        released->cancel();
+        service->getPolicy().addOp(target); // sticky terminal retry after capacity frees
+        assert(target->mStatus.getStatus() == HE_QUEUE_FULL && !target->mCurlHandle);
+        denyAllocation = false;
+        assert(writeRequest.update(0) && receipt->calls == 1 && receipt->code == HE_QUEUE_FULL);
+        assert(fixture::sends == sendsBefore && !writeRequest.mReplyQueue->fetchOp());
+        denyAllocation = true;
+        service->shutdown(); // all 4096 untouched fetches still have reserved terminal slots
+        denyAllocation = false;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual queue-full rejection + response OOM: unchanged HE_QUEUE_FULL, capacity recovery never sends, one callback");
+}
+
+void responseCapacityIsNeverNoSend()
+{
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest request;
+        auto op = networkOperation(request, true);
+        service->processRequestQueue(HttpService::NORMAL);
+        service->getPolicy().processReadyQueue();
+        auto* easy = op->mCurlHandle;
+        auto* multi = service->getTransport().mMultiHandle;
+        assert(easy && op->mCurlActive);
+        op->mRequestMayHaveBeenSent = true;
+        fixture::failBodyBudget = true;
+        char bytes[] = "response";
+        assert(HttpOpRequest::writeCallback(bytes, 1, sizeof(bytes), op->getHandle()) == 0);
+        fixture::failBodyBudget = false;
+        assert(op->mCallbackCapacityFailed && op->mStatus.getStatus() == HE_RESPONSE_LIMIT);
+        assert(op->mStatus.mayHaveBeenSent() && !op->mCallbackAllocationFailed);
+        recordCallbackAllocationFailure(op->getHandle()); // later diagnostic OOM cannot replace capacity failure
+        char header[] = "HTTP/1.1 200 OK\r\n";
+        assert(HttpOpRequest::headerCallback(header, 1, sizeof(header) - 1, op->getHandle()) == 0);
+        assert(op->mStatus.getStatus() == HE_RESPONSE_LIMIT);
+        assert(!service->getTransport().completeRequest(multi, easy, CURLE_OK));
+        assert(service->getTransport().resumePending());
+        assert(request.mReplyQueue->fetchOp() == op && !request.mReplyQueue->fetchOp());
+        assert(op->mStatus.getStatus() == HE_RESPONSE_LIMIT && op->mStatus.mayHaveBeenSent());
+        assert(!op->mCurlHandle && !op->mCurlActive && service->getPolicy().mClasses[0]->mRetryQueue.empty());
+        delete op->mReplyBody;
+        op->mReplyBody = nullptr;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual response-capacity callback and transport: sticky explicit failure, possible send preserved, one terminal, no retry");
+}
+
+void callbackAllocationBoundaries()
+{
+    for (unsigned failAt = 0; failAt != 5; ++failAt)
+    {
+        auto op = std::make_shared<HttpOpRequest>();
+        auto handle = op->getHandle();
+        char bytes[] = "12345678";
+        allocationsUntilFailure = failAt;
+        const auto written = HttpOpRequest::writeCallback(bytes, 1, 8, handle);
+        allocationsUntilFailure = -1;
+        if (written != 8)
+            assert(op->mCallbackAllocationFailed && op->mStatus.getStatus() == HE_BAD_ALLOC && op->mStatus.mayHaveBeenSent());
+        delete op->mReplyBody;
+        op->mReplyBody = nullptr;
+    }
+    {
+        auto op = std::make_shared<HttpOpRequest>();
+        auto handle = op->getHandle();
+        op->mCurlTemp = new char[8];
+        op->mCurlTempLen = 8;
+        assert(op->mScratchBytes.grow(8));
+        std::memcpy(op->mCurlTemp, "keep", 5);
+        auto* previous = op->mCurlTemp;
+        char header[] = "X-Fixture-Header: enough bytes to require growth\r\n";
+        denyAllocation = true;
+        assert(HttpOpRequest::headerCallback(header, 1, sizeof(header) - 1, handle) == 0);
+        assert(op->mCurlTemp == previous && op->mCurlTempLen == 8 && !std::strcmp(previous, "keep"));
+        assert(op->mCallbackAllocationFailed && op->mStatus.getStatus() == HE_BAD_ALLOC);
+        denyAllocation = false;
+        delete[] op->mCurlTemp;
+        op->mCurlTemp = nullptr;
+    }
+    {
+        auto op = std::make_shared<HttpOpRequest>();
+        auto handle = op->getHandle();
+        BufferArray body;
+        body.append("read", 4);
+        op->mReqBody = &body;
+        HTTPStats::failUp = true;
+        char bytes[4];
+        assert(HttpOpRequest::readCallback(bytes, 1, 4, handle) == CURL_READFUNC_ABORT);
+        assert(op->mCallbackAllocationFailed && op->mStatus.getStatus() == HE_BAD_ALLOC && op->mCurlBodyPos == 0);
+        HTTPStats::failUp = false;
+        op->mReqBody = nullptr;
+    }
+    {
+        auto op = std::make_shared<HttpOpRequest>();
+        auto handle = op->getHandle();
+        op->mCallbackSSLVerify = [](const auto&, auto, auto*) -> HttpStatus { throw std::bad_alloc(); };
+        X509_STORE_CTX context;
+        denyAllocation = true;
+        assert(HttpOpRequest::sslCertVerifyCallback(&context, handle) == 0);
+        assert(context.error == X509_V_ERR_APPLICATION_VERIFICATION && op->mCallbackAllocationFailed);
+        denyAllocation = false;
+        op->mCallbackAllocationFailed = false;
+        op->mTracing = HTTP_TRACE_CURL_HEADERS;
+        fixture::failDebug = true;
+        char bytes[] = "fixture debug";
+        assert(HttpOpRequest::debugCallback(nullptr, CURLINFO_TEXT, bytes, sizeof(bytes) - 1, handle) == 0);
+        assert(!op->mCallbackAllocationFailed); // diagnostics do not abort or replay HTTP
+        fixture::failDebug = false;
+    }
+    std::puts("PASS actual body/header/read/SSL/debug callbacks: no allocation exception crosses C, scratch stays owned, diagnostics do not replay HTTP");
+}
+
+void committedPrepareErrorWakeStopsPolicyDrain()
+{
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest request;
+        bool refuseWake = true;
+        unsigned wakes = 0;
+        request.mReplyQueue->setNotifier([&]()
+        {
+            if (refuseWake) throw std::bad_alloc();
+            ++wakes;
+        });
+        auto first = networkOperation(request, true);
+        auto second = networkOperation(request, true);
+        service->processRequestQueue(HttpService::NORMAL);
+        fixture::prepareError = 48;
+        bool threw = false;
+        try { service->getPolicy().processReadyQueue(); }
+        catch (const std::bad_alloc&) { threw = true; }
+        assert(threw && service->getTransport().mPendingOp == first);
+        assert(first->replyState() == HttpOperation::ReplyState::Committed && first->mStatus.getStatus() == 48);
+        assert(service->getPolicy().getReadyCount(0) == 1 && !second->mCurlHandle);
+        assert(first->mAllocationRetries == 0); // terminal wake never re-enters preparation
+        refuseWake = false;
+        denyAllocation = true;
+        assert(service->getTransport().resumePending());
+        assert(first->mStatus.getStatus() == 48 && wakes == 1);
+        denyAllocation = false;
+        service->getPolicy().processReadyQueue();
+        assert(second->replyState() == HttpOperation::ReplyState::Committed && second->mStatus.getStatus() == 48);
+        assert(request.mReplyQueue->fetchOp() == first && request.mReplyQueue->fetchOp() == second);
+        assert(!request.mReplyQueue->fetchOp() && service->getTransport().getActiveCount() == 0);
+        fixture::prepareError = 0;
+        service->shutdown();
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS typed prepare error + notifier OOM: policy suffix stays queued, committed status unchanged, wake-only recovery");
+}
+
+void nativeObservationCounters()
+{
+    using namespace LLNetworkMetrics;
+    assert(HttpRequest::createService() && HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    auto* metrics = classMetrics(0);
+    const auto h2 = metrics->nativeH2VersionFinals.load(Relaxed), h2ok = metrics->nativeH2SuccessfulFinalHops.load(Relaxed);
+    const auto h1 = metrics->nativeH1SuccessfulFinalHops.load(Relaxed), unknown = metrics->nativeProtocolUnknown.load(Relaxed);
+    const auto unknownConnects = metrics->nativeConnectInfoUnknown.load(Relaxed), errors = metrics->nativeTransferErrors.load(Relaxed);
+    const auto connects = sClassConnects[0].load();
+    {
+        HttpRequest request;
+        for (unsigned sample = 0; sample != 3; ++sample)
+        {
+            auto op = networkOperation(request, true);
+            service->processRequestQueue(HttpService::NORMAL); service->getPolicy().processReadyQueue();
+            fixture::observedVersion = sample == 0 ? CURL_HTTP_VERSION_2_0 : CURL_HTTP_VERSION_1_1;
+            fixture::observedConnects = sample == 0 ? 2 : 0; fixture::failNativeInfo = sample == 2;
+            auto* easy = op->mCurlHandle;
+            assert(!service->getTransport().completeRequest(service->getTransport().mMultiHandle, easy,
+                   sample == 2 ? CURLE_OUT_OF_MEMORY : CURLE_OK));
+            assert(!op->mCurlActive && !op->mCurlHandle && request.mReplyQueue->fetchOp() == op);
+        }
+        fixture::failNativeInfo = false; fixture::observedVersion = fixture::observedConnects = 0;
+    }
+    assert(metrics->nativeH2VersionFinals.load(Relaxed) == h2 + 1 && metrics->nativeH2SuccessfulFinalHops.load(Relaxed) == h2ok + 1);
+    assert(metrics->nativeH1SuccessfulFinalHops.load(Relaxed) == h1 + 1 && metrics->nativeProtocolUnknown.load(Relaxed) == unknown + 1);
+    assert(metrics->nativeConnectInfoUnknown.load(Relaxed) == unknownConnects + 1 && metrics->nativeTransferErrors.load(Relaxed) == errors + 1);
+    assert(sClassConnects[0].load() == connects + 2); // actual0 differs from failed-query unknown
+    assert(HttpRequest::destroyService()); assertClean();
+}
+
+void partialCurlAndUncertainWrite()
+{
+    assert(HttpRequest::createService());
+    assert(HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        HttpRequest request;
+        auto partial = networkOperation(request, true);
+        service->processRequestQueue(HttpService::NORMAL);
+        fixture::partialAddFailure = true;
+        bool threw = false;
+        try { service->getPolicy().processReadyQueue(); }
+        catch (const std::bad_alloc&) { threw = true; }
+        assert(threw && service->getTransport().mPendingOp == partial);
+        assert(!partial->mCurlHandle && !partial->mCurlActive);
+        assert(service->getTransport().getActiveCountInClass(0) == 0);
+        assert(service->getTransport().resumePending());
+        assert(request.mReplyQueue->fetchOp() == partial);
+        assert(!partial->mStatus.mayHaveBeenSent());
+        fixture::partialAddFailure = false;
+
+        auto sent = networkOperation(request, true);
+        service->processRequestQueue(HttpService::NORMAL);
+        service->getPolicy().processReadyQueue();
+        auto* easy = sent->mCurlHandle;
+        auto* multi = service->getTransport().mMultiHandle;
+        ++fixture::sends; // inert boundary reports the send has happened
+        fixture::failPreparation = true;
+        assert(!service->getTransport().completeRequest(multi, easy, CURLE_OK));
+        denyAllocation = true;
+        assert(service->getTransport().resumePending());
+        assert(request.mReplyQueue->fetchOp() == sent && !request.mReplyQueue->fetchOp());
+        assert(sent->mStatus.getStatus() == HE_BAD_ALLOC && sent->mStatus.mayHaveBeenSent());
+        assert(fixture::sends == 1 && !sent->mCurlHandle && !sent->mCurlActive);
+        denyAllocation = false;
+        fixture::failPreparation = false;
+    }
+    assert(HttpRequest::destroyService());
+    assertClean();
+    std::puts("PASS actual partial curl admission rollback; post-send allocation failure only finalizes uncertain write, never reissues");
+}
+}
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    startupFailureSweep();
+    ingressFailuresPreserveBatch();
+    controlsSurviveRetainedIngressAndFullData();
+    reservedShutdownNeedsNoAllocation();
+    boundedDerivedPreparation();
+    derivedNotifierAndPrepareError();
+    headerScratchTransaction();
+    callbackAllocationBoundaries();
+    responseCapacityIsNeverNoSend();
+    queueFullCompletionSurvivesOom();
+    committedPrepareErrorWakeStopsPolicyDrain();
+    nativeObservationCounters();
+    partialCurlAndUncertainWrite();
+    ingressAndReadyRetention();
+}

@@ -1,0 +1,287 @@
+#include <vulkan/vulkan.h>
+#include "vkgfx/vk_ui_texture_host.h"
+#include "llvkhitch.h"
+#include "vkgfx/ssrmluibackdrop.h"
+#include "vkgfx/ssrmluimsaa.h"
+#include "vkgfx/ssrmluishaderslots.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace Rml {
+using byte = unsigned char;
+using CompiledGeometryHandle = uint64_t;
+using TextureHandle = uint64_t;
+using CompiledFilterHandle = uint64_t;
+using String = std::string;
+struct Vector2f { float x, y; };
+struct Vector2i { int x, y; };
+struct Vertex { float position[2]; byte color[4]; float tex_coord[2]; };
+struct Matrix4f { const float* data() const { return values; } float values[16]; };
+struct Rectanglei { int Left()const{return 0;} int Top()const{return 0;}
+                    int Right()const{return 10;} int Bottom()const{return 10;} };
+enum class BlendMode { Blend };
+enum class ClipMaskOperation { Set, SetInverse, Intersect };
+template<class T> struct Span {
+    const T* first; size_t length;
+    bool empty() const { return !length; } size_t size() const { return length; }
+    const T* data() const { return first; }
+    const T* begin() const { return first; } const T* end() const { return first+length; }
+};
+}
+#define VK_PUSH_BUDGET_CHECK(...)
+#define VK_LOG(...) ((void)0)
+constexpr int VKMEM_UI = 0;
+struct VkMemScope { explicit VkMemScope(int) {} };
+template<class T> T gpuHandle(uint64_t value) { return reinterpret_cast<T>(value); }
+struct GpuBuffer { VkBuffer buffer{}; void* mapped{}; uint64_t address=0, size=0; };
+struct GpuImage { VkImage image{}; VkImageView view{}; VkExtent2D extent{}; VkFormat format{}; };
+struct VkUISurfaceTarget {};
+struct VkDeviceContext {
+    struct SoftAllocScope { explicit SoftAllocScope(VkDeviceContext*) {} };
+    std::vector<std::unique_ptr<Rml::byte[]>> allocations;
+    uint64_t next=200;
+    unsigned destroyedImages=0;
+    VkDevice device()const { return gpuHandle<VkDevice>(1); }
+    GpuBuffer createBuffer(uint64_t bytes, VkBufferUsageFlags, VkMemoryPropertyFlags, bool=false) {
+        allocations.emplace_back(new Rml::byte[bytes]{});
+        return {gpuHandle<VkBuffer>(++next), allocations.back().get(), 0x100000, bytes};
+    }
+    GpuImage createImage2D(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags,VkImageAspectFlags) {
+        return {gpuHandle<VkImage>(++next),gpuHandle<VkImageView>(++next),{w,h},fmt};
+    }
+    GpuImage createImage2DMultisample(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags,VkSampleCountFlagBits) {
+        return {gpuHandle<VkImage>(++next),gpuHandle<VkImageView>(++next),{w,h},fmt};
+    }
+    uint64_t allocBytes(const GpuImage& image) const { return uint64_t(image.extent.width)*image.extent.height*4; }
+    void destroyBuffer(GpuBuffer& buffer) { buffer={}; }
+    void destroyImage(GpuImage& image) { ++destroyedImages; image={}; }
+};
+struct Host : VkUITextureHost {
+    struct Entry { bool live=false; uint32_t generation=0; uint64_t use=0; VkImageView view{}; VkSampler sampler{}; };
+    std::array<Entry,128> entries{};
+    uint32_t generation=0;
+    unsigned pins=0;
+    Lease reserve(VkImageView view,VkSampler sampler,uint64_t) noexcept override {
+        for(uint32_t i=0;i<entries.size();++i) if(!entries[i].live) {
+            entries[i]={true,++generation,0,view,sampler}; return {1000+i,generation};
+        }
+        return {};
+    }
+    Entry* find(Lease lease) { const uint32_t i=lease.slot-1000;
+        return i<entries.size() && entries[i].live && entries[i].generation==lease.generation ? &entries[i] : nullptr; }
+    bool pin(Lease lease,uint64_t serial) noexcept override {
+        auto* entry=find(lease); assert(entry); entry->use=std::max(entry->use,serial); ++pins; return true;
+    }
+    bool release(Lease lease,uint64_t completed) noexcept override {
+        auto* entry=find(lease); if(!entry || entry->use>completed) return false; entry->live=false; return true;
+    }
+    bool descriptor(Lease lease,VkDescriptorImageInfo& info) const noexcept override {
+        auto* entry=const_cast<Host*>(this)->find(lease); if(!entry) return false;
+        info={entry->sampler,entry->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; return true;
+    }
+    VkDescriptorSetLayout layout()const noexcept override { return gpuHandle<VkDescriptorSetLayout>(2); }
+    uint32_t capacity()const noexcept override { return 128; }
+    uint64_t bytes()const noexcept override { return 0; }
+    uint64_t budget()const noexcept override { return 1ull<<30; }
+};
+static unsigned descriptorAllocations=0, descriptorWrites=0;
+static uint64_t descriptorID=100;
+static bool rejectAllocate=false;
+static std::map<VkDescriptorSet,std::map<uint32_t,VkDescriptorImageInfo>> descriptors;
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* set) {
+    if(rejectAllocate) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    *set=gpuHandle<VkDescriptorSet>(++descriptorID);++descriptorAllocations;return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice,VkDescriptorPool,uint32_t,const VkDescriptorSet*) { return VK_SUCCESS; }
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice,uint32_t count,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*) {
+    for(uint32_t i=0;i<count;++i) { descriptors[writes[i].dstSet][writes[i].dstArrayElement]=*writes[i].pImageInfo; ++descriptorWrites; }
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice,VkQueryPool,uint32_t,uint32_t,size_t,void*,VkDeviceSize,VkQueryResultFlags) { return VK_NOT_READY; }
+// Count accesses without modifying production control flow; measures the removed nested scan.
+static uint64_t textureAccesses=0;
+template<class T,size_t N> struct CountingArray : std::array<T,N> {
+    T& operator[](size_t i) { ++textureAccesses; return std::array<T,N>::operator[](i); }
+    const T& operator[](size_t i) const { ++textureAccesses; return std::array<T,N>::operator[](i); }
+};
+struct SSRmlUiVK {
+    struct State; std::unique_ptr<State> m;
+    using NamedTextureSource=std::function<Rml::TextureHandle(SSRmlUiVK&,Rml::Vector2i&,const Rml::String&)>;
+    bool begin() noexcept; bool end() noexcept; void collect(uint64_t) noexcept; void hide() noexcept;
+    Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex>,Rml::Span<const int>);
+    void ReleaseGeometry(Rml::CompiledGeometryHandle);
+    void RenderGeometry(Rml::CompiledGeometryHandle,Rml::Vector2f,Rml::TextureHandle);
+    Rml::TextureHandle externalTexture(VkImage,VkImageView,uint32_t,uint32_t,bool) noexcept;
+    Rml::TextureHandle createAtlas(uint32_t,uint32_t) noexcept;
+    bool updateTexture(Rml::TextureHandle,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t*,uint32_t) noexcept;
+    void ReleaseTexture(Rml::TextureHandle); void EnableScissorRegion(bool); void SetScissorRegion(Rml::Rectanglei);
+    void SetTransform(const Rml::Matrix4f*); void EnableClipMask(bool);
+    void RenderToClipMask(Rml::ClipMaskOperation,Rml::CompiledGeometryHandle,Rml::Vector2f);
+};
+// PRODUCTION_CONSTANTS
+// PRODUCTION_STATE
+SSRmlUiVK::State::~State() = default; // Device teardown is outside this CPU sink.
+void SSRmlUiVK::State::refusal(const char*,uint64_t) noexcept {}
+// PRODUCTION_METHODS
+
+static void require(bool value,const char* message) { if(!value) { std::fprintf(stderr,"FAIL: %s\n",message); std::exit(1); } }
+struct Rig {
+    VkDeviceContext device; Host host; SSRmlUiVK ui;
+    Rig() {
+        ui.m=std::make_unique<SSRmlUiVK::State>(device,host);
+        ui.m->pool=device.createBuffer(kPoolBytes,0,0);
+        ui.m->sampler=gpuHandle<VkSampler>(88);
+    }
+    uint64_t atlas() { return ui.createAtlas(4,4); }
+    uint64_t external(bool flip=true) {
+        return ui.externalTexture(gpuHandle<VkImage>(900),gpuHandle<VkImageView>(901),4,4,flip);
+    }
+    uint64_t geometry() {
+        const Rml::Vertex vertices[3]{}; const int indices[]={0,1,2};
+        return ui.CompileGeometry({vertices,3},{indices,3});
+    }
+    VkDescriptorSet snapshot(uint64_t serial) {
+        ui.m->serial=serial; VkDescriptorSet set{}; require(ui.m->snapshot(set),"snapshot failed"); return set;
+    }
+    void capture(uint64_t g,uint64_t t) {
+        require(ui.begin(),"begin"); ui.RenderGeometry(g,{1,2},t); require(ui.end(),"end");
+    }
+};
+static void mapping() {
+    Rig r; auto& s=*r.ui.m;
+    const auto atlas=r.atlas(), external=r.external(), g=r.geometry(); s.white=atlas;
+    require(r.ui.begin(),"begin mapping");
+    r.ui.EnableScissorRegion(true); r.ui.SetScissorRegion({});
+    r.ui.RenderGeometry(g,{7,9},external);
+    r.ui.EnableClipMask(true);
+    r.ui.RenderToClipMask(Rml::ClipMaskOperation::SetInverse,g,{0,0});
+    r.ui.RenderGeometry(g,{2,3},atlas);
+    r.ui.RenderToClipMask(Rml::ClipMaskOperation::Intersect,g,{0,0});
+    r.ui.ReleaseTexture(external); r.ui.ReleaseGeometry(g);
+    require(r.ui.end(),"seal mapping");
+    require(s.actionCount==4 && s.drawCount==4,"mask action mapping");
+    for(unsigned a=0;a<4;++a) for(unsigned t=0;t<kTextures;++t) {
+        const unsigned wanted=a==0 ? handleSlot(external) : handleSlot(atlas);
+        require(bool(s.actionSamples[a][t])==(t==wanted),"extra/missing sampled texture");
+    }
+    require(s.records[0].textures[0]==s.tex(external)->lease.slot && s.records[0].textures[3]==0x400u,"external slot and flip flag");
+    require(s.records[1].textures[0]==s.tex(atlas)->lease.slot && (s.records[1].textures[3]&0x300u)==0x300u,"inverse mask flags");
+    require(s.records[2].textures[3]==2u && s.records[3].textures[3]==0x102u,"mask reference bits");
+    require(s.actionSamples[0][handleSlot(external)] && s.actionSamples[1][handleSlot(atlas)] && s.actionMasks[2]==2,"exact sampled identity");
+    require(s.tex(external)->retained && s.geom(g)->retained,"released temporaries retained");
+    r.snapshot(10); r.ui.collect(9);
+    require(s.tex(external) && s.geom(g),"pending GPU references retired early");
+    require(r.ui.begin(),"begin unretaining"); require(r.ui.end(),"end empty"); r.snapshot(11);
+    r.ui.collect(9); require(s.tex(external) && s.geom(g),"unretained pending use retired early");
+    r.ui.collect(10); require(!s.tex(external) && !s.geom(g),"completed temporaries not retired");
+    require(r.device.destroyedImages==0,"external viewer image destroyed");
+    s.capturing=true; s.drawCount=kDraws; s.failed=false;
+    r.ui.RenderGeometry(0,{0,0},atlas); require(s.failed && !r.ui.end(),"draw capacity failure");
+    s.actionCount=kActions; s.capturing=true; s.failed=false;
+    r.ui.RenderToClipMask(Rml::ClipMaskOperation::Set,0,{0,0}); require(s.failed,"action capacity failure");
+    require(!r.ui.CompileGeometry({nullptr,0},{nullptr,0}),"empty geometry accepted");
+    const Rml::Vertex v[1]{}; const int bad[]={1};
+    require(!r.ui.CompileGeometry({v,1},{bad,1}),"bad vertex index accepted");
+    std::puts("mapping/lifetime/bounds: production methods passed");
+}
+static void unchanged(bool enforce) {
+    Rig r; auto& s=*r.ui.m; const auto atlas=r.atlas(), g=r.geometry(); s.white=atlas;
+    r.capture(g,atlas); const auto initial=r.snapshot(1);
+    const auto writes=descriptorWrites, allocations=descriptorAllocations;
+    r.capture(g,atlas); const auto second=r.snapshot(2);
+    const Rml::byte pixels[4]={1,2,3,4};
+    require(r.ui.updateTexture(atlas,1,1,1,1,pixels,4),"atlas append");
+    require(!std::memcmp(static_cast<Rml::byte*>(s.tex(atlas)->staging.mapped)+20,pixels,4),"atlas content hidden");
+    r.snapshot(2);
+    std::printf("unchanged capture: allocations=%u descriptor_writes=%u\n",descriptorAllocations-allocations,descriptorWrites-writes);
+    if(enforce) require(second==initial && descriptorWrites==writes && descriptorAllocations==allocations,"unchanged live capture rewrites descriptors");
+    require(s.tex(atlas)->use==2 && r.host.find(s.tex(atlas)->lease)->use==2,"cached snapshot omitted serial pin");
+    r.ui.ReleaseTexture(atlas); const auto retainedSet=r.snapshot(3); // Released, still retained by the list.
+    const auto retainedWrites=descriptorWrites;
+    require(r.ui.begin(),"begin retained temporary");
+    // A previously captured temporary can be referenced without a new RmlUi draw callback.
+    s.tex(atlas)->retained=true;
+    require(r.ui.end(),"end retained temporary");
+    r.snapshot(4);
+    if(enforce) require(descriptorWrites==retainedWrites,"unchanged retained membership rewrites descriptors");
+    require(r.ui.begin(),"begin omitted membership"); require(r.ui.end(),"end omitted membership");
+    const auto omitted=r.snapshot(5);
+    require(omitted!=retainedSet && !descriptors[omitted].count(s.tex(atlas)->lease.slot),"final membership removal needs a fresh snapshot");
+}
+static void refresh() {
+    Rig r; auto& s=*r.ui.m; const auto old=r.external(), g=r.geometry(); s.white=old;
+    r.capture(g,old); const auto first=r.snapshot(10); const auto lease=s.tex(old)->lease;
+    const auto backing=r.ui.externalTexture(gpuHandle<VkImage>(950),gpuHandle<VkImageView>(951),4,4,false);
+    const auto replaced=r.snapshot(10);
+    require(replaced!=first && descriptors[replaced][s.tex(backing)->lease.slot].imageView==gpuHandle<VkImageView>(951),"new backing/view did not refresh");
+    r.ui.ReleaseTexture(backing);
+    r.ui.ReleaseTexture(old);
+    require(r.ui.begin(),"begin removal"); require(r.ui.end(),"end removal");
+    const auto removed=r.snapshot(11); require(removed!=first,"retired membership reused descriptor snapshot");
+    r.ui.collect(9); require(s.tex(old),"texture collected before serial");
+    r.ui.collect(10); require(!s.tex(old),"texture not retired after serial");
+    const auto replacement=r.external(false);
+    require(handleSlot(replacement)==handleSlot(old) && replacement!=old,"local generational slot reuse");
+    require(s.tex(replacement)->lease.slot==lease.slot && s.tex(replacement)->lease.generation!=lease.generation,"bindless lease ABA not exercised");
+    r.capture(g,replacement); const auto rebound=r.snapshot(12);
+    require(rebound!=first && rebound!=removed,"reacquired backing did not refresh");
+    const auto info=descriptors[rebound][s.tex(replacement)->lease.slot];
+    require(info.imageView==s.tex(replacement)->image.view && info.sampler==s.sampler,"rebound descriptor identity");
+    // Same raw Vulkan image/view values were intentionally reused; generation still changed.
+    const auto writes=descriptorWrites; ++s.revision; r.snapshot(13);
+    require(descriptorWrites>writes,"explicit backing/sampler revision did not refresh");
+    Rig recovered; const auto fresh=recovered.external();
+    require(handleGeneration(fresh)==handleGeneration(old),"new epoch repeats local generation");
+    require(recovered.snapshot(1)!=first,"device epoch reused a previous backend's descriptor set");
+    // No free snapshot and every snapshot in flight: refuse rather than rewrite a bound set.
+    for(auto& snap:s.snapshots) { snap.set=gpuHandle<VkDescriptorSet>(++descriptorID); snap.use=100; snap.revision=0; }
+    s.completed=0; ++s.revision; VkDescriptorSet rejected{};
+    require(!s.snapshot(rejected),"in-flight snapshot overwritten");
+    s.completed=100; rejectAllocate=true; require(!s.snapshot(rejected),"allocation failure not propagated"); rejectAllocate=false;
+    std::puts("replacement/rebind/retire/reacquire/ABA/epoch/pin: production methods passed");
+}
+static void limits() {
+    Rig r; auto& s=*r.ui.m;
+    for(unsigned i=0;i<kTextures;++i) require(r.external(),"texture capacity fill");
+    require(!r.external(),"texture capacity overflow");
+    s.generation=UINT32_MAX;
+    require(!r.external() && !r.geometry(),"generation exhausted but handle accepted");
+    s.generation=0; s.poolHead=kPoolBytes;
+    require(!r.geometry(),"geometry pool overflow accepted");
+    Rig resized;
+    const auto before=resized.geometry(); resized.ui.ReleaseGeometry(before);
+    resized.ui.collect(0);
+    const auto after=resized.geometry();
+    require(after!=before && handleSlot(after)==handleSlot(before),"geometry invalidation hidden by reuse");
+    require(resized.ui.begin(),"begin limits");
+    resized.ui.RenderGeometry(before,{0,0},0);
+    require(resized.ui.m->failed && !resized.ui.end(),"stale geometry generation accepted");
+    Rig busy;
+    for(auto& list:busy.ui.m->lists) list.use=30;
+    require(!busy.ui.begin(),"in-flight list ring overwritten");
+    std::puts("pool/slots/generation/geometry invalidation: production methods passed");
+}
+static void cost(bool enforce) {
+    Rig r; const auto atlas=r.atlas(), external=r.external(), g=r.geometry(); r.ui.m->white=atlas;
+    require(r.ui.begin(),"begin cost");
+    for(unsigned i=0;i<4096;++i) r.ui.RenderGeometry(g,{0,0},i%2 ? atlas : external);
+    textureAccesses=0; require(r.ui.end(),"end cost");
+    std::printf("seal: draws=4096 texture_array_accesses=%llu\n",static_cast<unsigned long long>(textureAccesses));
+    if(enforce) require(textureAccesses<=4096*3,"seal still scans all textures per draw");
+}
+int main(int argc,char** argv) {
+    const bool enforce=!(argc>1 && std::string(argv[1])=="--observe");
+    if(argc>1 && std::string(argv[1])=="--unchanged") { unchanged(true); return 0; }
+    mapping(); refresh(); limits(); cost(enforce); unchanged(enforce);
+}

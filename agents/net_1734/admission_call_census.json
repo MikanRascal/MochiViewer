@@ -1,0 +1,1093 @@
+{
+  "scope": "current working tree, selected API names only; lexical classification, assignment/consumption does not prove handling",
+  "counts": {
+    "consumed-review-needed": 152,
+    "ignored": 2
+  },
+  "ignored_by_owner": {
+    "parent/other": 2
+  },
+  "ignored_by_api": {
+    "updateServer": 2
+  },
+  "calls": [
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 371,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 495,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 1019,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 1391,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 1457,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/gmdxloadouts.cpp",
+      "line": 1597,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llagentwearables.cpp",
+      "line": 374,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llagentwearables.cpp",
+      "line": 375,
+      "api": "create_inventory_wearable",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llagentwearables.cpp",
+      "line": 415,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llagentwearables.cpp",
+      "line": 446,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llagentwearables.cpp",
+      "line": 460,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llaisapi.cpp",
+      "line": 838,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 462,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 473,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 475,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 476,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 477,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 478,
+      "api": "slam_inventory_folder",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 480,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 481,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 495,
+      "api": "fetchFolderAndLinks",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 519,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 2158,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 2225,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 2233,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 3723,
+      "api": "fetchFolderAndLinks",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappearancemgr.cpp",
+      "line": 4826,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "Dewey"
+    },
+    {
+      "file": "indra/newview/llappviewer.cpp",
+      "line": 14331,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 362,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 676,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 699,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 1527,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 1586,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfavoritesbar.cpp",
+      "line": 2103,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloaterchangeitemthumbnail.cpp",
+      "line": 1014,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloaterchangeitemthumbnail.cpp",
+      "line": 1016,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatercreatelandmark.cpp",
+      "line": 349,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatercreatelandmark.cpp",
+      "line": 421,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatereditenvironmentbase.cpp",
+      "line": 282,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatereditenvironmentbase.cpp",
+      "line": 554,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatergesture.cpp",
+      "line": 96,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatergesture.cpp",
+      "line": 519,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatergesture.cpp",
+      "line": 652,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatergesture.cpp",
+      "line": 704,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloaterlinkreplace.cpp",
+      "line": 436,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloaterlinkreplace.cpp",
+      "line": 518,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatermarketplacelistings.cpp",
+      "line": 239,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatermarketplacelistings.cpp",
+      "line": 501,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloatermeshbulkupload.cpp",
+      "line": 1516,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloateropenobject.cpp",
+      "line": 180,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfloaterreporter.cpp",
+      "line": 925,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfriendcard.cpp",
+      "line": 478,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llfriendcard.cpp",
+      "line": 517,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 657,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 720,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 729,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 765,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 773,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 775,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 789,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 796,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 838,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 839,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorybridge.cpp",
+      "line": 842,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 609,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 610,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 682,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 1199,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 1273,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 1274,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 2637,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 2723,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 3367,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventoryfunctions.cpp",
+      "line": 4723,
+      "api": "changeType",
+      "classification": "consumed-review-needed",
+      "owner": "Gauss"
+    },
+    {
+      "file": "indra/newview/llinventorymodel.cpp",
+      "line": 922,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llinventorymodel.cpp",
+      "line": 960,
+      "api": "purge_descendents_of",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llinventorymodel.cpp",
+      "line": 1314,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llinventorymodelbackgroundfetch.cpp",
+      "line": 1024,
+      "api": "fetchFolderAndLinks",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/lllandmarkactions.cpp",
+      "line": 254,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/lllandmarkactions.cpp",
+      "line": 377,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llmaterialeditor.cpp",
+      "line": 253,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llmaterialeditor.cpp",
+      "line": 1713,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llmaterialeditor.cpp",
+      "line": 1750,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llmaterialeditor.cpp",
+      "line": 1797,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llmaterialeditor.cpp",
+      "line": 2096,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llnewuiplace.cpp",
+      "line": 955,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llnewuiplace.cpp",
+      "line": 978,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/lloutfitslist.cpp",
+      "line": 265,
+      "api": "fetchFolderAndLinks",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpanellogin.cpp",
+      "line": 861,
+      "api": "updateServer",
+      "classification": "ignored",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpanellogin.cpp",
+      "line": 1400,
+      "api": "updateServer",
+      "classification": "ignored",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpanelpermissions.cpp",
+      "line": 1196,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpanelpermissions.cpp",
+      "line": 1224,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpanelplaces.cpp",
+      "line": 956,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpreview.cpp",
+      "line": 224,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpreview.cpp",
+      "line": 462,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpreviewgesture.cpp",
+      "line": 1276,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llpreviewnotecard.cpp",
+      "line": 644,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llscriptfileupload.cpp",
+      "line": 346,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llsettingsvo.cpp",
+      "line": 139,
+      "api": "create_inventory_settings",
+      "classification": "consumed-review-needed",
+      "owner": "Fermat"
+    },
+    {
+      "file": "indra/newview/llsettingsvo.cpp",
+      "line": 197,
+      "api": "create_inventory_settings",
+      "classification": "consumed-review-needed",
+      "owner": "Fermat"
+    },
+    {
+      "file": "indra/newview/llsettingsvo.cpp",
+      "line": 242,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "Fermat"
+    },
+    {
+      "file": "indra/newview/llsettingsvo.cpp",
+      "line": 330,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "Fermat"
+    },
+    {
+      "file": "indra/newview/llsidepaneliteminfo.cpp",
+      "line": 1219,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llsoundnotecardupload.cpp",
+      "line": 146,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llsoundnotecardupload.cpp",
+      "line": 686,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/lltooldraganddrop.cpp",
+      "line": 2211,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/lltooldraganddrop.cpp",
+      "line": 2716,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llviewerassetstorage.cpp",
+      "line": 382,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "Franklin"
+    },
+    {
+      "file": "indra/newview/llviewerassetupload.cpp",
+      "line": 1335,
+      "api": "enqueueCoprocedure",
+      "classification": "consumed-review-needed",
+      "owner": "Franklin"
+    },
+    {
+      "file": "indra/newview/llviewerattachmenu.cpp",
+      "line": 129,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1100,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1666,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1799,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1801,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1803,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1808,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1811,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1982,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 1995,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 2545,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 2557,
+      "api": "link_inventory_object",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 2778,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 2913,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 3017,
+      "api": "remove_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 3021,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewerinventory.cpp",
+      "line": 3433,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/llviewermenu.cpp",
+      "line": 9619,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llviewermenufile.cpp",
+      "line": 1211,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llviewermessage.cpp",
+      "line": 7017,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/llviewermessage.cpp",
+      "line": 7039,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 463,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 482,
+      "api": "updateServer",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 499,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 523,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 565,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 612,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/rlvinventory.cpp",
+      "line": 698,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slacceptdestination.cpp",
+      "line": 291,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 454,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 907,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 955,
+      "api": "update_inventory_category",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 1084,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 1167,
+      "api": "link_inventory_array",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 1202,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 1213,
+      "api": "update_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slaosets.cpp",
+      "line": 1860,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slbridge.cpp",
+      "line": 463,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slbridge.cpp",
+      "line": 527,
+      "api": "copy_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slbridge.cpp",
+      "line": 864,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slfloaterparticleeditor.cpp",
+      "line": 558,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slfloaterspeakersetup.cpp",
+      "line": 389,
+      "api": "create_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "parent/other"
+    },
+    {
+      "file": "indra/newview/slwearablefavorites.cpp",
+      "line": 154,
+      "api": "createNewCategory",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/slwearablefavorites.cpp",
+      "line": 303,
+      "api": "remove_inventory_item",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    },
+    {
+      "file": "indra/newview/slwearablefavorites.cpp",
+      "line": 350,
+      "api": "link_inventory_array_verified",
+      "classification": "consumed-review-needed",
+      "owner": "1734"
+    }
+  ]
+}

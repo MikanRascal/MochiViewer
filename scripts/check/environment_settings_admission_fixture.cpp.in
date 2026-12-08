@@ -1,0 +1,376 @@
+// Actual settings producers, no viewer/message/network writes.
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+using U32 = unsigned; using S32 = int; using LLExtStat = int;
+static long fail_after = -1;
+void* operator new(size_t bytes)
+{
+    if (fail_after == 0) throw std::bad_alloc();
+    if (fail_after > 0) --fail_after;
+    if (auto value = std::malloc(bytes ? bytes : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, size_t) noexcept { std::free(value); }
+struct LLUUID
+{
+    int value = 0;
+    static const LLUUID null;
+    bool isNull() const { return value == 0; }
+    bool notNull() const { return !isNull(); }
+    void setNull() { value = 0; }
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator!=(const LLUUID& other) const { return !(*this == other); }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+struct LLTransactionID : LLUUID { static const LLTransactionID tnull; void generate() { value = 100; } };
+const LLTransactionID LLTransactionID::tnull{};
+@ADMISSION@
+struct LLRefCount
+{
+    mutable unsigned refs = 0;
+    LLRefCount() = default; LLRefCount(const LLRefCount&) : refs(0) {}
+    virtual ~LLRefCount() = default;
+    void ref() const { ++refs; }
+    void unref() const { if (!--refs) delete this; }
+};
+template<class T> class LLPointer
+{
+    T* pointer = nullptr;
+public:
+    LLPointer() = default;
+    LLPointer(T* value) : pointer(value) { if (pointer) pointer->ref(); }
+    LLPointer(const LLPointer& other) : LLPointer(other.pointer) {}
+    ~LLPointer() { if (pointer) pointer->unref(); }
+    LLPointer& operator=(T* value) { if (value) value->ref(); if (pointer) pointer->unref(); pointer = value; return *this; }
+    LLPointer& operator=(const LLPointer& value) { return *this = value.pointer; }
+    T* get() const { return pointer; } T* operator->() const { return pointer; }
+    explicit operator bool() const { return pointer != nullptr; }
+};
+struct LLPermissions
+{
+    unsigned transfer = 1, everyone = 0, nextOwner = 7;
+    bool operator==(const LLPermissions& rhs) const { return transfer == rhs.transfer && everyone == rhs.everyone && nextOwner == rhs.nextOwner; }
+    bool allowOperationBy(unsigned, LLUUID) const { return transfer != 0; }
+    void setBaseBits(LLUUID, bool, unsigned) { transfer = 0; }
+    void setOwnerBits(LLUUID, bool, unsigned) { transfer = 0; }
+    void setMaskEveryone(unsigned value) { everyone = value; }
+    unsigned getMaskEveryone() const { return everyone; }
+    unsigned getMaskNextOwner() const { return nextOwner; }
+    LLUUID getOwner() const { return LLUUID{10}; }
+};
+static constexpr unsigned PERM_COPY = 1, PERM_TRANSFER = 2;
+static LLAdmission::Code metadata_code = LLAdmission::Code::Accepted;
+static int metadata_attempts = 0, metadata_accepted = 0;
+static bool deny_after_metadata = false, publication_throws = false;
+struct LLInventoryItem : LLRefCount
+{
+    LLUUID id{1}, asset{2}, parent{3};
+    std::string name = "old";
+    LLPermissions permissions;
+    const std::string& getName() const { return name; }
+    const LLPermissions& getPermissions() const { return permissions; }
+    void setPermissions(const LLPermissions& value) { permissions = value; }
+    const LLUUID& getUUID() const { return id; }
+    const LLUUID& getAssetUUID() const { return asset; }
+    const LLUUID& getParentUUID() const { return parent; }
+};
+struct LLViewerInventoryItem : LLInventoryItem
+{
+    LLViewerInventoryItem() = default;
+    explicit LLViewerInventoryItem(const LLViewerInventoryItem* other) : LLInventoryItem(*other) {}
+    void rename(const std::string& value) { name = value; }
+    LLAdmission updateServer(bool) const
+    {
+        ++metadata_attempts;
+        if (metadata_code != LLAdmission::Code::Accepted) return LLAdmission::refused(metadata_code);
+        ++metadata_accepted;
+        if (deny_after_metadata) fail_after = 0;
+        return LLAdmission::admitted();
+    }
+};
+namespace LLFolderType { enum EType { FT_SETTINGS, FT_MARKETPLACE_LISTINGS }; }
+struct LLInventoryObject { static void correctInventoryName(std::string&) {} };
+struct Inventory
+{
+    std::map<LLUUID, LLPointer<LLViewerInventoryItem>> items;
+    LLViewerInventoryItem* getItem(LLUUID id) { auto found = items.find(id); return found == items.end() ? nullptr : found->second.get(); }
+    void updateItem(const LLPointer<LLViewerInventoryItem>& value)
+    {
+        if (publication_throws) throw std::bad_alloc();
+        items[value->id] = value;
+    }
+    void notifyObservers() {}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type) { return LLUUID{type == LLFolderType::FT_SETTINGS ? 3 : 4}; }
+    LLUUID getLibraryRootFolderID() { return LLUUID{5}; }
+    bool isObjectDescendentOf(LLUUID, LLUUID) { return false; }
+} gInventory;
+struct LLSD
+{
+    struct Graph { std::string value = "settings"; bool measurable = true; };
+    std::shared_ptr<Graph> graph = std::make_shared<Graph>();
+    bool success = true;
+    bool retainedBytes(size_t limit, size_t& bytes) const noexcept
+    {
+        const auto charge = graph->value.capacity() + 128;
+        if (!graph->measurable || charge > limit) return false;
+        bytes = charge; return true;
+    }
+    LLSD& operator[](const char*) { return *this; }
+    const LLSD& operator[](const char*) const { return *this; }
+    bool asBoolean() const { return success; }
+    std::string asString() const { return graph->value; }
+    LLSD& operator=(const std::string& value) { graph->value = value; return *this; }
+};
+static constexpr size_t LL_ADMISSION_BYTE_LIMIT = 32 * 1024 * 1024;
+namespace LLSDSerialize
+{
+    enum ELLSD_Serialize { LLSD_NOTATION };
+    static bool formatting_fails = false;
+    static void serialize(const LLSD& value, std::ostream& stream, ELLSD_Serialize)
+    { if (formatting_fails) stream.setstate(std::ios::badbit); else stream << value.graph->value; }
+}
+namespace LLSettingsType
+{
+    enum type_e { ST_SKY, ST_WATER, ST_DAYCYCLE };
+    static std::string getDefaultName(type_e) { return "Default"; }
+}
+class LLSettingsBase
+{
+public:
+    using ptr_t = std::shared_ptr<LLSettingsBase>;
+    static constexpr unsigned FLAG_NOTRANS = 1;
+    LLSD data; std::string name = "draft"; unsigned flags = 0; LLUUID asset;
+    virtual ~LLSettingsBase() = default;
+    LLSD& getSettings() { return data; }
+    const std::string& getName() const { return name; }
+    void setName(const std::string& value) { name = value; }
+    bool getFlag(unsigned value) const { return (flags & value) != 0; }
+    LLSettingsType::type_e type = LLSettingsType::ST_SKY;
+    LLSettingsType::type_e getSettingsTypeValue() const { return type; }
+    void setAssetId(LLUUID value) { asset = value; }
+};
+struct LLViewerRegion
+{
+    bool cap = true;
+    std::string getCapability(const char*) const { return cap ? "fixture-settings-cap" : ""; }
+};
+struct Agent
+{
+    LLViewerRegion region; bool connected = true;
+    const LLViewerRegion* getRegion() const { return connected ? &region : nullptr; }
+    LLUUID getID() const { return LLUUID{10}; }
+    LLUUID getSessionID() const { return LLUUID{11}; }
+} gAgent;
+struct LLEnvironment
+{
+    bool enabled = true;
+    static LLEnvironment& instance() { static LLEnvironment value; return value; }
+    bool isInventoryEnabled() const { return enabled; }
+};
+struct LLFloaterPerms { static unsigned getNextOwnerPerms(const char*) { return 7; } };
+static int notices = 0;
+struct LLNotificationsUtil
+{
+    static void add(const char*) { ++notices; }
+    static inline std::function<void(const LLSD&, const LLSD&)> dialog;
+    template<class F> static void add(const char*, const LLSD&, const LLSD&, F callback) { dialog = callback; ++notices; }
+    static S32 getSelectedOption(const LLSD&, const LLSD&) { return 0; }
+};
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_INFOS(tag) Log()
+#define LL_WARNS(...) Log()
+#define LL_ENDL 0
+struct LLInventoryCallback : LLRefCount { virtual void fire(const LLUUID&) = 0; };
+struct LLResourceUploadInfo
+{
+    using ptr_t = std::shared_ptr<LLResourceUploadInfo>;
+    size_t additional = 0;
+    virtual ~LLResourceUploadInfo() = default;
+    void setAdditionalRetainedBytes(size_t value) noexcept { additional = value; }
+    virtual bool retainedBytes(size_t limit, size_t& bytes) const noexcept = 0;
+};
+namespace LLAssetType { enum EType { AT_SETTINGS }; }
+struct LLBufferedAssetUploadInfo : LLResourceUploadInfo
+{
+    using finished_fn = std::function<void(LLUUID, LLUUID, LLUUID, LLSD)>;
+    LLUUID id, task;
+    std::string buffer;
+    finished_fn finished;
+    LLBufferedAssetUploadInfo(LLUUID item, LLAssetType::EType, std::string data, finished_fn callback, std::nullptr_t)
+        : id(item), buffer(data), finished(callback) {}
+    LLBufferedAssetUploadInfo(LLUUID object, LLUUID item, LLAssetType::EType, std::string data, finished_fn callback, std::nullptr_t)
+        : id(item), task(object), buffer(data), finished(callback) {}
+    bool retainedBytes(size_t limit, size_t& bytes) const noexcept override
+    {
+        const size_t own = buffer.capacity() + 512;
+        if (own > limit || additional > limit - own) return false;
+        bytes = own + additional; return true;
+    }
+};
+struct LLViewerAssetUpload
+{
+    static inline LLAdmission::Code code = LLAdmission::Code::Accepted;
+    static inline int attempts = 0, accepted = 0;
+    static inline bool deny_after_accept = false;
+    static inline LLResourceUploadInfo::ptr_t held;
+    static bool CheckAdmission(const LLAdmission& result) noexcept { if (!result.accepted()) ++notices; return result.accepted(); }
+    static LLAdmission EnqueueInventoryUpload(const std::string&, const LLResourceUploadInfo::ptr_t& info)
+    {
+        ++attempts;
+        if (code != LLAdmission::Code::Accepted) return LLAdmission::refused(code);
+        ++accepted; held = info;
+        if (deny_after_accept) fail_after = 0;
+        return LLAdmission::admitted();
+    }
+};
+static int creates = 0;
+static LLAdmission::Code create_code = LLAdmission::Code::Accepted;
+static size_t create_callback_bytes = 0;
+static bool legacy_throws_after_dispatch = false;
+static LLPointer<LLInventoryCallback> create_callback;
+@CREATEDECL@
+LLAdmission create_inventory_settings(const LLUUID&, const LLUUID&, const LLUUID&, const LLTransactionID&, const std::string&,
+    const std::string&, LLSettingsType::type_e, U32, const LLPointer<LLInventoryCallback>& callback, size_t retainedCallbackBytes)
+{
+    create_callback_bytes = retainedCallbackBytes;
+    if (retainedCallbackBytes > 16 * 1024 * 1024) return LLAdmission::refused(LLAdmission::Code::TooLarge);
+    if (create_code != LLAdmission::Code::Accepted) return LLAdmission::refused(create_code);
+    ++creates; create_callback = callback;
+    if (legacy_throws_after_dispatch) throw std::bad_alloc();
+    return LLAdmission::admitted();
+}
+@SETTINGSCLASS@
+@INVENTORYCALLBACK@
+@REFUSED@
+@METHODS@
+
+static void reset_boundaries()
+{
+    fail_after = -1; gInventory.items.clear(); create_callback = nullptr; LLViewerAssetUpload::held.reset();
+    metadata_code = LLAdmission::Code::Accepted; metadata_attempts = metadata_accepted = 0;
+    deny_after_metadata = publication_throws = false;
+    LLViewerAssetUpload::code = LLAdmission::Code::Accepted;
+    LLViewerAssetUpload::attempts = LLViewerAssetUpload::accepted = 0;
+    LLViewerAssetUpload::deny_after_accept = false;
+    creates = 0; legacy_throws_after_dispatch = false; create_code = LLAdmission::Code::Accepted;
+    gAgent.connected = gAgent.region.cap = LLEnvironment::instance().enabled = true;
+    LLSDSerialize::formatting_fails = false;
+}
+static LLPointer<LLViewerInventoryItem> item(int id)
+{
+    LLPointer<LLViewerInventoryItem> value = new LLViewerInventoryItem(); value->id = LLUUID{id};
+    gInventory.items[value->id] = value; return value;
+}
+static LLSettingsBase::ptr_t settings(LLSettingsType::type_e type = LLSettingsType::ST_SKY)
+{
+    auto value = std::make_shared<LLSettingsBase>(); value->type = type; return value;
+}
+// STANDALONE SETTINGS TESTS
+static void metadata_and_upload_refusal()
+{
+    for (auto type : {LLSettingsType::ST_SKY, LLSettingsType::ST_WATER, LLSettingsType::ST_DAYCYCLE})
+    {
+        reset_boundaries(); auto original = item(1); auto draft = settings(type);
+        auto state = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+        metadata_code = LLAdmission::Code::Busy;
+        const auto refusal = LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state);
+        assert(!refusal.accepted() && gInventory.getItem(original->id)->name == "old");
+        assert(metadata_accepted == 0 && LLViewerAssetUpload::attempts == 0 && !state->metadata);
+        metadata_code = LLAdmission::Code::Accepted; LLViewerAssetUpload::code = LLAdmission::Code::Busy;
+        const auto busy = LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state);
+        assert(!busy.accepted() && metadata_accepted == 1 && gInventory.getItem(original->id)->name == "draft");
+        LLViewerAssetUpload::code = LLAdmission::Code::Accepted;
+        assert(LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state).accepted());
+        assert(metadata_accepted == 1 && LLViewerAssetUpload::accepted == 1);
+        assert(!LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state).accepted());
+        assert(LLViewerAssetUpload::accepted == 1); // defensive no accepted-upload replay
+    }
+}
+static void post_admission_oom_and_charge()
+{
+    reset_boundaries(); auto original = item(1); auto draft = settings();
+    auto state = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+    publication_throws = true; deny_after_metadata = true;
+    const auto result = LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state);
+    fail_after = -1;
+    assert(!result.accepted() && state->metadata && metadata_accepted == 1);
+    assert(gInventory.getItem(original->id)->name == "old" && !LLViewerAssetUpload::accepted);
+    publication_throws = deny_after_metadata = false;
+    draft->data.graph->value.reserve(65536); draft->data.graph->value.resize(1);
+    LLViewerAssetUpload::deny_after_accept = true;
+    assert(LLSettingsVOBase::updateInventoryItem(draft, original->id, {}, true, state).accepted());
+    fail_after = -1;
+    assert(metadata_accepted == 1 && state->uploadAccepted);
+    assert(LLViewerAssetUpload::held->additional >= 65536);
+    // Source graph is reachable through the actual completion capture after source release.
+    std::weak_ptr<LLSettingsBase> graph = draft; draft.reset(); assert(!graph.expired());
+    LLViewerAssetUpload::held.reset(); assert(graph.expired());
+}
+static void creator_prefix()
+{
+    reset_boundaries(); auto draft = settings(); auto state = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+    draft->data.graph->value.reserve(65536); draft->data.graph->value.resize(1);
+    int confirmed = 0, refused = 0, complete = 0;
+    LLViewerAssetUpload::code = LLAdmission::Code::Busy;
+    const auto finished = [&](LLUUID, LLUUID, LLUUID, LLSD) { ++complete; };
+    const auto created = [&](const LLUUID& id) { assert(id.value == 55); ++confirmed; };
+    const auto reject = [&](const LLAdmission& status) { assert(!status.accepted()); ++refused; };
+    LLSettingsVOBase::createInventoryItem(draft, LLUUID{3}, "named", finished, state, created, reject);
+    assert(creates == 1 && !confirmed && !refused && !complete && state->createdItem.isNull());
+    assert(create_callback_bytes >= 65536);
+    auto created_item = item(55);
+    create_callback->fire(created_item->id);
+    assert(confirmed == 1 && refused == 1 && !complete && state->createdItem == created_item->id);
+    LLViewerAssetUpload::code = LLAdmission::Code::Accepted;
+    LLSettingsVOBase::createInventoryItem(draft, LLUUID{3}, "named", finished, state, created, reject);
+    assert(creates == 1 && LLViewerAssetUpload::accepted == 1 && metadata_accepted == 1);
+    auto upload = std::static_pointer_cast<LLBufferedAssetUploadInfo>(LLViewerAssetUpload::held);
+    upload->finished(created_item->id, LLUUID{99}, created_item->id, LLSD());
+    assert(complete == 1);
+    reset_boundaries(); legacy_throws_after_dispatch = true; confirmed = refused = complete = 0;
+    state = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+    LLSettingsVOBase::createInventoryItem(draft, LLUUID{3}, "named", finished, state, created, reject);
+    assert(creates == 1 && !confirmed && !refused && !complete && state->createdItem.isNull());
+    assert(create_callback_bytes >= 65536);
+}
+static void task_graph_and_fault_sweep()
+{
+    reset_boundaries(); auto draft = settings();
+    draft->data.graph->measurable = false;
+    assert(LLSettingsVOBase::updateInventoryItem(draft, LLUUID{4}, LLUUID{1}).code() == LLAdmission::Code::TooLarge);
+    assert(!LLViewerAssetUpload::attempts);
+    draft->data.graph->measurable = true;
+    LLSDSerialize::formatting_fails = true;
+    assert(!LLSettingsVOBase::updateInventoryItem(draft, LLUUID{4}, LLUUID{1}).accepted());
+    LLSDSerialize::formatting_fails = false;
+    draft->data.graph->value.reserve(65536);
+    assert(LLSettingsVOBase::updateInventoryItem(draft, LLUUID{4}, LLUUID{1}).accepted());
+    assert(LLViewerAssetUpload::held->additional >= 65536);
+    for (long fault = 0; fault != 18; ++fault)
+    {
+        reset_boundaries(); auto original = item(1); auto source = settings();
+        auto state = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+        fail_after = fault;
+        const auto result = LLSettingsVOBase::updateInventoryItem(source, original->id, {}, true, state);
+        fail_after = -1;
+        if (!result.accepted()) assert(!LLViewerAssetUpload::accepted);
+        if (!metadata_accepted) assert(gInventory.getItem(original->id)->name == "old");
+    }
+}
+int main()
+{
+    metadata_and_upload_refusal(); post_admission_oom_and_charge(); creator_prefix(); task_graph_and_fault_sweep();
+    std::cout << "PASS environment settings actual producers: graph capacity, typed refusal, confirmed create and metadata prefixes, post-admission OOM, agent/task and18 fail-after positions\n";
+}

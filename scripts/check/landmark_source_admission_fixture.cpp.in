@@ -1,0 +1,98 @@
+#include <algorithm>
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <stdexcept>
+#include <utility>
+#include <cstddef>
+struct LLUUID {
+ int value=0; LLUUID(int v=0):value(v){} static const LLUUID null;
+ bool isNull()const{return !value;} bool notNull()const{return value;}
+ bool operator==(LLUUID b)const{return value==b.value;} bool operator!=(LLUUID b)const{return !(*this==b);}
+}; const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T> struct LLPointer {
+ T* p=nullptr; LLPointer()=default; LLPointer(T* v):p(v){} ~LLPointer(){}
+ T* operator->()const{return p;} operator T*()const{return p;}
+};
+struct LLInventoryItem {
+ LLUUID id{1},parent{2}; std::string name="old",description="old notes";
+ const LLUUID& getUUID()const{return id;} const LLUUID& getParentUUID()const{return parent;}
+ const std::string& getName()const{return name;} const std::string& getDescription()const{return description;}
+};
+int dispatched=0,accounted=0,published=0,notified=0,modelFault=0,wireFault=0,notices=0,requests=0,completed=0;
+std::vector<int> order;
+struct LLViewerInventoryItem:LLInventoryItem {
+ explicit LLViewerInventoryItem(const LLInventoryItem* i):LLInventoryItem(*i){}
+ void rename(const std::string& n){name=n;} void setDescription(const std::string& d){description=d;}
+ void setParent(LLUUID v){parent=v;}
+ void updateParentOnServer(bool){order.push_back(1);++dispatched;if(wireFault)throw std::bad_alloc();}
+};
+struct LLInventoryCallback{virtual ~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLBoostFuncInventoryCallback:LLInventoryCallback {
+ std::function<void(const LLUUID&)> fn;
+ explicit LLBoostFuncInventoryCallback(std::function<void(const LLUUID&)> f):fn(std::move(f)){}
+ void fire(const LLUUID& id)override{fn(id);}
+};
+struct LLInventoryModel {
+ struct LLCategoryUpdate{LLCategoryUpdate(LLUUID,int){}};
+ using update_list_t=std::vector<LLCategoryUpdate>;
+ LLInventoryItem original; bool category=true;
+ LLInventoryItem* getItem(LLUUID id){return id==original.id?&original:nullptr;}
+ bool getCategory(LLUUID){return category;}
+ template<class T> void accountForUpdate(const T&){order.push_back(2);++accounted;if(modelFault==1){modelFault=0;throw std::bad_alloc();}}
+ void updateItem(LLViewerInventoryItem* item){++published;if(modelFault==2){modelFault=0;throw std::bad_alloc();} original=*item;}
+ void notifyObservers(){++notified;if(modelFault==3){modelFault=0;throw std::bad_alloc();}}
+}gInventory;
+struct Agent{bool available=true;bool getRegion(){return available;}}gAgent;
+bool gDisconnected=false;int message=1;int* gMessageSystem=&message;
+struct LLSD{std::string value;std::string& operator[](const char*){return value;}};
+namespace LLNotificationsUtil{void add(const char*,const LLSD&){++notices;}}
+bool inventory_operation_admitted(const LLAdmission& a){if(!a.accepted())++notices;return a.accepted();}
+LLAdmission::Code nextCode=LLAdmission::Code::Accepted;
+bool synchronous=false;
+std::vector<LLInventoryCallback*> callbacks;
+LLAdmission update_inventory_item(LLViewerInventoryItem* item,LLPointer<LLInventoryCallback> cb){
+ ++requests;if(nextCode!=LLAdmission::Code::Accepted)return LLAdmission::refused(nextCode);
+ callbacks.push_back(cb.p);if(synchronous)cb->fire(item->getUUID());return LLAdmission::admitted();
+}
+struct LLLandmarkActions{
+@RECEIPT@
+ static bool saveLandmark(const LLInventoryItem*,const std::string&,const std::string&,const LLUUID&,EditReceipt::ptr_t&,std::function<void()> = {});
+};
+struct LLUpdateLandmarkParent{
+ LLPointer<LLViewerInventoryItem> mItem;LLUUID mNewParentId;
+ LLUpdateLandmarkParent(LLPointer<LLViewerInventoryItem> i,LLUUID p):mItem(i),mNewParentId(p){}
+ void fire(const LLUUID&);
+};
+@MOVE@
+@FINISH@
+@SAVE@
+void reset(){gInventory.original=LLInventoryItem{};gInventory.category=true;gAgent.available=true;gDisconnected=false;
+ dispatched=accounted=published=notified=modelFault=wireFault=notices=requests=completed=0;
+ order.clear();callbacks.clear();synchronous=false;nextCode=LLAdmission::Code::Accepted;}
+using Receipt=LLLandmarkActions::EditReceipt::ptr_t;
+bool save(Receipt& r,const std::string& name="new",LLUUID parent=LLUUID(2)){
+ return LLLandmarkActions::saveLandmark(&gInventory.original,name,"notes",parent,r,[]{++completed;});}
+int main(){
+ for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::AllocationDeferred,LLAdmission::Code::Closed,LLAdmission::Code::TooLarge,LLAdmission::Code::Unavailable,LLAdmission::Code::Unsupported}){
+  reset();Receipt r;nextCode=code;assert(!save(r));assert(!r);assert(requests==1&&notices==1);
+  assert(accounted==0&&published==0&&notified==0&&completed==0&&dispatched==0&&gInventory.original.name=="old");
+ }
+ for(int fault=1;fault<=3;++fault){reset();Receipt r;modelFault=fault;assert(!save(r));assert(r&&r->admitted);assert(requests==1&&completed==0);
+  assert(save(r));assert(requests==1&&completed==1);callbacks.front()->fire(1);assert(completed==1);
+ }
+ reset();Receipt r;assert(!save(r,"new",3));assert(requests==1&&dispatched==0&&completed==0);
+ assert(!save(r,"newer",3));assert(requests==1);callbacks.front()->fire(1);
+ assert(dispatched==1&&completed==1);auto wire=std::find(order.begin(),order.end(),1);assert(wire!=order.end()&&wire+1!=order.end()&&*(wire+1)==2);
+ assert(save(r,"new",3));assert(requests==1&&dispatched==1);
+ assert(save(r,"new",4));assert(requests==1&&dispatched==2); // distinct explicit move, same metadata
+ reset();r.reset();synchronous=true;assert(save(r,"new",3));assert(dispatched==1&&requests==1&&completed==1);
+ reset();r.reset();assert(!save(r,"new",3));wireFault=1;callbacks.front()->fire(1);assert(r->moveUncertain&&dispatched==1&&completed==0);
+ assert(!save(r,"new",3));assert(dispatched==1&&requests==1);
+ reset();r.reset();gAgent.available=false;assert(!save(r,"old",3));assert(requests==1); // description differs, waits ACK
+ callbacks.front()->fire(1);assert(dispatched==0);gAgent.available=true;assert(save(r,"old",3));assert(dispatched==1&&requests==1);
+ reset();r.reset();assert(!save(r,std::string(4096,'n')));assert(!r&&requests==0&&published==0);
+}

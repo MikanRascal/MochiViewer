@@ -1,0 +1,103 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using S32=int;using S64=long long;using U32=unsigned;using F32=float;using F64=double;
+struct LLUUID{int n=0;static const LLUUID null;bool notNull()const{return n!=0;}bool isNull()const{return n==0;}};const LLUUID LLUUID::null{};using LLTransactionID=LLUUID;using LLAssetID=LLUUID;
+struct LLColor4{};struct LLColor3{};
+template<class T>T llmax(T a,T b){return std::max(a,b);}
+@ADMISSION@
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;
+@HEADER@
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;bool deferred=false;size_t extra=0;U32 batch=0;
+    virtual ~LLResourceUploadInfo()=default;bool admissionDeferred()const{return deferred;}LLAdmission::Code deferredCode()const{return LLAdmission::Code::Busy;}
+    void setBatchId(U32 value){batch=value;}void setCountsAsBatchItem(bool){}void setAdditionalRetainedBytes(size_t value){extra=value;}
+};
+namespace LLFolderType{enum EType{FT_NONE};}namespace LLInventoryType{enum EType{IT_NONE};}
+struct LLNewFileResourceUploadInfo:LLResourceUploadInfo{template<class...Args>LLNewFileResourceUploadInfo(Args&&...){}void setBulkImageLimit(int,int){}};
+struct LLFloaterPerms{static unsigned getNextOwnerPerms(const char*){return 0;}static unsigned getGroupPerms(const char*){return 0;}static unsigned getEveryonePerms(const char*){return 0;}};
+struct LLUploadTracker
+{
+    static inline unsigned begins=0,cancelledCount=0;static inline bool cancel=false;
+    static LLUploadTracker& instance(){static LLUploadTracker t;return t;}
+    U32 begin(const char*,S32,S32,bool){return ++begins;}
+    bool isCancelled(U32)const{return cancel;}void cancelled(U32,S32 n=1){cancelledCount+=n;}
+};
+struct LLUploadQueue
+{
+    struct Job{std::string mName;size_t mRetainedBytes=0;std::function<LLAdmission(std::function<void()>)>mAfter;};
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static Job retained;
+    static LLUploadQueue& instance(){static LLUploadQueue q;return q;}
+    LLAdmission submit(const Job&job){assert(job.mRetainedBytes>0&&job.mRetainedBytes<=LL_ADMISSION_BYTE_LIMIT);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);retained=job;return LLAdmission::admitted();}
+};
+LLUploadQueue::Job LLUploadQueue::retained{};
+struct Agent{std::string getRegionCapability(const char*)const{return "https://fake.invalid/FAKE";}}gAgent;
+struct LLMaterialEditor{static bool capabilitiesAvailable(){return true;}};
+struct LLAgentBenefitsMgr{static LLAgentBenefitsMgr& current(){static LLAgentBenefitsMgr b;return b;}S32 getTextureUploadCost(S32,S32)const{return 1;}};
+struct LLMaterialTextureUploadInfo:LLResourceUploadInfo
+{
+    std::function<void(const LLUUID&)>done;std::function<void(const std::string&,bool)>failed;
+    LLMaterialTextureUploadInfo(LLUUID,const std::string&,S32,LLUUID,std::function<void(const LLUUID&)> d,std::function<void(const std::string&,bool)>f):done(std::move(d)),failed(std::move(f)){}
+};
+struct LLViewerAssetUpload
+{
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline unsigned calls=0;static inline LLResourceUploadInfo::ptr_t pending;
+    static LLAdmission EnqueueUploadCoproc(const std::string&,const LLResourceUploadInfo::ptr_t&info){++calls;pending=info;if(code==LLAdmission::Code::Accepted){info->deferred=false;return LLAdmission::admitted();}return LLAdmission::refused(code);}
+};
+struct MaterialFileJob:std::enable_shared_from_this<MaterialFileJob>
+{
+@MATSTRUCTS@
+    std::vector<Mat>mMats;std::string mLoadError;U32 mBatch=0;LLUUID mDest;std::function<void()>mRelease;size_t mNext=0,mDeclaredBytes=8192;S32 mOpen=0;
+    unsigned creates=0;bool allowCreate=false;
+    static inline LLAdmission::Code submitCode=LLAdmission::Code::Busy;static inline unsigned submissions=0;
+    static LLAdmission submit(const std::string&,const std::vector<LLBulkUpload::MaterialScan>&,const std::vector<S32>&,LLUUID,U32){++submissions;return submitCode==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(submitCode);}
+    void removeCached(const Mat&){}void failMaterial(const Mat&,const std::string&,bool){}
+    LLAdmission createMaterial(size_t mi){if(!allowCreate)return LLAdmission::refused(LLAdmission::Code::Busy);if(!mMats[mi].mCreateAdmitted){mMats[mi].mCreateAdmitted=true;++creates;}return LLAdmission::admitted();}
+@MATMETHODS@
+};
+namespace LLBulkUpload{Quote quote(const FileScan&scan,bool){return {1,scan.mKind==KIND_MATERIAL?S32(scan.mMaterials.size()):1,false};}S32 materialCost(const MaterialScan&){return 1;}}
+static unsigned childCalls=0,failSync=0;static LLAdmission::Code childCode=LLAdmission::Code::Busy;static LLResourceUploadInfo::ptr_t childInfo;
+static LLAdmission upload_new_resource(const LLResourceUploadInfo::ptr_t&info){++childCalls;childInfo=info;if(childCode==LLAdmission::Code::Accepted){++failSync;return LLAdmission::admitted();}return LLAdmission::refused(childCode);}
+static void texture_limit(bool,S32&w,S32&h){w=h=1024;}
+@ROOT@
+@START@
+int main()
+{
+    std::vector<std::shared_ptr<LLBulkUpload::FileScan>> scans;
+    for(unsigned n=0;n<10;++n){auto scan=std::make_shared<LLBulkUpload::FileScan>();scan->mFile="fake-owned-file";scan->mName="fake";scan->mKind=LLBulkUpload::KIND_TEXTURE;scans.push_back(scan);}
+    U32 batch=99;assert(!LLBulkUpload::start(scans,false,{},&batch).accepted()&&batch==0&&LLUploadTracker::begins==0&&childCalls==0&&scans[0]);
+    LLUploadQueue::code=LLAdmission::Code::Accepted;assert(LLBulkUpload::start(scans,false,{},&batch).accepted()&&batch&&childCalls==0);
+    unsigned releases=0;const std::function<void()>release=[&]{++releases;};auto step=LLUploadQueue::retained.mAfter;
+    assert(!step(release).accepted()&&childCalls==1&&releases==0);auto pending=childInfo;
+    assert(!step(release).accepted()&&childInfo==pending);childCode=LLAdmission::Code::Accepted;
+    const auto before=childCalls;assert(!step(release).accepted()&&childCalls==before+8&&failSync==8&&releases==0);
+    assert(step(release).accepted()&&failSync==10&&releases==1);assert(scans[0]); // external source not mutated by admission
+    // New root cancellation resolves only its unsent suffix; accepted children
+    // remain owned by their own queue and cannot be re-submitted.
+    assert(LLBulkUpload::start(scans,false,{}).accepted());step=LLUploadQueue::retained.mAfter;childCode=LLAdmission::Code::Busy;(void)step(release);
+    const auto childBefore=childCalls;LLUploadTracker::cancel=true;assert(step(release).accepted()&&childCalls==childBefore&&LLUploadTracker::cancelledCount==10);LLUploadTracker::cancel=false;
+    std::vector<std::shared_ptr<LLBulkUpload::FileScan>> many(257,scans[0]);assert(LLBulkUpload::start(many,false,{}).code()==LLAdmission::Code::TooLarge);
+    auto large=std::make_shared<LLBulkUpload::FileScan>(*scans[0]);large->mName.reserve(LL_ADMISSION_BYTE_LIMIT);assert(LLBulkUpload::start({large},false,{}).code()==LLAdmission::Code::TooLarge);
+    // Exact texture driver retains infos/masks on local refusal and advances
+    // the material cursor only once its create-source has been admitted.
+    auto job=std::make_shared<MaterialFileJob>();job->mMats.resize(1);auto&mat=job->mMats[0];mat.mQuoted=2;mat.mTex[0].mHas=mat.mTex[1].mHas=true;
+    const auto first=LLViewerAssetUpload::calls;assert(!job->after(release).accepted()&&job->mNext==0&&mat.mPending==2&&LLViewerAssetUpload::calls==first+1);
+    auto texture=LLViewerAssetUpload::pending;assert(!job->after(release).accepted()&&LLViewerAssetUpload::pending==texture);
+    LLViewerAssetUpload::code=LLAdmission::Code::Accepted;(void)job->after(release);assert(mat.mSubmittedMask==3&&mat.mPending==2);
+    auto info0=mat.mInfos[0],info1=mat.mInfos[1];info1->deferred=true;(void)job->after(release);assert(!(mat.mSubmittedMask&2));(void)job->after(release);assert(mat.mSubmittedMask==3&&mat.mInfos[1]==info1);
+    auto t0=std::dynamic_pointer_cast<LLMaterialTextureUploadInfo>(info0),t1=std::dynamic_pointer_cast<LLMaterialTextureUploadInfo>(info1);
+    t0->done({1});t0->done({1});t1->done({2});assert(mat.mPending==0&&mat.mUploaded==2);
+    const auto texCalls=LLViewerAssetUpload::calls;assert(!job->after(release).accepted()&&job->mNext==0&&job->creates==0);
+    job->allowCreate=true;(void)job->after(release);(void)job->after(release);assert(job->mNext==1&&job->creates==1&&LLViewerAssetUpload::calls==texCalls);
+    job->materialFinished();assert(releases==3); // one root complete, one root cancel, one material callback
+    std::cout<<"actual bulk source/cursor/child masks/count/bytes/cancel cases passed\n";
+}

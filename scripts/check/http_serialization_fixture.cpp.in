@@ -1,0 +1,107 @@
+@STREAM_HEADER@
+@STREAM_SOURCE@
+namespace serializer
+{
+enum Mode { Good, Short, Allocation, Capacity, Zero };
+static Mode mode = Good;
+static unsigned calls = 0;
+static std::string payload;
+}
+// The format library is an inert boundary. It exercises real stream behavior,
+// including a one-shot allocation short write, rather than faking admission.
+struct LLSDSerialize
+{
+    static S32 toXML(const LLSD&, std::ostream& stream)
+    {
+        ++serializer::calls;
+        stream.write("prefix", 6);
+        if (serializer::mode == serializer::Allocation) throw std::bad_alloc();
+        if (serializer::mode == serializer::Zero) return 0;
+        LLCore::HttpByteCredit blocker;
+        if (serializer::mode == serializer::Capacity)
+            assert(blocker.grow(LLCore::HttpByteCredit::DATA_BYTES - LLCore::HttpByteCredit::used()));
+        if (serializer::mode == serializer::Short) allocationsUntilFailure = 0;
+        stream.write(serializer::payload.data(), serializer::payload.size());
+        allocationsUntilFailure = -1;
+        return 1;
+    }
+};
+namespace LLCoreHttpUtil
+{
+using namespace LLCore;
+@METHODS@
+}
+static LLCore::HttpHandle serialize(unsigned verb, LLCore::HttpRequest& request, const LLSD& body,
+                                     const LLCore::HttpHandler::ptr_t& callback)
+{
+    static const std::string url = "https://invalid.example/fixture";
+    switch (verb)
+    {
+    case 0: return LLCoreHttpUtil::requestPostWithLLSD(&request, 0, url, body, {}, {}, callback);
+    case 1: return LLCoreHttpUtil::requestPutWithLLSD(&request, 0, url, body, {}, {}, callback);
+    case 2: return LLCoreHttpUtil::requestPatchWithLLSD(&request, 0, url, body, {}, {}, callback);
+    }
+    std::abort();
+}
+int main()
+{
+    using namespace LLCore;
+    serializer::payload.assign(2 * BufferArray::BLOCK_ALLOC_SIZE, 'x');
+    HttpRequestQueue::init();
+    for (unsigned verb = 0; verb < 3; ++verb)
+    {
+        for (auto mode : {serializer::Short, serializer::Allocation, serializer::Capacity, serializer::Zero})
+        {
+            std::fprintf(stderr, "case: partial serialization must never submit (verb %u, mode %d)\n", verb, int(mode));
+            HttpRequest request;
+            LLSD original;
+            auto callback = std::make_shared<Receipt>();
+            HttpHandler::ptr_t handler = callback;
+            const auto owners = callback.use_count();
+            serializer::mode = mode;
+            const auto handle = serialize(verb, request, original, handler);
+            allocationsUntilFailure = -1;
+            assert(!handle && !request.mRequestQueue->fetchOp(false));
+            const auto code = request.getStatus().getStatus();
+            assert(code == (mode == serializer::Capacity ? HE_QUEUE_FULL : mode == serializer::Zero ? HE_INVALID_ARG : HE_BAD_ALLOC));
+            assert(!callback->calls && callback.use_count() == owners && HttpByteCredit::used() == 0);
+        }
+        serializer::mode = serializer::Good;
+        for (unsigned fault = 0; fault < 18; ++fault)
+        {
+            HttpRequest request;
+            LLSD original;
+            auto callback = std::make_shared<Receipt>();
+            HttpHandler::ptr_t handler = callback;
+            allocationsUntilFailure = fault;
+            const auto handle = serialize(verb, request, original, handler);
+            allocationsUntilFailure = -1;
+            if (handle)
+            {
+                auto queued = std::dynamic_pointer_cast<HttpOpRequest>(request.mRequestQueue->fetchOp(false));
+                assert(queued && queued->mReqBody && queued->mReqBody->size() == 6 + serializer::payload.size());
+                queued->cancel();
+                assert(request.update(0) && callback->calls == 1);
+                queued.reset();
+            }
+            else
+            {
+                assert(!request.mRequestQueue->fetchOp(false) && !callback->calls);
+            }
+            assert(HttpByteCredit::used() == 0);
+        }
+        {
+            HttpRequest request;
+            LLSD original;
+            auto callback = std::make_shared<Receipt>();
+            HttpByteCredit occupied;
+            assert(occupied.grow(HttpByteCredit::DATA_BYTES));
+            const auto calls = serializer::calls;
+            assert(!serialize(verb, request, original, callback));
+            assert(request.getStatus().getStatus() == HE_QUEUE_FULL && serializer::calls == calls && !callback->calls);
+        }
+        assert(HttpByteCredit::used() == 0);
+    }
+    HttpRequestQueue::term();
+    std::puts("actual whole-body-or-refusal LLSD bridges: PASS partial/OOM/capacity/format fault rollback, original callbacks and complete-body recovery");
+}

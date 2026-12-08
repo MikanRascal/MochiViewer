@@ -1,0 +1,179 @@
+// Boundaries: fake model/cache/avatar/UI/clock and typed native admissions;
+// all source/API/receipt/cleanup bodies and their field layout are production.
+#include <array>
+#include <list>
+#include <set>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+#include <utility>
+using U32=unsigned;
+static int allocationFault=-1;
+void*operator new(std::size_t n){if(allocationFault==0){allocationFault=-1;throw std::bad_alloc();}if(allocationFault>0)--allocationFault;if(auto*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,std::size_t)noexcept{std::free(p);}
+struct LLUUID{unsigned value=0;static const LLUUID null;bool isNull()const{return !value;}bool notNull()const{return value;}void setNull(){value=0;}void generate(){static unsigned n=1000;value=++n;}bool operator==(LLUUID o)const{return value==o.value;}bool operator!=(LLUUID o)const{return value!=o.value;}bool operator<(LLUUID o)const{return value<o.value;}};
+std::ostream&operator<<(std::ostream&out,LLUUID id){return out<<id.value;}
+const LLUUID LLUUID::null{};using uuid_vec_t=std::vector<LLUUID>;
+@ADMISSION@
+static double clockSeconds=0;
+struct LLFrameTimer{double expiry=0;void setTimerExpirySec(float delay){expiry=clockSeconds+delay;}bool hasExpired()const{return clockSeconds>=expiry;}};
+using LLTimer=LLFrameTimer;
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}template<class U>LLPointer(const LLPointer<U>&p):std::shared_ptr<T>(p){}LLPointer&operator=(T*p){this->reset(p);return*this;}operator T*()const{return this->get();}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLSD{std::map<std::string,LLSD> fields;std::string text;LLUUID uuid;int integer=0;LLSD&operator[](const std::string&k){return fields[k];}const LLSD&operator[](const std::string&k)const{static const LLSD empty;auto i=fields.find(k);return i==fields.end()?empty:i->second;}LLSD&operator=(const char*s){text=s;return*this;}LLSD&operator=(LLUUID id){uuid=id;return*this;}LLUUID asUUID()const{return uuid;}};
+namespace LLWearableType{enum EType{WT_INVALID=-1,WT_SHAPE,WT_SKIN,WT_HAIR,WT_EYES,WT_SHIRT,WT_PANTS,WT_SHOES,WT_SOCKS,WT_JACKET,WT_GLOVES,WT_UNDERSHIRT,WT_UNDERPANTS,WT_SKIRT,WT_UNIVERSAL,WT_COUNT};}
+namespace LLAssetType{enum EType{AT_NONE,AT_CLOTHING};}
+namespace LLFolderType{enum{FT_LOST_AND_FOUND=9};int assetTypeToFolderType(LLAssetType::EType){return 4;}}
+struct LLFloaterPerms{static unsigned getNextOwnerPerms(const char*){return 7;}static unsigned getEveryonePerms(const char*){return 0;}static unsigned getGroupPerms(const char*){return 0;}};
+struct LLPermissions{bool allowModifyBy(LLUUID)const{return true;}LLUUID getOwner()const{return{1};}unsigned getMaskNextOwner()const{return 3;}void setMaskNext(unsigned){}void setMaskEveryone(unsigned){}void setMaskGroup(unsigned){}};
+static unsigned modelChanges=0,avatarChanges=0,oldReverts=0,assetCreates=0,editRequests=0,notices=0;
+struct LLViewerWearable{LLUUID asset{51},item{10},transaction{52};std::string name="wearable",description="source-description";LLWearableType::EType getType()const{return LLWearableType::WT_SHIRT;}LLUUID getAssetID()const{return asset;}LLUUID getItemID()const{return item;}LLUUID getTransactionID()const{return transaction;}void setItemID(LLUUID id){item=id;}std::string getName()const{return name;}std::string getDescription()const{return description;}LLAssetType::EType getAssetType()const{return LLAssetType::AT_CLOTHING;}bool isDirty()const{return true;}bool isOldVersion()const{return false;}LLPermissions getPermissions()const{return{};}void revertValuesWithoutUpdate(){++oldReverts;}};
+struct LLViewerInventoryItem{LLUUID id{10},parent{4},asset{51},transaction,linked;std::string name="item",description="desc";LLPermissions perms;
+    LLViewerInventoryItem()=default;LLViewerInventoryItem(const LLViewerInventoryItem*p):LLViewerInventoryItem(*p){}
+    bool isFinished()const{return true;}LLUUID getUUID()const{return id;}LLUUID getParentUUID()const{return parent;}LLUUID getLinkedUUID()const{return linked;}LLPermissions getPermissions()const{return perms;}const std::string&getName()const{return name;}const std::string&getActualDescription()const{return description;}
+    void rename(const std::string&n){name=n;}void setDescription(const std::string&d){description=d;}void setPermissions(LLPermissions p){perms=p;}void setAssetUUID(LLUUID a){asset=a;}void setTransactionID(LLUUID t){transaction=t;}LLAdmission updateServer(bool)const;
+};
+struct LLInventoryModel{using cat_array_t=std::vector<int>;using item_array_t=std::vector<LLPointer<LLViewerInventoryItem>>;};
+struct Model{std::map<LLUUID,LLPointer<LLViewerInventoryItem>> items;LLInventoryModel::cat_array_t cats;LLInventoryModel::item_array_t links;bool failModel=false;
+    LLViewerInventoryItem*getItem(LLUUID id){auto i=items.find(id);return i==items.end()?nullptr:i->second.get();}LLUUID findCategoryUUIDForType(int n){return{unsigned(n)};}void getDirectDescendentsOf(LLUUID,LLInventoryModel::cat_array_t*&c,LLInventoryModel::item_array_t*&i){c=&cats;i=&links;}
+    void updateItem(LLViewerInventoryItem*p,int=0){if(failModel){failModel=false;throw std::bad_alloc();}++modelChanges;items[p->id]=new LLViewerInventoryItem(p);}void notifyObservers(){}
+    void add(unsigned n,unsigned link=0){auto p=LLPointer<LLViewerInventoryItem>(new LLViewerInventoryItem);p->id={n};p->linked={link};items[{n}]=p;if(link)links.push_back(p);}
+}gInventory;
+struct Region{bool bakesOnMeshEnabled(){return true;}};
+struct Agent{LLUUID getID(){return{1};}LLUUID getSessionID(){return{2};}Region*getRegion(){static Region r;return&r;}}gAgent;
+static bool gDisconnected=false,exiting=false;bool isAgentAvatarValid(){return true;}struct LLApp{static bool isExiting(){return exiting;}};struct Avatar{LLPointer<LLInventoryCallback>mEndCustomizeCallback;void wearableUpdated(LLWearableType::EType){++avatarChanges;}} avatar;static Avatar*gAgentAvatarp=&avatar;
+struct LLWearableList{std::vector<std::unique_ptr<LLViewerWearable>>cache;static LLWearableList&instance(){static LLWearableList w;return w;}LLViewerWearable*createNewWearable(LLWearableType::EType,Avatar*){++assetCreates;cache.emplace_back(new LLViewerWearable);cache.back()->asset={100+assetCreates};return cache.back().get();}LLViewerWearable*createCopy(const LLViewerWearable*w,const std::string&name){auto*p=createNewWearable(LLWearableType::WT_SHIRT,nullptr);p->name=name;p->description=w->description;return p;}};
+struct Backend{using Code=LLAdmission::Code;Code copy=Code::Busy,create=Code::Busy,update=Code::Busy,link=Code::Busy,remove=Code::Busy,wear=Code::Busy;unsigned copies=0,creates=0,updates=0,links=0,removes=0,wears=0;std::vector<LLPointer<LLInventoryCallback>>callbacks;std::vector<std::string> sentNames;
+    LLAdmission send(Code status,unsigned&count,LLPointer<LLInventoryCallback>cb={}){if(status==Code::Accepted){++count;if(cb)callbacks.push_back(cb);return LLAdmission::admitted();}return LLAdmission::refused(status);}
+}backend;
+LLAdmission LLViewerInventoryItem::updateServer(bool)const{return backend.send(backend.update,backend.updates);}
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&name,LLPointer<LLInventoryCallback>cb){if(backend.copy==LLAdmission::Code::Accepted)backend.sentNames.push_back(name);return backend.send(backend.copy,backend.copies,cb);}
+LLAdmission create_inventory_wearable(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&name,const std::string&,LLAssetType::EType,LLWearableType::EType,unsigned,LLPointer<LLInventoryCallback>cb,size_t=0){if(backend.create==LLAdmission::Code::Accepted)backend.sentNames.push_back(name);return backend.send(backend.create,backend.creates,cb);}
+LLAdmission update_inventory_item(LLViewerInventoryItem*,LLPointer<LLInventoryCallback>cb){return backend.send(backend.update,backend.updates,cb);}
+LLAdmission link_inventory_object(LLUUID,LLPointer<LLViewerInventoryItem>,LLPointer<LLInventoryCallback>cb){return backend.send(backend.link,backend.links,cb);}
+LLAdmission remove_inventory_item(LLUUID,LLPointer<LLInventoryCallback>cb){return backend.send(backend.remove,backend.removes,cb);}
+bool inventory_operation_admitted(const LLAdmission&a){if(!a.accepted())++notices;return a.accepted();}
+class LLWearableHoldingPattern;
+static LLUUID gAgentID{1};
+struct LLAppearanceMgr{LLPointer<LLViewerInventoryItem>preparedSnapshot;LLPointer<LLInventoryCallback>preparedCallback;LLAdmission::Code preparedStatus=LLAdmission::Code::Busy;unsigned preparedAdmissions=0;
+LLAdmission tryUpdateWearableAsset(const LLPointer<LLViewerInventoryItem>&snapshot,const LLPointer<LLInventoryCallback>&callback){if(preparedStatus!=LLAdmission::Code::Accepted)return LLAdmission::refused(preparedStatus);++preparedAdmissions;preparedSnapshot=snapshot;preparedCallback=callback;return LLAdmission::admitted();}void updateAgentWearables(LLWearableHoldingPattern*){++avatarChanges;}
+static LLAppearanceMgr&instance(){static LLAppearanceMgr m;return m;}LLUUID getCOF(){return{3};}LLAdmission tryWearItemOnAvatar(LLUUID,bool){return backend.send(backend.wear,backend.wears);}LLAdmission tryWearItemsOnAvatar(const uuid_vec_t&,bool,bool){return backend.send(backend.wear,backend.wears);}LLAdmission tryAddCOFItemLink(LLUUID,const LLPointer<LLInventoryCallback>&cb){return backend.send(backend.link,backend.links,cb);}void updateAppearanceFromCOF(){++avatarChanges;}};
+struct Prompt{LLUUID id;LLUUID getID(){return id;}};
+struct LLNotificationsUtil{static int getSelectedOption(const LLSD&,const LLSD&r){return r.integer;}static std::shared_ptr<Prompt>add(const char*,const LLSD&,const LLSD& = LLSD(),bool(*)(const LLSD&,const LLSD&) = nullptr){++notices;auto p=std::make_shared<Prompt>();p->id.generate();return p;}};
+constexpr size_t DB_INV_ITEM_NAME_STR_LEN=63;
+class LLAgentWearables{public:
+@API@
+@FIELDS@
+public:
+    LLViewerWearable old;
+    LLViewerWearable*active=&old;
+    LLViewerWearable*getViewerWearable(LLWearableType::EType,U32){return active;}
+    LLUUID getWearableItemID(LLWearableType::EType,U32){return active->item;}
+    bool isWearableCopyable(LLWearableType::EType,U32){return true;}
+    void setWearable(LLWearableType::EType,U32,LLViewerWearable*w){++avatarChanges;active=w;}
+    static void editWearable(LLUUID){++editRequests;}void requestEditingWearable(LLUUID){++editRequests;}
+    void cleanup();void serviceInventoryAdmissions();void createStandardWearables();void saveWearable(LLWearableType::EType,U32,std::string);void saveWearableAs(LLWearableType::EType,U32,const std::string&,const std::string&,bool);
+};
+LLAgentWearables gAgentWearables;
+@STATES@
+@METHODS@
+#define LL_DEBUGS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define llassert(expr) assert(expr)
+static const char*self_av_string(){return "fixture";}
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL std::endl
+struct LLBoostFuncInventoryCallback:LLInventoryCallback{std::function<void(const LLUUID&)>fn;explicit LLBoostFuncInventoryCallback(std::function<void(const LLUUID&)>f):fn(std::move(f)){}void fire(const LLUUID&id)override{fn(id);}};
+@FOUND@
+class LLWearableHoldingPattern{public:
+    using found_list_t=std::list<LLFoundData>;found_list_t mFoundList;size_t mPreparedAssetCount=0;
+    unsigned mResolved=0;bool mFired=false,mIsAllComplete=false;std::set<LLViewerWearable*>mLateArrivals;
+    found_list_t&getFoundList(){return mFoundList;}int index(){return 1;}void handleLateArrivals(){}
+    void onWearableAssetFetch(LLViewerWearable*);
+    LLAdmission prepareDuplicateAsset(LLFoundData&,LLViewerWearable*);
+    LLAdmission pauseDuplicateAsset(LLFoundData&,const LLAdmission&);
+    void commitDuplicateAsset(const LLUUID&,const LLUUID&,LLViewerWearable*);
+
+@RECOVERY_FIELDS@
+    bool mostRecent=true;std::set<int>mTypesToRecover,mTypesToLink;
+    LLWearableHoldingPattern(){sRecoveryOwner=this;}~LLWearableHoldingPattern(){mRecoveryLife.reset();if(sRecoveryOwner==this)sRecoveryOwner=nullptr;}
+    bool isMostRecent(){return mostRecent;}std::weak_ptr<void>recoveryLifetime(){return mRecoveryLife;}
+    void eraseTypeToRecover(LLWearableType::EType type){mTypesToRecover.erase(type);}
+    void recoverMissingWearable(LLWearableType::EType);static void serviceRecoveries();void serviceRecoverySources();void queueRecoveredLink(LLWearableType::EType,LLViewerWearable*,const LLUUID&);
+};
+LLWearableHoldingPattern*LLWearableHoldingPattern::sRecoveryOwner=nullptr;
+static unsigned recoveredLinks=0;
+void recovered_item_link_cb(const LLUUID&,LLWearableType::EType type,LLViewerWearable*,LLWearableHoldingPattern*holder){++recoveredLinks;holder->mTypesToLink.erase(type);} // FoundData/model boundary
+@RECOVERY_METHODS@
+using Code=LLAdmission::Code;
+static void reset(){allocationFault=-1;LLAppearanceMgr::instance().preparedStatus=Code::Busy;LLAppearanceMgr::instance().preparedAdmissions=0;LLAppearanceMgr::instance().preparedCallback=nullptr;LLAppearanceMgr::instance().preparedSnapshot=nullptr;gAgentWearables.cleanup();gAgentWearables.mInventoryBudget.reset();gAgentWearables.mInventoryClosed=false;gAgentWearables.old={};gAgentWearables.active=&gAgentWearables.old;LLWearableList::instance().cache.clear();backend={};gInventory={};gInventory.add(10);gInventory.add(20,10);gInventory.add(21,10);modelChanges=avatarChanges=oldReverts=assetCreates=editRequests=notices=0;clockSeconds=0;}
+static void tick(){clockSeconds+=.3;gAgentWearables.serviceInventoryAdmissions();}
+static LLPointer<LLInventoryCallback> deliver(unsigned id){assert(!backend.callbacks.empty());auto cb=backend.callbacks.front();backend.callbacks.erase(backend.callbacks.begin());cb->fire({id});return cb;}
+int main(){
+    reset();assert(gAgentWearables.trySaveWearableAs(LLWearableType::WT_SHIRT,0,"new","description",false).accepted());auto src=gAgentWearables.mInventorySources[0];
+    assert(assetCreates==1&&!modelChanges&&!avatarChanges&&!oldReverts&&!backend.removes);
+    tick();tick();assert(assetCreates==1&&!backend.copies&&!modelChanges&&!oldReverts);
+    assert(gAgentWearables.trySaveWearableAs(LLWearableType::WT_SHIRT,0,"second","",false).code()==Code::Busy);
+    backend.copy=Code::Accepted;tick();assert(backend.copies==1);tick();assert(backend.copies==1&&!backend.removes);
+    gInventory.add(30);auto copyReceipt=deliver(30);tick();assert(!backend.updates&&!backend.links&&!backend.removes&&!modelChanges);
+    backend.update=Code::Accepted;tick();assert(backend.updates==1&&!backend.links);deliver(30);gInventory.failModel=true;tick();assert(backend.updates==1&&!backend.links);tick();assert(backend.updates==1&&modelChanges==1&&!backend.removes);
+    backend.link=Code::Accepted;tick();assert(backend.links==1&&!backend.removes&&!avatarChanges&&!oldReverts);
+    deliver(40);backend.remove=Code::Accepted;tick();assert(backend.removes==1);auto oldReceipt=deliver(20);tick();assert(backend.removes==2);oldReceipt->fire({20});assert(src->cursor==1);
+    deliver(21);tick();tick();assert(backend.copies==1&&backend.updates==1&&backend.links==1&&backend.removes==2&&oldReverts==1&&gAgentWearables.active!=&gAgentWearables.old);
+    copyReceipt->fire({99});assert(src->confirmed==LLUUID{30});
+    // Ordinary save freezes one cache copy, keeps old avatar/model on refusal,
+    // and only installs after a real update receipt. No re-copy on Busy/OOM.
+    reset();assert(gAgentWearables.trySaveWearable(LLWearableType::WT_SHIRT,0,"saved-name",true,"ordered").accepted());
+    assert(assetCreates==1&&!backend.updates&&!modelChanges&&!oldReverts&&gAgentWearables.active==&gAgentWearables.old);
+    backend.update=Code::Accepted;tick();assert(backend.updates==1&&!oldReverts);deliver(10);tick();assert(!backend.links&&!oldReverts);backend.link=Code::Accepted;tick();assert(backend.links==1&&!backend.removes&&!oldReverts);deliver(80);backend.remove=Code::Accepted;tick();deliver(20);tick();deliver(21);tick();tick();assert(backend.updates==1&&assetCreates==1&&oldReverts==1&&gAgentWearables.active!=&gAgentWearables.old);
+    // Missing-item fallback creates exactly once; same fixed source owns it.
+    reset();gInventory.items.erase({10});gInventory.links.clear();assert(gAgentWearables.trySaveWearable(LLWearableType::WT_SHIRT,0).accepted());backend.create=backend.update=Code::Accepted;tick();gInventory.add(50);deliver(50);tick();deliver(50);tick();tick();assert(backend.creates==1&&assetCreates==1&&gAgentWearables.active->item==LLUUID{50});
+    // Whole standard batch owns fixed type mask/cursor. A refused middle create
+    // cannot replay the confirmed prefix; final linking is one typed batch.
+    reset();gAgentWearables.createStandardWearables();auto standard=gAgentWearables.mInventorySources[0];assert(standard&&standard->standard&&!assetCreates);
+    backend.create=backend.update=Code::Accepted;
+    for(unsigned row=0;row<10;++row){tick();gInventory.add(60+row);deliver(60+row);tick();}
+    assert(backend.creates==10&&standard->standardItems.size()==10&&!backend.wears);
+    tick();assert(backend.creates==10&&!backend.wears);backend.wear=Code::Accepted;tick();tick();assert(backend.creates==10&&backend.wears==1);
+    // Accepted unknown and timeout are held for verification, never retried.
+    reset();assert(gAgentWearables.trySaveWearableAs(LLWearableType::WT_SHIRT,0,"new","",false).accepted());backend.copy=Code::Accepted;tick();deliver(0);for(int i=0;i<10;++i)tick();assert(backend.copies==1&&!backend.removes&&gAgentWearables.mInventorySources[0]->uncertain);
+    reset();assert(gAgentWearables.trySaveWearableAs(LLWearableType::WT_SHIRT,0,"new","",false).accepted());backend.copy=Code::Accepted;tick();clockSeconds+=31;tick();assert(backend.copies==1&&gAgentWearables.mInventorySources[0]->uncertain);
+    // Bounded counts and graph bytes. Refusal never consumes callback nor creates an asset.
+    reset();unsigned called=0;std::function<void(const LLUUID&)> cb=[&](const LLUUID&id){assert(id.notNull());++called;};
+    for(unsigned n=0;n<32;++n)assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,false,{},cb).accepted());
+    assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,false,{},cb).code()==Code::Busy);assert(!assetCreates&&!called);
+    reset();assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,false,{},cb,15*1024*1024).accepted());
+    assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,false,{},cb,2*1024*1024).code()==Code::Busy);assert(!assetCreates);
+    // Created UUID callback only after real receipt; post-admission local OOM does not recreate/re-send.
+    reset();called=0;assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,true,{},cb,100).accepted());backend.create=backend.update=Code::Accepted;tick();assert(backend.creates==1&&!called);gInventory.add(32);deliver(32);tick();assert(backend.updates==1&&!called);deliver(32);tick();backend.wear=Code::Accepted;tick();tick();assert(called==1&&backend.creates==1&&backend.updates==1&&backend.wears==1);
+    // Actual recovery caller retains one source per type. The production
+    // wearable controller owns create admission/receipts; confirmed UUID survives
+    // local link refusal. Accepted prefixes and obsolete owners never replay.
+    reset();{LLWearableHoldingPattern holder;holder.mTypesToRecover.insert(LLWearableType::WT_SHIRT);holder.mTypesToLink.insert(LLWearableType::WT_SHIRT);
+        holder.recoverMissingWearable(LLWearableType::WT_SHIRT);auto&record=holder.mRecoverySources[LLWearableType::WT_SHIRT];assert(record.createAdmitted&&!assetCreates);holder.recoverMissingWearable(LLWearableType::WT_SHIRT);assert(gAgentWearables.mInventoryBudget->count==1);
+        tick();assert(assetCreates==1&&!backend.creates);backend.create=Code::Accepted;tick();gInventory.add(90);deliver(90);tick();assert(record.item==LLUUID{90}&&record.link&&!record.create&&holder.mTypesToRecover.empty());holder.serviceRecoverySources();assert(!backend.links&&record.linkCallback);auto cb=record.linkCallback;holder.serviceRecoverySources();assert(record.linkCallback==cb);
+        backend.link=Code::Accepted;clockSeconds+=.3;holder.serviceRecoverySources();assert(record.linkAdmitted&&!record.link&&backend.links==1);holder.serviceRecoverySources();assert(backend.links==1);deliver(91);assert(recoveredLinks==1&&holder.mTypesToLink.empty());}
+    reset();{LLWearableHoldingPattern holder;holder.recoverMissingWearable(LLWearableType::WT_SHIRT);holder.mostRecent=false;holder.serviceRecoverySources();tick();tick();assert(!assetCreates&&!backend.creates);}
+    // Whole source refusal retains the original callback and type cursor.
+    reset();{for(unsigned n=0;n<32;++n)assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT).accepted());LLWearableHoldingPattern holder;holder.recoverMissingWearable(LLWearableType::WT_SHIRT);auto&record=holder.mRecoverySources[LLWearableType::WT_SHIRT];assert(record.create&&!record.createAdmitted&&record.createCallback&&!assetCreates);}
+    // Full production duplicate-asset caller block keeps the original found
+    // data and inventory untouched when its mutation SOURCE refuses. Retrying
+    // retains the same cache copy; Accepted is never replayed. Actual native
+    // MutationSource.Update and receipt/model publication run in its companion.
+    reset();{LLWearableHoldingPattern holder;LLViewerWearable incoming;holder.mFoundList.emplace_back(LLUUID{10},incoming.asset,"first",LLAssetType::AT_CLOTHING,LLWearableType::WT_SHIRT);holder.mFoundList.emplace_back(LLUUID{11},incoming.asset,"second",LLAssetType::AT_CLOTHING,LLWearableType::WT_SHIRT);gInventory.add(11);holder.onWearableAssetFetch(&incoming);auto&data=holder.mFoundList.back();auto*prepared=data.mPreparedWearable;assert(prepared&&assetCreates==1&&!data.mPreparedUpdateAdmitted&&!data.mWearable&&data.mAssetID==incoming.asset&&gInventory.getItem({11})->asset==incoming.asset&&!modelChanges);clockSeconds+=.3;holder.serviceRecoverySources();assert(assetCreates==1&&data.mPreparedWearable==prepared);LLAppearanceMgr::instance().preparedStatus=Code::Accepted;clockSeconds+=.3;holder.serviceRecoverySources();assert(data.mPreparedUpdateAdmitted&&assetCreates==1&&LLAppearanceMgr::instance().preparedAdmissions==1&&!data.mWearable&&!modelChanges);holder.serviceRecoverySources();assert(LLAppearanceMgr::instance().preparedAdmissions==1);LLAppearanceMgr::instance().preparedCallback->fire({11});assert(data.mWearable==prepared&&data.mAssetID==prepared->asset);}
+    // Allocation before a cache copy exists still retains the original asset
+    // handle. Three local allocation refusals pause without a native update.
+    reset();{LLWearableHoldingPattern holder;LLViewerWearable original;holder.mFoundList.emplace_back(LLUUID{10},original.asset,"pending",LLAssetType::AT_CLOTHING,LLWearableType::WT_SHIRT);auto&data=holder.mFoundList.back();for(unsigned n=0;n<3;++n){allocationFault=0;auto status=holder.prepareDuplicateAsset(data,&original);allocationFault=-1;assert(status.code()==Code::AllocationDeferred);clockSeconds+=.3;}assert(data.mPreparedPaused&&data.mPreparedAllocationAttempts==3&&data.mDuplicateOriginal==&original&&!data.mPreparedWearable&&!data.mPreparedUpdateAdmitted&&!LLAppearanceMgr::instance().preparedAdmissions&&!modelChanges);}
+    // Allocation refusal leaves model/source untouched. Retired owners keep quota live.
+    unsigned refused=0;for(int n=0;n<10;++n){reset();allocationFault=n;auto a=LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT,false,{},cb);allocationFault=-1;if(!a.accepted()){++refused;assert(a.code()==Code::AllocationDeferred);}assert(!assetCreates&&!modelChanges);}
+    assert(refused);reset();assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT).accepted());auto retired=gAgentWearables.mInventorySources[0];auto quota=gAgentWearables.mInventoryBudget;gAgentWearables.cleanup();assert(quota->count==1);retired.reset();assert(!quota->count&&!quota->bytes);
+    // Shutdown invalidates all weak receipts, including externally retained callbacks.
+    reset();assert(LLAgentWearables::tryCreateWearable(LLWearableType::WT_SHIRT).accepted());backend.create=Code::Accepted;tick();auto late=backend.callbacks[0];gAgentWearables.cleanup();late->fire({31});assert(!modelChanges&&!avatarChanges);
+    std::cout<<"PASS actual wearable source/Save As API, bounded ownership, receipts, prefix/OOM/uncertainty/shutdown\n";
+}

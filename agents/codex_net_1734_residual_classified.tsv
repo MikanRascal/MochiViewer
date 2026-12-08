@@ -1,0 +1,151 @@
+SOURCE	42a933fdd145d424a6c5b5f7b67f64c23d003c1f
+FILE	LINE	NAME	DISPOSITION	TYPE_OR_OWNER_RECEIPT
+indra/newview/llagentwearables.cpp	88	updateServer	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	316	updateServer	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	362	update_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	434	copy_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	753	link_inventory_array	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	841	create_inventory_wearable	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	909	create_inventory_wearable	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llagentwearables.cpp	1672	create_inventory_wearable	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	451	copy_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1108	link_inventory_object	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1131	create_inventory_wearable	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1385	updateServer	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1643	copy_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1730	link_inventory_array	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1891	createNewCategory	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	1974	slam_inventory_folder	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	2015	copy_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	2030	link_inventory_array	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	2243	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	2492	slam_inventory_folder	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	2518	link_inventory_object	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3158	CopyLibraryCategory	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3167	fetchFolderAndLinks	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3237	createNewCategory	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3437	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3442	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3459	link_inventory_object	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3643	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3652	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3677	remove_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	3880	link_inventory_object	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	4155	update_inventory_item	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	4613	createNewCategory	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	4801	updateServer	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	4805	updateServer	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	5183	fetchCOF	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llappearancemgr.cpp	5217	fetchFolderAndLinks	OWNED_PENDING	Dewey appearance/wearables
+indra/newview/llfavoritesbar.cpp	361	updateServer	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfavoritesbar.cpp	674	updateServer	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfavoritesbar.cpp	692	copy_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfavoritesbar.cpp	1513	updateServer	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfavoritesbar.cpp	1566	copy_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfavoritesbar.cpp	2075	updateServer	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloaterchangeitemthumbnail.cpp	1088	update_inventory_category	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloaterchangeitemthumbnail.cpp	1093	update_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloatercreatelandmark.cpp	275	update_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llfloatercreatelandmark.cpp	291	createNewCategory	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llfloatercreatelandmark.cpp	337	update_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llfloatercreatelandmark.cpp	366	remove_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llfloatereditenvironmentbase.cpp	367	createInventoryItem	NOT_LLADMISSION	void LLSettingsVOBase::createInventoryItem; explicit refusal callback/state
+indra/newview/llfloatereditenvironmentbase.cpp	372	createInventoryItem	NOT_LLADMISSION	void LLSettingsVOBase::createInventoryItem; explicit refusal callback/state
+indra/newview/llfloatergesture.cpp	94	updateServer	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloatergesture.cpp	516	create_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloatergesture.cpp	649	update_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloatergesture.cpp	692	copy_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloaterlinkreplace.cpp	258	update_inventory_item	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloaterlinkreplace.cpp	275	remove_inventory_object	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloaterlinkreplace.cpp	366	link_inventory_array	OWNED_PENDING	Huygens favorites/gesture/link/thumbnail
+indra/newview/llfloatermeshbulkupload.cpp	1389	ensureFolder	NOT_LLADMISSION	void LLFloaterMeshBulkUpload::ensureFolder; typed create handled inside
+indra/newview/llfloatermeshbulkupload.cpp	1419	ensureFolder	NOT_LLADMISSION	void LLFloaterMeshBulkUpload::ensureFolder; typed create handled inside
+indra/newview/llfloatermeshbulkupload.cpp	1586	ensureFolder	NOT_LLADMISSION	void LLFloaterMeshBulkUpload::ensureFolder; typed create handled inside
+indra/newview/llfloatermeshbulkupload.cpp	1593	ensureFolder	NOT_LLADMISSION	void LLFloaterMeshBulkUpload::ensureFolder; typed create handled inside
+indra/newview/llinventorybridge.cpp	5105	copy_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	5215	copy_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	5237	link_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	5243	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	6470	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	6984	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorybridge.cpp	8129	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	448	update_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2171	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2204	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2215	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2232	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2241	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2391	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2567	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	2830	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	3104	update_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventoryfunctions.cpp	3109	update_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	1867	copy_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	1888	link_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	1892	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	1999	remove_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	2003	remove_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	2209	link_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	3474	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	3493	link_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	3668	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	3687	link_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	3692	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	4189	link_inventory_array	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	4201	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallery.cpp	4209	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallerymenu.cpp	192	remove_inventory_object	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallerymenu.cpp	472	update_inventory_category	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorygallerymenu.cpp	481	update_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llinventorymodel.cpp	842	remove_inventory_category	OWNED_PENDING	Carver helper/model/background
+indra/newview/llinventorymodel.cpp	879	createNewCategory	OWNED_PENDING	Carver helper/model/background
+indra/newview/llinventorymodel.cpp	4415	purge_descendents_of	OWNED_PENDING	Carver helper/model/background
+indra/newview/llinventorymodel.cpp	4439	purge_descendents_of	OWNED_PENDING	Carver helper/model/background
+indra/newview/llinventorymodelbackgroundfetch.cpp	713	bulkFetchViaAis	NOT_LLADMISSION	void bulkFetchViaAis() overload; typed overload takes FetchQueueInfo
+indra/newview/llinventorymodelbackgroundfetch.cpp	1316	FetchCategoryChildren	OWNED_PENDING	Carver helper/model/background
+indra/newview/llinventorypanel.cpp	1957	remove_inventory_object	FIXED_OWN_SOURCE	8a57c147ac25ced7fd77aecfe4ae2d39cb00594e; parent explicitly released exact purge callback and necessary weak caller/header
+indra/newview/lllandmarkactions.cpp	248	create_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llmaterialeditor.cpp	1970	updateInventoryItem	NOT_LLADMISSION	bool LLMaterialEditor::updateInventoryItem, not SettingsVO LLAdmission overload
+indra/newview/llnewuiplace.cpp	944	create_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llnewuiplace.cpp	954	copy_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/lloutfitgallery.cpp	1878	update_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/lloutfitslist.cpp	290	fetchFolderAndLinks	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/lloutfitslist.cpp	1842	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/lloutfitslist.cpp	2015	createNewCategory	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llpaneleditwearable.cpp	1169	link_inventory_array	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llpaneleditwearable.cpp	1173	remove_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llpanelexperiencepicker.cpp	149	llRequestExperienceRefresh	INTERNALLY_HANDLED	Helper guards native admission and visibly reports refusal before returning redundant status
+indra/newview/llpanelexperiences.cpp	101	llRequestExperienceRefresh	INTERNALLY_HANDLED	Helper guards native admission and visibly reports refusal before returning redundant status
+indra/newview/llpanellogin.cpp	861	updateServer	NOT_LLADMISSION	void local grid/login UI updateServer, not inventory updateServer
+indra/newview/llpanellogin.cpp	1400	updateServer	NOT_LLADMISSION	void local grid/login UI updateServer, not inventory updateServer
+indra/newview/llpanelmaininventory.cpp	1996	saveTexture	NOT_LLADMISSION	void LLPanelMainInventory::saveTexture(LLSD), not material typed overload
+indra/newview/llpanelplaces.cpp	822	update_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llpanelplaces.cpp	967	copy_inventory_item	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/llsettingsvo.cpp	150	createInventoryItem	NOT_LLADMISSION	void createInventoryItem forwarding overload with refusal callback/state
+indra/newview/llviewerattachmenu.cpp	128	copy_inventory_item	OWNED_PENDING	Gauss bridge/functions/gallery/attachments
+indra/newview/llviewerinventory.cpp	1097	updateServer	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	1147	EnqueueInventoryUpload	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	1599	create_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	2543	remove_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	2608	remove_inventory_category	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	2912	create_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	2969	link_inventory_object	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	2979	remove_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	3019	remove_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	3076	createNewCategory	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	3094	copy_inventory_item	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewerinventory.cpp	3573	updateServer	OWNED_PENDING	Carver helper/model/background
+indra/newview/llviewermenufile.cpp	1120	create_inventory_item	OWNED_PENDING	Franklin legacy prefix
+indra/newview/llviewermenufile.cpp	1159	upload_new_resource	NOT_LLADMISSION	LLUUID filename upload overload; not typed resource-pointer overload
+indra/newview/rlvinventory.cpp	459	updateServer	OWNED_PENDING	Russell RLV/AO
+indra/newview/rlvinventory.cpp	476	updateServer	OWNED_PENDING	Russell RLV/AO
+indra/newview/rlvinventory.cpp	484	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/rlvinventory.cpp	533	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/rlvinventory.cpp	567	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/slacceptdestination.cpp	268	createNewCategory	OWNED_PENDING	Fermat landmark/places/accept destination
+indra/newview/slaosets.cpp	406	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/slaosets.cpp	869	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/slaosets.cpp	996	createNewCategory	OWNED_PENDING	Russell RLV/AO
+indra/newview/slaosets.cpp	1056	link_inventory_array	OWNED_PENDING	Russell RLV/AO
+indra/newview/slaosets.cpp	1090	remove_inventory_item	OWNED_PENDING	Russell RLV/AO
+indra/newview/slaosets.cpp	1694	createNewCategory	OWNED_PENDING	Russell RLV/AO

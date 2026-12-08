@@ -1,0 +1,355 @@
+// The scheduler, all six caller fallbacks, frame hook and fiber yield are
+// inserted verbatim. A namespace facade substitutes only deterministic clock,
+// sleep/wake and viewer dependencies; no production branch is rewritten.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <cstdio>
+#include <memory>
+#include <thread>
+
+struct FakeClock
+{
+    using rep = int64_t;
+    using period = std::micro;
+    using duration = std::chrono::microseconds;
+    using time_point = std::chrono::time_point<FakeClock, duration>;
+    static constexpr bool is_steady = true;
+    static inline int64_t usecs = 0;
+    static time_point now() { return time_point(duration(usecs)); }
+};
+struct State
+{
+    bool nativeWake = true, pending = false, promise = false, resumed = false;
+    bool teardown = false, exiting = false, published = false;
+    bool observeFailure = false, waitUnavailable = false, spurious = false;
+    bool raceAtYield = false;
+    uint64_t sequence = 0;
+    unsigned httpServices = 0, eventServices = 0, framePosts = 0, yields = 0;
+    unsigned readerDepth = 0, checks = 0, completions = 0, peerPumps = 0;
+    unsigned nativeWaits = 0, sleeps = 0, observations = 0;
+    int64_t resumeAt = -1;
+    int64_t replyAt = 5000;
+} state;
+static const auto mainThread = std::this_thread::get_id();
+static void advance(FakeClock::time_point deadline)
+{
+    assert(deadline >= FakeClock::now());
+    FakeClock::usecs = deadline.time_since_epoch().count();
+    if (!state.published && FakeClock::usecs >= state.replyAt)
+    {
+        state.pending = true;
+        state.published = true;
+        ++state.sequence;
+    }
+}
+namespace facade
+{
+using ::std::min;
+using ::std::shared_ptr;
+namespace chrono
+{
+using ::std::chrono::milliseconds;
+using ::std::chrono::microseconds;
+using ::std::chrono::duration_cast;
+using steady_clock = ::FakeClock;
+}
+namespace this_thread
+{
+void sleep_until(FakeClock::time_point deadline)
+{
+    ++state.sleeps;
+    assert(!state.readerDepth);
+    advance(deadline); // no handler, event post, or coroutine execution in sleep
+}
+}
+}
+static void ms_sleep(int milliseconds)
+{
+    ++state.sleeps;
+    advance(FakeClock::now() + std::chrono::milliseconds(milliseconds));
+}
+enum class LLTransportWakeResult { Signalled, Deadline, Unavailable };
+struct LLTransportSteadyUsec
+{
+    uint64_t value;
+    explicit LLTransportSteadyUsec(uint64_t input) : value(input) {}
+};
+struct Wake
+{
+    bool observe(uint64_t& value) const
+    {
+        ++state.observations;
+        if (state.observeFailure) return false;
+        value = state.sequence;
+        return true;
+    }
+    LLTransportWakeResult waitUntil(uint64_t observed, LLTransportSteadyUsec deadline)
+    {
+        assert(!state.readerDepth);
+        ++state.nativeWaits;
+        if (state.waitUnavailable) return LLTransportWakeResult::Unavailable;
+        if (state.spurious || observed != state.sequence) return LLTransportWakeResult::Signalled;
+        const auto target = FakeClock::time_point(FakeClock::duration(deadline.value));
+        if (!state.resumed && state.replyAt > FakeClock::usecs && state.replyAt < int64_t(deadline.value))
+        {
+            advance(FakeClock::time_point(FakeClock::duration(state.replyAt)));
+            return LLTransportWakeResult::Signalled;
+        }
+        advance(target);
+        return LLTransportWakeResult::Deadline;
+    }
+};
+using LLTransportMainWake = Wake;
+struct LLMessageSystem
+{
+    bool owner = true, alive = true;
+    std::shared_ptr<Wake> wake = std::make_shared<Wake>();
+    bool transportOwnerActive() const { assert(alive); return owner; }
+    std::shared_ptr<Wake> transportMainWakeOnMain() const { assert(alive); return state.nativeWake ? wake : nullptr; }
+    void pumpTransportCompletions(unsigned count)
+    {
+        assert(owner && state.readerDepth == 1 && count == 64);
+        ++state.completions;
+    }
+} messaging;
+static LLMessageSystem* gMessageSystem = &messaging;
+static bool gDoDisconnect = false, gDisconnected = false;
+static int64_t gFrameCount = 0;
+static bool messagingTeardownPendingOnMain() { return state.teardown; }
+struct LLApp { static bool isExiting() { return state.exiting; } };
+static std::function<void()> afterYield;
+struct LockMessageChecker
+{
+    explicit LockMessageChecker(LLMessageSystem* message)
+    {
+        assert(message == gMessageSystem && message->owner);
+        ++state.readerDepth;
+    }
+    ~LockMessageChecker() { --state.readerDepth; }
+    bool checkMessages(int64_t) { ++state.checks; return false; }
+};
+using S64 = int64_t;
+struct LLWorld
+{
+    static bool instanceExists() { return true; }
+    static LLWorld* getInstance() { static LLWorld world; return &world; }
+    void pumpTransportPeerContinuations() { assert(!state.readerDepth); ++state.peerPumps; }
+};
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    static void serviceMainThread(long budget)
+    {
+        assert(std::this_thread::get_id() == mainThread && !state.readerDepth && budget == 1000);
+        ++state.httpServices;
+        if (state.pending) { state.pending = false; state.promise = true; }
+    }
+};
+}
+struct LLEventPoll
+{
+    static void serviceMainThread(unsigned budget)
+    {
+        assert(!state.readerDepth && budget == 1000);
+        ++state.eventServices;
+    }
+};
+namespace llcoro
+{
+void suspend()
+{
+    assert(std::this_thread::get_id() == mainThread && !state.readerDepth);
+    ++state.yields;
+    if (state.raceAtYield)
+    {
+        state.raceAtYield = false;
+        state.pending = state.published = true;
+        ++state.sequence; // publication after drain, before wait
+    }
+    if (afterYield) { auto action = std::move(afterYield); action(); }
+    if (state.promise && !state.resumed)
+    {
+        state.resumed = true;
+        state.resumeAt = FakeClock::usecs;
+    }
+}
+}
+struct LLCoros
+{
+    static LLCoros& instance() { static LLCoros coros; return coros; }
+    void rethrow() {}
+};
+struct FramePump
+{
+    void post(int) { ++state.framePosts; }
+} mainloop;
+static int newFrame = 0;
+#define LL_PROFILE_ZONE_NAMED_CATEGORY_APP(...) ((void)0)
+#define VK_HITCH_SCOPE(...) ((void)0)
+namespace actual
+{
+namespace std = ::facade;
+struct LLViewerRegion { static void serviceSeedClients() { assert(!state.readerDepth); } };
+
+// INSERT_SCHEDULER
+// INSERT_CALLERS
+void frame()
+{
+// INSERT_FRAME
+}
+}
+
+static void reset(bool owner, bool wake = true)
+{
+    state = State{};
+    state.nativeWake = wake;
+    FakeClock::usecs = 0;
+    messaging.owner = owner;
+    messaging.alive = true;
+    afterYield = {};
+    gMessageSystem = &messaging;
+    gDoDisconnect = gDisconnected = false;
+}
+
+int main()
+{
+    const std::array<void(*)(), 6> callers{{actual::caller0, actual::caller1, actual::caller2,
+                                         actual::caller3, actual::caller4, actual::caller5}};
+    const std::array<int64_t, 6> deadline{{1000000, 100000, 1000000, 999500, 100000, 1000000}};
+    for (unsigned index = 0; index != callers.size(); ++index)
+    {
+        for (bool owner : {false, true})
+        {
+            reset(owner);
+            callers[index]();
+            assert(FakeClock::usecs == deadline[index]);
+            assert(state.resumed && state.resumeAt == 5000 && state.httpServices > 0);
+            assert(state.framePosts == 0 && state.nativeWaits > 0);
+            // The owner-ON timing and UDP/control phase count are unchanged.
+            const auto turns = unsigned((deadline[index] - 5001) / 20000 + 2);
+            assert(state.httpServices == turns && state.yields == turns);
+            assert(state.eventServices == (owner ? turns : 0));
+            assert(state.checks == (owner ? turns : 0));
+            assert(state.completions == (owner ? turns : 0));
+            assert(state.peerPumps == (owner ? turns : 0));
+
+            reset(owner, false);
+            callers[index]();
+            const auto sleepTurns = unsigned((deadline[index] - 1) / 20000 + 1);
+            assert(state.resumed && state.resumeAt == 20000 && state.framePosts == 0);
+            assert(state.nativeWaits == 0 && state.sleeps == sleepTurns);
+            assert(state.httpServices == sleepTurns && state.yields == sleepTurns);
+            assert(state.checks == (owner ? sleepTurns : 0));
+        }
+    }
+    std::puts("PASS actual six pacing callers, owner ON/OFF: pre-frame HTTP service, unchanged owner UDP phase counts; no UDP/poll work when OFF");
+
+    // No simulator messaging / disconnected login is still HTTP-only service.
+    reset(false);
+    gMessageSystem = nullptr;
+    gDisconnected = true;
+    actual::caller2();
+    assert(state.resumed && state.resumeAt == 20000 && state.httpServices == 50);
+    assert(!state.framePosts && !state.checks && !state.observations);
+    reset(false);
+    gDisconnected = true;
+    actual::caller2();
+    assert(state.resumed && state.resumeAt == 5000 && !state.checks);
+
+    for (unsigned failure = 0; failure != 3; ++failure)
+    {
+        reset(false);
+        state.observeFailure = failure == 0;
+        state.waitUnavailable = failure == 1;
+        state.spurious = failure == 2;
+        actual::caller2();
+        assert(state.resumed && !state.framePosts && !state.checks);
+        assert(FakeClock::usecs == 1000000);
+        assert(state.httpServices <= 1000 && state.sleeps > 0); // no early-wake spin
+        assert(state.resumeAt == (failure == 2 ? 5000 : 20000));
+    }
+    reset(false);
+    state.spurious = true;
+    state.replyAt = 2000000; // idle, no reply before this render deadline
+    actual::caller2();
+    assert(!state.resumed && state.httpServices == 1000 && state.sleeps == 1000);
+    reset(false);
+    state.replyAt = 2000000;
+    actual::caller2();
+    assert(!state.resumed && state.httpServices == 50 && state.nativeWaits == 50 && !state.sleeps);
+    reset(false, false);
+    state.replyAt = 2000000;
+    actual::caller2();
+    assert(!state.resumed && state.httpServices == 50 && state.sleeps == 50);
+
+    // Observe-before-drain closes a publication race at coroutine yield.
+    reset(false);
+    state.replyAt = 2000000;
+    state.raceAtYield = true;
+    actual::caller2();
+    assert(state.resumed && state.resumeAt == 1000 && !state.framePosts && !state.checks);
+    reset(false);
+    state.spurious = true;
+    assert(actual::serviceHttpUntilRenderDeadline(FakeClock::now() + std::chrono::microseconds(500)));
+    assert(FakeClock::usecs == 500 && state.httpServices == 1 && state.sleeps == 1);
+    std::puts("PASS HTTP-only wake path: missing/unavailable/spurious wake, idle wait, 1ms anti-spin floor, race, sub-ms deadline");
+
+    // Unsafe-entry fallback retains normal sleeping, never an idle main spin.
+    for (unsigned stopping = 0; stopping != 3; ++stopping)
+    {
+        reset(false);
+        state.exiting = stopping == 0;
+        state.teardown = stopping == 1;
+        gDoDisconnect = stopping == 2;
+        actual::caller2();
+        assert(!state.httpServices && !state.resumed && state.sleeps == 1);
+        assert(FakeClock::usecs == 1000000);
+    }
+    // Start-owner and stop-owner transitions return to the next main safe point.
+    reset(false);
+    afterYield = [] { messaging.owner = true; };
+    actual::caller2();
+    assert(state.httpServices == 1 && !state.checks && FakeClock::usecs == 0);
+    actual::caller2();
+    assert(state.resumed && state.checks > 0);
+    reset(true);
+    afterYield = [] { messaging.owner = false; };
+    actual::caller2();
+    assert(state.httpServices == 1 && state.eventServices == 1 && !state.checks);
+    const auto pollBefore = state.eventServices;
+    actual::caller2();
+    assert(state.resumed && !state.checks && state.eventServices == pollBefore);
+
+    // Continuations can destroy/replace messaging: no post-yield dereference.
+    reset(false);
+    afterYield = [] { messaging.alive = false; gMessageSystem = nullptr; };
+    actual::caller2();
+    assert(FakeClock::usecs == 0 && state.httpServices == 1 && !state.nativeWaits);
+    reset(false);
+    afterYield = [] { state.teardown = true; };
+    actual::caller2();
+    assert(FakeClock::usecs == 0 && state.httpServices == 1 && !state.nativeWaits);
+    reset(false);
+    afterYield = [] { state.exiting = true; };
+    actual::caller2();
+    assert(FakeClock::usecs == 0 && state.httpServices == 1 && !state.nativeWaits);
+    std::puts("PASS mode/message/teardown transitions: old pointers untouched, no UDP or wait after invalidation");
+
+    // A blocked/busy main thread still cannot drain or resume a continuation.
+    for (bool owner : {false, true})
+    {
+        reset(owner);
+        advance(FakeClock::now() + std::chrono::seconds(1));
+        assert(state.pending && !state.resumed && !state.httpServices);
+        assert(actual::serviceTransportUntilRenderDeadline(FakeClock::now()));
+        assert(!state.resumed && !state.httpServices);
+        actual::frame();
+        assert(state.resumed && state.resumeAt == 1000000);
+    }
+    std::puts("PASS both modes progress during cooperative pacing; actual main-thread stalls remain outside this guarantee");
+}

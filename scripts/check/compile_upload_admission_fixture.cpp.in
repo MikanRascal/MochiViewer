@@ -1,0 +1,432 @@
+// Production bodies; LLSD/UI/coroutine clock/upload are explicit inert boundaries.
+#include "lluuid.h"
+@ADMISSION@
+#include <cassert>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <algorithm>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
+namespace boost { using std::bind; }
+inline auto _4=std::placeholders::_4;
+inline auto _1=std::placeholders::_1;
+using S32=int;
+using U8=unsigned char;
+using LLExtStat=int;
+using F32=float;
+struct LLSD
+{
+    using Boolean=bool;
+    std::map<std::string,LLSD> fields;
+    std::vector<LLSD> array;
+    LLUUID uuid;
+    std::string text;
+    bool boolean=false;
+    LLSD()=default; LLSD(bool v):boolean(v) {} LLSD(int v):text(std::to_string(v)) {}
+    LLSD(const LLUUID& v):uuid(v) {} LLSD(const std::string& v):text(v) {} LLSD(const char* v):text(v) {}
+    static LLSD emptyMap() { return {}; }
+    LLSD& operator[](const std::string& key) { return fields[key]; }
+    const LLSD& operator[](const std::string& key) const { static LLSD empty; auto found=fields.find(key); return found==fields.end()?empty:found->second; }
+    bool has(const std::string& key) const { return fields.find(key)!=fields.end(); }
+    LLSD& with(const std::string& key,const LLSD& v) { fields[key]=v; return *this; }
+    LLSD& operator()(const std::string& key,const LLSD& v) { return with(key,v); }
+    LLUUID asUUID() const { return uuid; }
+    std::string asString() const { return text; }
+    operator LLUUID() const { return uuid; }
+    explicit operator bool() const { return boolean; }
+    using array_const_iterator=std::vector<LLSD>::const_iterator;
+    array_const_iterator beginArray() const { return array.begin(); }
+    array_const_iterator endArray() const { return array.end(); }
+};
+LLSD LLSDMap(const std::string& key,const LLSD& value) { LLSD result; result[key]=value; return result; }
+struct Permission
+{
+    bool allowModifyBy(LLUUID,LLUUID) const { return true; }
+    bool allowCopyBy(LLUUID,LLUUID) const { return true; }
+    LLUUID getOwner() const { return LLUUID(9); }
+};
+struct LLAssetType { enum EType { AT_LSL_TEXT }; };
+struct LLInventoryObject
+{
+    virtual ~LLInventoryObject()=default;
+    LLUUID id{11}; std::string name="script";
+    LLUUID getUUID() const { return id; }
+    LLUUID getParentUUID() const { return LLUUID(2); }
+    const std::string& getName() const { return name; }
+};
+struct LLInventoryItem:LLInventoryObject
+{
+    LLInventoryItem()=default;
+    explicit LLInventoryItem(LLInventoryItem* other):LLInventoryObject(*other) {}
+    Permission getPermissions() const { return {}; }
+    LLUUID getAssetUUID() const { return LLUUID(4); }
+    LLAssetType::EType getType() const { return LLAssetType::AT_LSL_TEXT; }
+};
+struct LLViewerRegion { std::string getCapability(const std::string&) { return "fake-capability"; } };
+struct LLViewerObject
+{
+    LLUUID getID() const { return LLUUID(2); }
+    LLViewerRegion* getRegion() const { static LLViewerRegion region; return &region; }
+};
+template<class T> using LLPointer=std::shared_ptr<T>;
+template<class T> struct LLHandle
+{
+    std::weak_ptr<T> owner;
+    bool isDead() const { return owner.expired(); }
+    T* get() const { return owner.lock().get(); }
+};
+template<class T> struct LLCheckedHandle
+{
+    LLHandle<T> handle;
+    explicit LLCheckedHandle(LLHandle<T> value):handle(value) {}
+    void check() { if (handle.isDead()) throw std::runtime_error("stale"); }
+    T* operator->() { check(); return handle.get(); }
+};
+struct LLResourceUploadInfo;
+namespace fixture
+{
+inline double now=0;
+inline unsigned calls=0, notices=0, yields=0, accepted=0;
+inline std::vector<LLAdmission::Code> admissions;
+inline std::vector<const void*> offered;
+inline std::vector<std::shared_ptr<void>> committed;
+inline std::function<void()> onYield;
+inline bool exiting=false, failPrepared=false;
+inline bool asyncAsset=false, asyncPreprocess=false, throwAssetBefore=false, throwAssetAfter=false;
+inline std::function<void()> pendingAsset, pendingPreprocess;
+inline unsigned waits=0, assetRequests=0, preprocessCalls=0, experienceCalls=0;
+inline bool experienceError=false;
+inline std::vector<LLAdmission::Code> experienceAdmission;
+inline std::function<void(const std::shared_ptr<LLResourceUploadInfo>&)> acceptedHook;
+}
+struct LLTimer
+{
+    double start=fixture::now;
+    float getElapsedTimeF32() const { return float(fixture::now-start); }
+};
+struct LLApp { static bool isExiting() { return fixture::exiting; } };
+namespace llcoro
+{
+void suspendUntilTimeout(float seconds)
+{ ++fixture::yields; fixture::now+=seconds; if (fixture::onYield) fixture::onYield(); }
+}
+constexpr float QUEUE_INVENTORY_FETCH_TIMEOUT=300.f;
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;
+    virtual ~LLResourceUploadInfo()=default;
+    std::string output;
+};
+struct LLScriptAssetUploadWithId:LLResourceUploadInfo
+{
+    using Finish=std::function<void(LLUUID,LLUUID,LLUUID,LLSD)>;
+    std::string target; LLUUID experience; Finish finish;
+    LLScriptAssetUploadWithId(LLUUID,LLUUID,std::string compileTarget,bool,
+        std::string,LLUUID,LLUUID exp,std::string source,Finish cb):target(compileTarget),experience(exp),finish(cb)
+    { if (fixture::failPrepared) throw std::bad_alloc(); output=std::move(source); }
+};
+struct LLCompileQueueResult;
+struct LLFloaterCompileQueue;
+struct FSLSLPreprocessor;
+@DATA@
+struct LLFloaterCompileQueue
+{
+    LLScriptQueueData* mPreprocData=nullptr;
+    bool mCompileAborted=false;
+    std::unique_ptr<FSLSLPreprocessor> mLSLProc;
+    std::string mCompileTarget="mono";
+    LLSD getKey() const { return LLUUID(1); }
+    bool hasExperience(LLUUID) const { return true; }
+    void addStringMessage(const std::string&) { ++messages; }
+    template<class...Args> std::string getString(const std::string& key,Args&&...) { return key; }
+    static bool processScript(LLHandle<LLFloaterCompileQueue>,const LLPointer<LLViewerObject>&,LLInventoryObject*,class LLEventPump&);
+    static void handleScriptRetrieval(const LLUUID&,LLAssetType::EType,void*,S32,LLExtStat);
+    unsigned messages=0;
+    void addProcessingMessage(const std::string&,const LLSD&) { ++messages; }
+    static void scriptPreprocComplete(const LLUUID&,LLScriptQueueData*,LLAssetType::EType,const std::string&);
+    static void handleHTTPResponse(std::string,const LLSD&);
+};
+@STATE@
+@USERDATA@
+struct FSLSLPreprocessor
+{
+    void preprocess_script(LLUUID asset,LLScriptQueueData* data,LLAssetType::EType type,const std::string& source)
+    {
+        ++fixture::preprocessCalls;
+        auto complete=[asset,data,type,source]{ LLFloaterCompileQueue::scriptPreprocComplete(asset,data,type,"encoded:"+source); };
+        if (fixture::asyncPreprocess) fixture::pendingPreprocess=complete; else complete();
+    }
+};
+struct LLQueuedScriptAssetUpload:LLScriptAssetUploadWithId
+{
+    LLQueuedScriptAssetUpload(LLUUID task,LLUUID item,LLUUID asset,std::string target,bool running,
+        std::string name,LLUUID queue,LLUUID exp,Finish cb):LLScriptAssetUploadWithId(task,item,target,running,name,queue,exp,"cached",cb) {}
+};
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } };
+#define LL_WARNS(...) QuietLog()
+#define LL_INFOS(...) QuietLog()
+#define LL_ENDL 0
+struct LLStringUtil { using format_map_t=std::map<std::string,std::string>; };
+struct LLTrans { static std::string getString(const std::string& key) { return key; } };
+struct LLNotificationsUtil { static void add(const std::string&,const LLSD&) { ++fixture::notices; } };
+struct Agent
+{
+    LLUUID getID() const { return LLUUID(1); }
+    LLUUID getGroupID() const { return LLUUID(1); }
+    LLUUID getSessionID() const { return LLUUID(1); }
+} gAgent;
+struct LLHost {};
+constexpr S32 LL_ERR_ASSET_REQUEST_NOT_IN_DATABASE=1, LL_ERR_INSUFFICIENT_PERMISSIONS=2;
+using LLStringExplicit=std::string;
+struct LLFileSystem
+{
+    LLFileSystem(LLUUID,LLAssetType::EType) {}
+    S32 getSize() const { return 6; }
+    bool read(U8* output,S32 length) { std::memcpy(output,"source",length); return true; }
+    S32 getLastBytesRead() const { return 6; }
+};
+struct AssetStorage
+{
+    using Callback=void(*)(const LLUUID&,LLAssetType::EType,void*,S32,LLExtStat);
+    void getInvItemAsset(LLHost,LLUUID,LLUUID,LLUUID,LLUUID,LLUUID,LLUUID,LLAssetType::EType,Callback callback,void* data)
+    {
+        ++fixture::assetRequests;
+        if (fixture::throwAssetBefore) throw std::bad_alloc();
+        auto completion=[callback,data]{ callback(LLUUID(4),LLAssetType::AT_LSL_TEXT,data,0,0); };
+        if (fixture::asyncAsset) fixture::pendingAsset=completion; else completion();
+        if (fixture::throwAssetAfter) throw std::bad_alloc();
+    }
+} storage;
+AssetStorage* gAssetStorage=&storage;
+
+struct LLViewerAssetUpload
+{
+    static bool CheckAdmission(const LLAdmission& value) noexcept
+    { if (!value.accepted()) ++fixture::notices; return value.accepted(); }
+    static LLAdmission EnqueueInventoryUpload(const std::string&,const LLResourceUploadInfo::ptr_t& info)
+    {
+        assert(info); const auto index=fixture::calls++;
+        const auto code=fixture::admissions[(std::min)(size_t(index),fixture::admissions.size()-1)];
+        fixture::offered.push_back(info.get());
+        if (code==LLAdmission::Code::Accepted) { ++fixture::accepted; fixture::committed.push_back(info); if (fixture::acceptedHook) fixture::acceptedHook(info); return LLAdmission::admitted(); }
+        return LLAdmission::refused(code);
+    }
+};
+struct LLEventPumps
+{
+    std::map<std::string,unsigned> active;
+    std::map<std::string,std::vector<LLSD>> events;
+    static LLEventPumps& instance() { static LLEventPumps value; return value; }
+    bool post(const std::string& name,const LLSD& result)
+    { const auto found=active.find(name); if (found==active.end()) return false; ++found->second; events[name].push_back(result); return true; }
+};
+struct LLEventPump
+{
+    std::string name;
+    explicit LLEventPump(std::string value):name(value) {}
+    const std::string& getName() const { return name; }
+};
+struct LLEventMailDrop:LLEventPump
+{
+    LLEventMailDrop(std::string name,bool):LLEventPump(name) { assert(LLEventPumps::instance().active.emplace(name,0).second); }
+    ~LLEventMailDrop() { LLEventPumps::instance().active.erase(name); LLEventPumps::instance().events.erase(name); }
+};
+namespace llcoro
+{
+LLSD suspendUntilEventOnWithTimeout(LLEventPump& pump,float seconds,const LLSD& timeout)
+{
+    ++fixture::waits; auto& events=LLEventPumps::instance().events[pump.getName()];
+    if (events.empty()) { fixture::now+=seconds; return timeout; }
+    auto result=events.front(); events.erase(events.begin()); return result;
+}
+}
+struct LLExperienceCache
+{
+    inline static const std::string EXPERIENCE_ID="experience", NAME="name";
+    static LLExperienceCache& instance() { static LLExperienceCache value; return value; }
+    using ExperienceGetFn_t=std::function<void(const LLSD&)>;
+    LLAdmission fetchAssociatedExperience(LLUUID,LLUUID,const ExperienceGetFn_t& callback)
+    {
+        const auto index=fixture::experienceCalls++;
+        if (!fixture::experienceAdmission.empty())
+        {
+            const auto code=fixture::experienceAdmission[(std::min)(size_t(index),fixture::experienceAdmission.size()-1)];
+            if (code!=LLAdmission::Code::Accepted) return LLAdmission::refused(code);
+        }
+        LLSD result;
+        if (fixture::experienceError) result["http_result"]["failed"]=true;
+        callback(result); return LLAdmission::admitted();
+    }
+};
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    inline static const std::string HTTP_RESULTS="http_result";
+    static bool getStatusFromLLSD(const LLSD& result) { return !bool(result[HTTP_RESULTS]["failed"]); }
+};
+}
+@ADMIT@
+@POST@
+@PREPARED@
+@FETCH@
+@PROCESS@
+void reset()
+{
+    fixture::now=0; fixture::calls=fixture::yields=fixture::accepted=0;
+    fixture::offered.clear(); fixture::committed.clear(); fixture::onYield={};
+    fixture::exiting=false; fixture::failPrepared=false;
+    fixture::asyncAsset=fixture::asyncPreprocess=fixture::throwAssetBefore=fixture::throwAssetAfter=false;
+    fixture::pendingAsset={}; fixture::pendingPreprocess={}; fixture::acceptedHook={};
+    fixture::waits=fixture::assetRequests=fixture::preprocessCalls=fixture::notices=fixture::experienceCalls=0;
+    fixture::experienceError=false; fixture::experienceAdmission.clear();
+}
+auto slot(const std::shared_ptr<LLFloaterCompileQueue>& queue)
+{
+    auto value=std::make_shared<LLCompileQueueResult>(); value->floater.owner=queue;
+    LLInventoryItem item;
+    queue->mPreprocData=new LLScriptQueueData(LLUUID(1),LLUUID(2),LLUUID(3),"mono",&item);
+    queue->mPreprocData->mFloater.owner=queue;
+    queue->mPreprocData->mResult=value; queue->mPreprocData->mGeneration=value->generation;
+    return value;
+}
+int main()
+{
+    using Code=LLAdmission::Code;
+    auto queue=std::make_shared<LLFloaterCompileQueue>(); LLCheckedHandle<LLFloaterCompileQueue> checked(LLHandle<LLFloaterCompileQueue>{queue});
+    auto target=slot(queue); auto* data=queue->mPreprocData;
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),data,LLAssetType::AT_LSL_TEXT,"encoded-source\nprocessed-output");
+    assert(target->ready && target->prepared && fixture::calls==0);
+    auto prepared=target->prepared;
+    const auto* derived=dynamic_cast<LLScriptAssetUploadWithId*>(prepared.get());
+    assert(derived && derived->target=="mono" && derived->experience==LLUUID(3));
+    fixture::admissions={Code::Busy,Code::Busy,Code::Accepted};
+    assert(admitCompileUpload(checked,"fake-capability",prepared).accepted());
+    assert(fixture::calls==3 && fixture::yields==2 && fixture::accepted==1);
+    for (auto pointer:fixture::offered) assert(pointer==prepared.get());
+    assert(prepared->output=="encoded-source\nprocessed-output");
+    LLInventoryItem duplicateItem;
+    data=new LLScriptQueueData(LLUUID(1),LLUUID(2),LLUUID(3),"mono",&duplicateItem);
+    data->mResult=target; data->mFloater.owner=queue; data->mGeneration=target->generation;
+    queue->mPreprocData=data;
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(5),data,LLAssetType::AT_LSL_TEXT,"duplicate");
+    assert(target->prepared==prepared); // duplicate cannot create another write
+    auto& pumps=LLEventPumps::instance(); const auto name="ScriptQueueItem-"+target->generation.asString();
+    pumps.active[name]=0; derived->finish(LLUUID(),LLUUID(),LLUUID(),LLSD()); assert(pumps.active[name]==1);
+    pumps.active.erase(name); derived->finish(LLUUID(),LLUUID(),LLUUID(),LLSD()); assert(pumps.active.empty());
+    reset(); fixture::admissions={Code::AllocationDeferred};
+    assert(!admitCompileUpload(checked,"fake",prepared).accepted()); assert(fixture::calls==3 && fixture::yields==2);
+    reset(); fixture::admissions={Code::Closed}; assert(!admitCompileUpload(checked,"fake",prepared).accepted());
+    assert(fixture::calls==1 && fixture::yields==0 && fixture::accepted==0);
+    reset(); fixture::admissions={Code::Busy}; assert(!admitCompileUpload(checked,"fake",prepared).accepted());
+    assert(fixture::now>=300 && fixture::calls<6010 && fixture::accepted==0);
+    reset(); fixture::admissions={Code::Busy,Code::Accepted}; fixture::onYield=[&]{ queue.reset(); };
+    bool stale=false; try { const auto admission=admitCompileUpload(checked,"fake",prepared); assert(!admission.accepted()); } catch (const std::runtime_error&) { stale=true; }
+    assert(stale && fixture::calls==1 && fixture::accepted==0);
+    reset(); queue=std::make_shared<LLFloaterCompileQueue>();
+    auto closedTarget=slot(queue); auto* closedData=queue->mPreprocData;
+    queue.reset();
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),closedData,LLAssetType::AT_LSL_TEXT,"late closed floater");
+    assert(!closedTarget->ready && !closedTarget->prepared && fixture::calls==0);
+    queue=std::make_shared<LLFloaterCompileQueue>(); checked.handle.owner=queue;
+    target=slot(queue); data=queue->mPreprocData; target.reset();
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),data,LLAssetType::AT_LSL_TEXT,"late");
+    assert(fixture::calls==0 && queue->messages==0);
+    target=slot(queue); data=queue->mPreprocData; data->mGeneration=LLUUID(900);
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),data,LLAssetType::AT_LSL_TEXT,"wrong generation"); assert(!target->ready);
+    target=slot(queue); fixture::failPrepared=true;
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),queue->mPreprocData,LLAssetType::AT_LSL_TEXT,"output");
+    assert(target->ready && target->allocationFailed && !target->prepared && fixture::calls==0);
+    reset(); target=slot(queue); queue->mCompileAborted=true;
+    LLFloaterCompileQueue::scriptPreprocComplete(LLUUID(4),queue->mPreprocData,LLAssetType::AT_LSL_TEXT,"aborted"); assert(!target->ready);
+    reset(); queue=std::make_shared<LLFloaterCompileQueue>();
+    LLHandle<LLFloaterCompileQueue> handle{queue}; auto object=std::make_shared<LLViewerObject>();
+    LLInventoryItem item; LLEventPump outer("outer");
+    fixture::admissions={Code::Busy,Code::Busy,Code::Accepted};
+    fixture::acceptedHook=[](const auto& info) {
+        auto script=std::dynamic_pointer_cast<LLScriptAssetUploadWithId>(info);
+        assert(script); LLSD result; result["compiled"]=true; script->finish(LLUUID(),LLUUID(),LLUUID(),result);
+    };
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::calls==3 && fixture::accepted==1 && fixture::waits==2 && fixture::assetRequests==1);
+    assert(LLEventPumps::instance().active.empty());
+    reset(); fixture::admissions={Code::Closed};
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::calls==1 && fixture::waits==1 && fixture::notices==1); // experience only; no refused completion wait
+    reset(); queue->mLSLProc=std::make_unique<FSLSLPreprocessor>();
+    fixture::asyncAsset=true; fixture::asyncPreprocess=true;
+    fixture::admissions={Code::Busy,Code::Accepted};
+    fixture::onYield=[] {
+        if (fixture::pendingAsset) { auto callback=std::move(fixture::pendingAsset); callback(); }
+        else if (fixture::pendingPreprocess) { auto callback=std::move(fixture::pendingPreprocess); callback(); }
+    };
+    fixture::acceptedHook=[](const auto& info) {
+        auto script=std::dynamic_pointer_cast<LLScriptAssetUploadWithId>(info);
+        assert(script && script->output=="encoded:source");
+        LLSD result; result["compiled"]=true; script->finish(LLUUID(),LLUUID(),LLUUID(),result);
+    };
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::preprocessCalls==1 && fixture::calls==2 && fixture::accepted==1 && fixture::waits==2);
+    assert(fixture::yields==3 && LLEventPumps::instance().active.empty());
+    reset(); fixture::asyncAsset=true; fixture::admissions={Code::Accepted};
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(queue->mCompileAborted && fixture::calls==0 && fixture::pendingAsset);
+    auto late=std::move(fixture::pendingAsset); late();
+    assert(fixture::preprocessCalls==0 && LLEventPumps::instance().active.empty());
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer)); assert(fixture::assetRequests==1);
+    reset(); queue->mCompileAborted=false; fixture::throwAssetBefore=true;
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer)); assert(fixture::notices==1 && fixture::calls==0);
+    reset(); queue->mCompileAborted=false; fixture::throwAssetAfter=true;
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer)); assert(fixture::notices==1 && fixture::calls==0);
+
+    reset(); queue->mCompileAborted=false; fixture::experienceAdmission={Code::Busy,Code::Accepted}; fixture::admissions={Code::Closed};
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::experienceCalls==2 && fixture::yields==1 && fixture::assetRequests==1 && fixture::calls==1);
+    reset(); fixture::experienceAdmission={Code::Unavailable};
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::waits==0 && fixture::assetRequests==0 && fixture::calls==0 && fixture::notices==1);
+    reset(); fixture::experienceError=true;
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(fixture::experienceCalls==1 && fixture::waits==1 && fixture::assetRequests==0 && fixture::calls==0);
+
+    CompileFetchSlots registry; auto context=std::make_shared<HandleScriptUserData>();
+    std::array<uintptr_t,64> tokens{};
+    for (auto& token:tokens) assert(registry.claim(context,token).accepted());
+    uintptr_t refused=0; assert(!registry.claim(context,refused).accepted() && refused==0);
+    registry.release(tokens[0]); uintptr_t replacement=0; assert(registry.claim(context,replacement).accepted());
+    assert(replacement!=tokens[0] && !registry.take(tokens[0]) && registry.take(replacement)==context);
+    registry.sequence=(std::numeric_limits<uintptr_t>::max)(); assert(!registry.claim(context,refused).accepted());
+    for (auto token:tokens) registry.release(token);
+    for (const auto& slot:sCompileFetchSlots.slots) assert(!slot.context && !slot.token);
+
+    reset(); queue->mCompileAborted=false; fixture::asyncAsset=true; fixture::throwAssetAfter=true;
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(queue->mCompileAborted && fixture::notices==1 && fixture::pendingAsset && fixture::calls==0);
+    { auto callback=std::move(fixture::pendingAsset); callback(); }
+    assert(fixture::preprocessCalls==0); // throw after publication cannot leave dangling user data
+    reset(); queue=std::make_shared<LLFloaterCompileQueue>(); handle.owner=queue;
+    fixture::asyncAsset=true; fixture::onYield=[&]{ queue.reset(); };
+    bool closed=false;
+    try { LLFloaterCompileQueue::processScript(handle,object,&item,outer); }
+    catch (const std::runtime_error&) { closed=true; }
+    assert(closed && fixture::pendingAsset);
+    { auto callback=std::move(fixture::pendingAsset); callback(); }
+    assert(LLEventPumps::instance().active.empty() && fixture::calls==0);
+    reset(); queue=std::make_shared<LLFloaterCompileQueue>(); handle.owner=queue;
+    queue->mLSLProc=std::make_unique<FSLSLPreprocessor>(); fixture::asyncPreprocess=true;
+    fixture::onYield=[] { throw std::bad_alloc(); };
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer));
+    assert(queue->mCompileAborted && fixture::notices==1 && fixture::pendingPreprocess && fixture::calls==0);
+    { auto callback=std::move(fixture::pendingPreprocess); callback(); }
+    assert(!queue->mPreprocData && LLEventPumps::instance().active.empty());
+    assert(LLFloaterCompileQueue::processScript(handle,object,&item,outer)); assert(fixture::assetRequests==1);
+    for (const auto& slot:sCompileFetchSlots.slots) assert(!slot.context && !slot.token);
+
+}

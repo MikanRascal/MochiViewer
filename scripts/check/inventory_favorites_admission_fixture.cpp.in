@@ -1,0 +1,105 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <vector>
+#include <list>
+using F64=double;using F32=float;
+static int fault=-1;
+void*operator new(size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+struct LLUUID{int value=0;static const LLUUID null;bool isNull()const{return !value;}bool notNull()const{return value;}void setNull(){value=0;}bool operator<(LLUUID r)const{return value<r.value;}bool operator==(LLUUID r)const{return value==r.value;}};const LLUUID LLUUID::null{};
+using uuid_vec_t=std::vector<LLUUID>;
+@ADMISSION@
+namespace SLWearableFavorites{
+using folder_callback_t=std::function<void(const LLUUID&)>;
+const std::string PARENT_FOLDER_NAME="parent",FOLDER_NAME="favorites";
+LLUUID getFolderID();LLAdmission ensureFolder(const folder_callback_t&);bool canFavorite(const LLUUID&);void add(const uuid_vec_t&);void remove(const uuid_vec_t&);
+}
+struct LLApp{static bool isExiting(){return false;}};static bool gDisconnected=false;
+struct LLTimer{static inline double now=0;static double getTotalSeconds(){return now;}};
+template<class T>using LLConstPointer=const T*;
+struct LLInventoryObject{@OBJECT_LIST@LLUUID id;LLUUID getUUID()const{return id;}LLUUID getLinkedUUID()const{return id;}int getActualType()const{return 1;}};
+using LLViewerInventoryItem=LLInventoryObject;
+struct LLInventoryCallback{};template<class T>using LLPointer=std::shared_ptr<T>;
+struct LLAssetType{static constexpr int AT_LINK=1;};
+namespace LLFolderType{constexpr int FT_NONE=0;}
+static LLAdmission::Code folderNext=LLAdmission::Code::Busy,linkNext=LLAdmission::Code::Busy;
+static unsigned folderWrites=0,linkWrites=0,notices=0,deleteWrites=0;static bool parentExists=false,folderExists=false;
+static LLInventoryObject items[121];
+using inventory_func_type=std::function<void(const LLUUID&)>;
+struct LLInventoryModel{
+using inventory_func_type=std::function<void(const LLUUID&)>;using item_array_t=std::vector<const LLInventoryObject*>;
+const LLInventoryObject*getItem(LLUUID id){return id.value>0&&id.value<=120?&items[id.value]:nullptr;}bool isObjectDescendentOf(LLUUID,LLUUID){return true;}
+inventory_func_type held;bool isInventoryUsable(){return true;}LLUUID getRootFolderID(){return{1};}
+LLAdmission createNewCategory(const LLUUID&,int,const std::string&,const inventory_func_type& cb)
+{if(folderNext!=LLAdmission::Code::Accepted)return LLAdmission::refused(folderNext);held=cb;++folderWrites;return LLAdmission::admitted();}
+}gInventory;
+struct LLInventoryModelBackgroundFetch{static LLInventoryModelBackgroundFetch&instance(){static LLInventoryModelBackgroundFetch s;return s;}void start(LLUUID,bool){}};
+static bool failPoll=false;
+void doPeriodically(bool(*)(),float){if(failPoll)throw std::bad_alloc();}
+bool inventory_operation_admitted(const LLAdmission& r){if(!r.accepted())++notices;return r.accepted();}
+LLUUID SLWearableFavorites::getFolderID(){return{folderExists?3:0};}
+bool SLWearableFavorites::canFavorite(const LLUUID&id){return id.value>0;}
+LLAdmission remove_inventory_item(LLUUID,const LLPointer<LLInventoryCallback>&){if(linkNext!=LLAdmission::Code::Accepted)return LLAdmission::refused(linkNext);++deleteWrites;return LLAdmission::admitted();}
+namespace {
+constexpr float FETCH_POLL_SECS=0.5f;constexpr double FETCH_TIMEOUT_SECS=30.;
+LLUUID find_child_folder(LLUUID,const std::string&){return{parentExists?2:0};}
+bool folder_fetched(LLUUID){return true;}
+const LLViewerInventoryItem* original_of(LLUUID id){return id.value>0&&id.value<=120?&items[id.value]:nullptr;}
+static bool collectAll=false;
+void collect_favorite_links(LLUUID,LLInventoryModel::item_array_t& links){if(collectAll)for(unsigned i=1;i<=120;++i)links.push_back(&items[i]);}
+@FOLDER@
+@ENSURE@
+static std::array<unsigned,121> sent{};
+LLAdmission link_inventory_array_verified(LLUUID,const LLInventoryObject::const_object_list_t&objects,const LLPointer<LLInventoryCallback>&,size_t&cursor)
+{if(linkNext!=LLAdmission::Code::Accepted)return LLAdmission::refused(linkNext);cursor=std::min(size_t(50),objects.size());auto it=objects.begin();for(size_t i=0;i<cursor;++i,++it){assert(!sent[(*it)->id.value]);++sent[(*it)->id.value];}linkWrites+=cursor;return LLAdmission::admitted();}
+@ADD@
+int main()
+{
+    for(unsigned i=1;i<=120;++i)items[i].id.value=i;
+    unsigned callbacks=0;SLWearableFavorites::folder_callback_t callback=[&](LLUUID){++callbacks;};
+    failPoll=true;assert(SLWearableFavorites::ensureFolder(callback).code()==LLAdmission::Code::AllocationDeferred&&!callbacks&&!sWaiterCount&&!sBusy);failPoll=false;
+    assert(SLWearableFavorites::ensureFolder(callback).accepted());
+    for(unsigned i=1;i<16;++i)assert(SLWearableFavorites::ensureFolder(callback).accepted());
+    assert(SLWearableFavorites::ensureFolder(callback).code()==LLAdmission::Code::Busy&&sWaiterCount==16);
+    for(unsigned i=0;i<3;++i){assert(!folder_source_tick());}assert(!folderWrites&&!callbacks);
+    folderNext=LLAdmission::Code::AllocationDeferred;
+    for(unsigned i=0;i<3;++i){assert(!folder_source_tick());}assert(sFolderPaused&&!callbacks&&sWaiterCount==16);
+    sFolderPaused=false;folderNext=LLAdmission::Code::Accepted;assert(!folder_source_tick()&&folderWrites==1&&sFolderWaiting);
+    // Waiting for an accepted response never reissues a create.
+    for(unsigned i=0;i<5;++i){assert(!folder_source_tick());}assert(folderWrites==1);
+    parentExists=true;auto done=std::move(gInventory.held);done({2});assert(!sFolderWaiting&&!callbacks);
+    assert(!folder_source_tick()&&folderWrites==2);done=std::move(gInventory.held);done({});assert(callbacks==16&&!sBusy);
+    for(unsigned i=0;i<4;++i){assert(folder_source_tick());}assert(folderWrites==2);
+    parentExists=true;folderExists=false;
+    uuid_vec_t ids;for(int i=1;i<=120;++i)ids.push_back({i});
+    SLWearableFavorites::add(ids);favorite_source_tick();assert(sFavoriteSource.waiting);
+    folder_source_tick();assert(sFolderWaiting);done=std::move(gInventory.held);done({});
+    assert(sFavoriteSource.folderFailed&&sFavoriteSource.paused);
+    auto writesBefore=folderWrites;SLWearableFavorites::add(ids);favorite_source_tick();assert(folderWrites==writesBefore&&sFavoriteSource.folderFailed);
+    folderExists=true;SLWearableFavorites::add(ids);assert(!sFavoriteSource.folderFailed&&!sFavoriteSource.paused);
+    sFavoriteSource.active=false;sFavoriteSource.ids.clear();
+    SLWearableFavorites::add(ids);assert(sFavoriteSource.active&&sFavoriteSource.ids.size()==120);
+    favorite_source_tick();assert(!sFavoriteSource.waiting&&sFavoriteSource.folder.notNull());
+    for(unsigned i=0;i<3;++i){favorite_source_tick();}assert(sFavoriteSource.cursor==0&&!linkWrites);
+    linkNext=LLAdmission::Code::Accepted;favorite_source_tick();assert(sFavoriteSource.cursor==50&&linkWrites==50);
+    linkNext=LLAdmission::Code::Busy;favorite_source_tick();assert(sFavoriteSource.cursor==50&&linkWrites==50);
+    linkNext=LLAdmission::Code::Closed;favorite_source_tick();assert(sFavoriteSource.paused&&sFavoriteSource.ids.size()==120);
+    SLWearableFavorites::add(ids);assert(!sFavoriteSource.paused&&sFavoriteSource.cursor==50);
+    linkNext=LLAdmission::Code::Accepted;favorite_source_tick();assert(sFavoriteSource.cursor==100);assert(favorite_source_tick()&&!sFavoriteSource.active&&linkWrites==120);
+    uuid_vec_t huge(65537);auto previous=notices;SLWearableFavorites::add(huge);assert(notices==previous+1&&!sFavoriteSource.active);
+    failPoll=true;SLWearableFavorites::add(ids);failPoll=false;assert(!sFavoriteSource.active);
+    collectAll=true;SLWearableFavorites::remove(ids);assert(sFavoriteSource.active&&sFavoriteSource.removing);
+    linkNext=LLAdmission::Code::Busy;favorite_source_tick();assert(!sFavoriteSource.cursor&&!deleteWrites);
+    linkNext=LLAdmission::Code::Accepted;favorite_source_tick();assert(sFavoriteSource.cursor==1&&deleteWrites==1);
+    linkNext=LLAdmission::Code::AllocationDeferred;for(unsigned i=0;i<3;++i){favorite_source_tick();}assert(sFavoriteSource.paused&&sFavoriteSource.cursor==1);
+    SLWearableFavorites::remove(ids);linkNext=LLAdmission::Code::Accepted;for(unsigned i=1;i<120;++i){favorite_source_tick();}assert(!sFavoriteSource.active&&deleteWrites==120);
+    std::cout<<"actual favorites bounded source + cursor admission PASS\n";
+}

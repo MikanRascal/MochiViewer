@@ -1,0 +1,135 @@
+// Exact production queue/state/API; deterministic worker/pool/UI boundaries.
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+static bool failNew = false;
+void* operator new(std::size_t size) { if (std::exchange(failNew,false)) throw std::bad_alloc(); if (auto p=std::malloc(size?size:1)) return p; throw std::bad_alloc(); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+using S32=int; using U32=unsigned; using F64=double;
+struct LLUUID { unsigned value=0; static const LLUUID null; static LLUUID generateNewID(){ static unsigned n=0; return {++n}; } };
+const LLUUID LLUUID::null{};
+@ADMISSION@
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;
+struct LLApp { static inline bool exiting=false; static bool isExiting(){return exiting;} };
+struct LLFrameTimer { static inline double now=0; static double getTotalSeconds(){return now;} };
+struct LLUploadTracker { using batch_t=U32; static LLUploadTracker& instance(){static LLUploadTracker tracker;return tracker;} bool isCancelled(U32)const{return false;} void cancelled(U32){} };
+namespace LL { struct ThreadPool { void close(){} }; }
+struct IdleCallbacks { void addFunction(void(*)(void*),void*){} void deleteFunction(void(*)(void*),void*){} } gIdleCallbacks;
+template<class T> struct LLSingleton { static inline T* current=nullptr; static bool instanceExists(){return current;} static T& instance(){assert(current);return *current;} };
+#define LLSINGLETON(T) public: T()
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+struct LLResourceUploadInfo
+{
+    bool mSourceQueued=false, worker=false;
+    unsigned before=0, worked=0, cancelled=0;
+    size_t charge=64;
+    std::function<void()> release, wake;
+    bool deferred=false;
+    void setAdmissionWake(std::function<void()> fn){wake=std::move(fn);}
+    bool admissionDeferred()const{return deferred;}
+    LLAdmission::Code deferredCode()const{return LLAdmission::Code::Busy;}
+    bool retainedBytes(size_t limit,size_t& bytes)const noexcept {bytes=charge;return bytes<=limit;}
+    bool needsWorkerPrepare()const{return worker;}
+    void beginWorkerPrepare(){++before;} void prepareOnWorker(){++worked;}
+    void setPipelineRelease(std::function<void()> fn){release=std::move(fn);}
+    bool countsAsBatchItem()const{return true;} unsigned getBatchId()const{return 0;}
+    void discardPrepared(){} void onCancelled(){++cancelled;}
+};
+struct LLViewerAssetUpload
+{
+    static inline LLAdmission::Code next=LLAdmission::Code::Busy;
+    static inline unsigned calls=0;
+    static inline std::vector<std::shared_ptr<LLResourceUploadInfo>> sent;
+    static LLAdmission EnqueueUploadCoproc(const std::string&,const std::shared_ptr<LLResourceUploadInfo>& info)
+    {
+        ++calls;
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        sent.push_back(info);return LLAdmission::admitted();
+    }
+};
+@CLASS@
+@STATES@
+@METHODS@
+bool LLUploadQueue::runOnWorker(std::function<void()> work,std::function<void()> done){work();done();return true;}
+static void tick(LLUploadQueue& queue){LLFrameTimer::now+=.3;queue.pump();}
+static void answerAll(){auto sent=std::move(LLViewerAssetUpload::sent);LLViewerAssetUpload::sent.clear();for(auto info:sent)if(info->release){auto done=std::move(info->release);done();}}
+int main()
+{
+    unsigned callbacks=0;
+    const std::string url="https://fake.invalid/FAKE";
+    {
+        LLUploadQueue queue;LLUploadQueue::current=&queue;
+        auto info=std::make_shared<LLResourceUploadInfo>();
+        failNew=true;
+        auto refused=queue.submit(url,info);
+        assert(!refused.accepted()&&refused.retryLater()&&!info->mSourceQueued&&queue.waitingCount()==0);
+        info->charge=LL_ADMISSION_BYTE_LIMIT;
+        refused=queue.submit(url,info);
+        assert(refused.code()==LLAdmission::Code::TooLarge&&!info->mSourceQueued);
+        info->charge=64;info->worker=true;
+        assert(queue.submit(url,info).accepted());
+        assert(info->mSourceQueued&&info->before==0&&callbacks==0);
+        tick(queue);assert(info->before==1&&info->worked==1);
+        tick(queue);tick(queue);assert(LLViewerAssetUpload::calls==2&&queue.waitingCount()==1&&info->cancelled==0);
+        LLViewerAssetUpload::next=LLAdmission::Code::Accepted;
+        tick(queue);const auto count=LLViewerAssetUpload::calls;
+        tick(queue);assert(LLViewerAssetUpload::calls==count&&queue.waitingCount()==1);
+        answerAll();assert(queue.waitingCount()==0&&!info->mSourceQueued);
+        info->worker=false;
+        LLViewerAssetUpload::next=LLAdmission::Code::AllocationDeferred;
+        assert(queue.submit(url,info).accepted());
+        tick(queue);tick(queue);tick(queue);const auto paused=LLViewerAssetUpload::calls;
+        tick(queue);assert(LLViewerAssetUpload::calls==paused&&queue.waitingCount()==1);
+        LLViewerAssetUpload::next=LLAdmission::Code::Accepted;queue.resume();tick(queue);answerAll();
+        assert(queue.waitingCount()==0);
+        // Exception after a source continuation entered is NOT proof of
+        // refusal. Even explicit resume must not replay an uncertain write.
+        unsigned entered=0;
+        LLUploadQueue::Job uncertain; uncertain.mRetainedBytes=64;
+        uncertain.mAfter=[&](std::function<void()>) -> LLAdmission {++entered;throw std::bad_alloc();};
+        assert(queue.submit(uncertain).accepted());tick(queue);queue.resume();tick(queue);
+        assert(entered==1&&queue.waitingCount()==1);
+        auto unknown=queue.mState->jobs[0];assert(unknown&&unknown->uncertain);
+        unknown->release();assert(queue.waitingCount()==0);
+        // Native legacy controllers also use typed Job.mInfo. The generic
+        // entry must reject a second source and release the marker exactly once.
+        LLUploadQueue::Job legacy;legacy.mRetainedBytes=64;legacy.mInfo=info;
+        legacy.mAfter=[](std::function<void()>){return LLAdmission::refused(LLAdmission::Code::Busy);};
+        assert(queue.submit(legacy).accepted()&&info->mSourceQueued);
+        assert(queue.submit(legacy).code()==LLAdmission::Code::Busy&&queue.waitingCount()==1);
+        tick(queue);queue.mState->jobs[0]->release();assert(!info->mSourceQueued&&queue.waitingCount()==0);
+        // Fill parent slots. A retained child can still progress using reserved credits.
+        LLUploadQueue::Job job;job.mName="fake";job.mRetainedBytes=1;
+        job.mAfter=[](std::function<void()>){return LLAdmission::refused(LLAdmission::Code::Busy);};
+        for(unsigned i=0;i<LLUploadQueue::State::PARENT_JOBS;++i)assert(queue.submit(job).accepted());
+        refused=queue.submit(job);assert(refused.code()==LLAdmission::Code::Busy);
+        queue.mState->dispatching=true;
+        for(unsigned i=LLUploadQueue::State::PARENT_JOBS;i<LLUploadQueue::State::MAX_JOBS;++i)assert(queue.submit(job).accepted());
+        assert(!queue.submit(job).accepted());queue.mState->dispatching=false;
+        // Explicit test teardown emulates each accepted operation completing.
+        for(auto p:queue.mState->jobs){if(!p)continue;p->phase=LLUploadQueue::Pending::Phase::Done;}
+        queue.mState->jobs={};queue.mState->count=queue.mState->parentCount=queue.mState->bytes=queue.mState->parentBytes=0;
+        LLUploadQueue::Job large=job;large.mRetainedBytes=16*1024*1024;
+        assert(queue.submit(large).accepted());
+        assert(!queue.submit(large).accepted()); // parent retained-byte waterline independent of count
+        queue.mState->jobs={};queue.mState->count=queue.mState->parentCount=queue.mState->bytes=queue.mState->parentBytes=0;
+        auto held=std::make_shared<LLResourceUploadInfo>();
+        assert(queue.submit(url,held).accepted());
+        const auto weak=std::weak_ptr<LLResourceUploadInfo>(held);held.reset();
+        LLApp::exiting=true;
+        assert(queue.submit(job).code()==LLAdmission::Code::Closed);
+        assert(!weak.expired()); // accepted source retained at shutdown, no callback from destructor
+    }
+    LLUploadQueue::current=nullptr;
+    assert(callbacks==0&&LLUploadQueue::retainedState()->count==1);
+    std::cout<<"canonical source ownership/refusal/count/bytes/preparation/paused/resume/shutdown cases passed\n";
+}

@@ -1,0 +1,37 @@
+{
+  "status": "inspected",
+  "count": 12,
+  "renderer": "coordinator-authorized read-only standalone executable; llvmpipe; dark; scale 1; 1920x1080",
+  "notes": [
+    "All nine areas show actual settings and in-area headers; no sidebar-duplicate landing.",
+    "Graphics presets visible; main and advanced graphics rows share an area.",
+    "Search spans areas with highlighted groups and rows.",
+    "Changed and Account search show scope/default/reset treatment and restart badge.",
+    "Building texture/item editors and autoresponse drop target retained beyond original audit.",
+    "Textarea value attribute preserves punctuation; samples use shipped defaults and illustrative values only.",
+    "Native viewer/controller execution is not covered by these inert images."
+  ],
+  "production_files": {
+    "indra/newview/llnewuiwindowdocs.h": "93f67550f7e5c4ef04536ea7e4043fa38fc5a5d3025164ccd17770cff8ac00b7",
+    "indra/newview/llnewuiprefsview.h": "3cc29cdfc741943dcc2f5b13af8afa107d1a01308a2f5df144d71cb1d3890882",
+    "indra/newview/llnewuiprefsmodel.h": "67e12672a5fbe412fe5e9352caf54a17da1c87ba3f7b4527f582f310f5630269",
+    "design/prefs-impl/catalog.json": "099c2113483d21edb2c9d05283f4a5a48e18c70fb9871b9e6f5cb0a30cd152ca"
+  },
+  "pngs": {
+    "account-search_1920x1080_1.png": "d0e21d44eec44225e1d06512b05ef505b1fba953529b0faeeaf778f4a0c480ca",
+    "area-0_1920x1080_1.png": "ec0f1d0460d6c6d30cc520bc37f6fa45362fb63bd20637cabab3f66d6560bc15",
+    "area-1_1920x1080_1.png": "bad0eb82903945107a6bb9d7d9044bf3fb958788c4238e5d20ca33aae4ec62ae",
+    "area-2_1920x1080_1.png": "25df52a7e40a1b6be27a76b62ddfcfac4eed759ba5034d23d5b1705d6aa6e8a7",
+    "area-3_1920x1080_1.png": "9595cab7495755671db2cc3187fc1eee36dd794c06d292563b6183bd3ccd871e",
+    "area-4_1920x1080_1.png": "fbbf8f284d7537e3992a3901556d82317cd06a222d4bf429c416f18f36f167b1",
+    "area-5_1920x1080_1.png": "a314e5906bf42e05e612ea8b6ba8714647d99f4a1ee962fe0acd45fceacda385",
+    "area-6_1920x1080_1.png": "e69e33213c053f8282d5ca0ae1d3213e189b55934b81345991d2fd6e870866a7",
+    "area-7_1920x1080_1.png": "2b0d79aaa192f9aa3370bb7cccffcb92a6db8a6f7ce5c1164d040f928ee88510",
+    "area-8_1920x1080_1.png": "6c811077adfc00cd9544bc5015ac5e3f11b235482cfc6eb3242f5e9330465163",
+    "changed_1920x1080_1.png": "39b22a4aacc236a732d92fa191c64abd1ca1e9d409e5f55df5a52b7a338a1e60",
+    "search-shadow_1920x1080_1.png": "9ad8fd3db2a8a41e50eac2520bf7277b008d7d3162835a7d20cebbffbae5b6df"
+  },
+  "source_check_log": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/source-final.log",
+  "source_check_log_sha256": "4d0185f95f4f472a816e04bbbcb6afa145bc45c62ba4bcfdcd529a0518326cf4",
+  "shared_rml_lab_changes": []
+}

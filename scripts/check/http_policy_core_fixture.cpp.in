@@ -1,0 +1,276 @@
+#include "httppolicyrole.h"
+// Compile production policy methods, queues and request setup with inert transport.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+static unsigned failCount = 0;
+static std::size_t failSize = 0;
+void* operator new(std::size_t bytes)
+{
+    if (failCount && (!failSize || failSize == bytes)) { --failCount; throw std::bad_alloc(); }
+    if (void* p = std::malloc(bytes)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+#define _LLCORE_HTTP_COMMON_H_
+#define LLCOREINT__REFCOUNTED_H_
+namespace boost { struct noncopyable {}; }
+using U32 = std::uint32_t;
+using F64 = double;
+namespace LLCore { using HttpTime = std::uint64_t; using HttpHandle = void*; }
+#include "httpoptions.cpp"
+#include "llnetworkmetrics.h"
+#define LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+static const char* LOG_CORE = "fixture";
+static LLCore::HttpTime clockUsec = 1000000;
+static unsigned sleeps = 0;
+static void ms_sleep(U32 delay) { assert(delay == 10); ++sleeps; }
+static LLCore::HttpTime totalTime() { return clockUsec; }
+template <typename T, typename U, typename V> T llclamp(T value, U low, V high)
+{ return (std::max)(T(low), (std::min)(value, T(high))); }
+
+#define _LLCORE_HTTP_OPREQUEST_H_
+namespace LLCore
+{
+struct HttpStatus
+{
+    static constexpr int LLCORE = 2;
+    inline static unsigned constructions = 0;
+    inline static int live = 0;
+    int code = 0;
+    HttpStatus() { ++constructions; ++live; }
+    HttpStatus(int, int value) : code(value) { ++constructions; ++live; }
+    HttpStatus(const HttpStatus& rhs) : code(rhs.code) { ++live; }
+    HttpStatus& operator=(const HttpStatus&) = default;
+    ~HttpStatus() { --live; }
+};
+// Use the production error declaration; HE_QUEUE_FULL is not a fake HTTP status.
+@ERRORS@
+struct HttpRequest
+{
+    using policy_t = unsigned;
+    static constexpr policy_t DEFAULT_POLICY_ID = 0;
+    static constexpr policy_t INVALID_POLICY_ID = ~policy_t(0);
+};
+struct HttpService;
+struct BufferArray { void addRef() {} };
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; };
+struct HttpOpRequest
+{
+    using ptr_t = std::shared_ptr<HttpOpRequest>;
+    HttpRequest::policy_t mReqPolicy = 0;
+    HttpOptions::Priority mReqPriority = HttpOptions::Priority::Normal;
+    bool mPolicyReadyRejected = false;
+    unsigned id = 0, sends = 0, completions = 0, cancellations = 0;
+    HttpStatus mStatus;
+    int mPolicyRetries = 0, mPolicy503Retries = 0;
+    HttpTime mPolicyRetryAt = 0;
+    uint64_t mMetricsEnqueuedUsec = 0;
+    unsigned mProcFlags = 0;
+    static constexpr unsigned PF_SAVE_HEADERS = 2, PF_USE_RETRY_AFTER = 4;
+    std::string mReqURL;
+    BufferArray* mReqBody = nullptr;
+    HttpHeaders::ptr_t mReqHeaders;
+    HttpOptions::ptr_t mReqOptions;
+    int mPolicyRetryLimit = HTTP_RETRY_COUNT_DEFAULT, mTracing = 0;
+    bool mAnonymous = false;
+    HttpTime mPolicyMinRetryBackoff = 0, mPolicyMaxRetryBackoff = 0;
+    bool failCompletion = false, pending = false;
+    HttpHandle getHandle() { return this; }
+    void setupCommon(HttpRequest::policy_t, const std::string&, BufferArray*, const HttpOptions::ptr_t&, const HttpHeaders::ptr_t&);
+    void stageFromReady(HttpService*);
+    void stageFromActive(HttpService*)
+    {
+        // Service-owned Pending/Committed contract stub: test only the policy
+        // boundary. Actual service publication/fault tests belong to #1737.
+        pending = true;
+        if (failCompletion) throw std::bad_alloc();
+        if (!completions) ++completions;
+        pending = false;
+    }
+    void cancel() { ++cancellations; }
+};
+}
+#include "_httpreadyqueue.h"
+#include "_httpretryqueue.h"
+namespace LLCore
+{
+struct HttpPolicyClass
+{
+    long mBusyBackoffMaxMs = 0, mThrottleRate = 0, mConnectionLimit = 1;
+};
+struct HttpLibcurl
+{
+    std::array<int, HTTP_POLICY_CLASS_LIMIT> active{};
+    std::array<HttpOpRequest*, 10000> started{};
+    unsigned count = 0;
+    bool hasPending() const { return false; }
+    int getActiveCountInClass(unsigned policy) { return active[policy]; }
+};
+struct HttpService
+{
+    enum ELoopSpeed { NORMAL = 0, REQUEST_SLEEP = 1 };
+    HttpLibcurl transport;
+    HttpLibcurl& getTransport() { return transport; }
+};
+void HttpOpRequest::stageFromReady(HttpService* service)
+{
+    assert(!mPolicyReadyRejected);
+    ++sends;
+    ++service->transport.active[mReqPolicy];
+    assert(service->transport.count < service->transport.started.size());
+    service->transport.started[service->transport.count++] = this;
+}
+struct HttpPolicy
+{
+    struct ClassState;
+    using class_list_t = std::vector<ClassState*>;
+    class_list_t mClasses;
+    HttpService* mService;
+    explicit HttpPolicy(HttpService*);
+    ~HttpPolicy();
+    HttpRequest::policy_t createPolicyClass();
+    void shutdown();
+    void addOp(const HttpOpRequest::ptr_t&);
+    HttpService::ELoopSpeed processReadyQueue();
+    bool cancel(HttpHandle);
+};
+@CLASS@
+@METHODS@
+@SETUP@
+}
+using namespace LLCore;
+static auto request(unsigned id, unsigned policy = 0, bool critical = false)
+{
+    auto op = std::make_shared<HttpOpRequest>();
+    op->id = id;
+    op->mReqPolicy = policy;
+    if (critical) op->mReqPriority = HttpOptions::Priority::Critical;
+    return op;
+}
+int main()
+{
+    (void)LOG_CORE;
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        const int alive = HttpStatus::live;
+        failCount = 3;
+        assert(policy.createPolicyClass() == HttpRequest::INVALID_POLICY_ID);
+        assert(policy.mClasses.size() == 1 && sleeps == 2 && HttpStatus::live == alive);
+        failSize = 2 * sizeof(void*); failCount = 3; sleeps = 0;
+        assert(policy.createPolicyClass() == HttpRequest::INVALID_POLICY_ID);
+        assert(policy.mClasses.size() == 1 && sleeps == 2 && HttpStatus::live == alive);
+        failSize = 0; failCount = 2; sleeps = 0;
+        assert(policy.createPolicyClass() == 1 && sleeps == 2);
+        assert(policy.mClasses.size() == 2);
+    }
+    {
+        auto options = std::make_shared<HttpOptions>();
+        options->setPriority(HttpOptions::Priority::Critical);
+        HttpOpRequest op;
+        op.setupCommon(7, "fixture", nullptr, options, {});
+        assert(op.mReqPolicy == 7 && op.mReqPriority == HttpOptions::Priority::Critical);
+        assert(op.mPolicyRetryLimit == HTTP_RETRY_COUNT_DEFAULT);
+        HttpOpRequest defaults;
+        defaults.setupCommon(0, "fixture", nullptr, {}, {});
+        assert(defaults.mReqPriority == HttpOptions::Priority::Normal);
+    }
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        std::vector<HttpOpRequest::ptr_t> ops;
+        for (unsigned i = 0; i < HttpReadyQueue::CAPACITY; ++i)
+        {
+            ops.push_back(request(i));
+            policy.addOp(ops.back());
+        }
+        auto rejected = request(9999);
+        const unsigned statuses = HttpStatus::constructions;
+        policy.addOp(rejected);
+        assert(HttpStatus::constructions == statuses); // cached status copy only
+        assert(rejected->mStatus.code == HE_QUEUE_FULL && rejected->completions == 1 && rejected->sends == 0);
+        assert(policy.mClasses[0]->mReadyQueue.size() == HttpReadyQueue::CAPACITY);
+        assert(policy.cancel(ops[100]->getHandle()) && ops[100]->cancellations == 1);
+        assert(!policy.cancel(ops[100]->getHandle()));
+        // Precommit completion failure: policy keeps the sticky no-send outcome
+        // even if a caller later re-enters staging after capacity becomes free.
+        policy.addOp(ops[100]);
+        auto failed = request(10000);
+        failed->failCompletion = true;
+        try { policy.addOp(failed); assert(false); } catch (const std::bad_alloc&) {}
+        assert(failed->mPolicyReadyRejected && failed->pending && !failed->sends);
+        assert(policy.cancel(ops[101]->getHandle()));
+        failed->failCompletion = false;
+        policy.addOp(failed);
+        assert(failed->completions == 1 && failed->mStatus.code == HE_QUEUE_FULL && !failed->sends);
+    }
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        auto normal = request(1);
+        auto critical = request(2, 0, true);
+        auto retry = request(3);
+        policy.addOp(normal); policy.addOp(critical);
+        policy.mClasses[0]->mRetryQueue.push(retry);
+        unsigned otherStarts = 0, normalStarts = 0;
+        for (unsigned i = 0; i < 1000; ++i)
+        {
+            service.transport.active[0] = 0;
+            policy.processReadyQueue(); // one class slot per turn
+            HttpOpRequest* started = service.transport.started[service.transport.count - 1];
+            if (started == normal.get())
+            {
+                assert(otherStarts <= 24); otherStarts = 0; ++normalStarts;
+                policy.addOp(normal);
+            }
+            else
+            {
+                ++otherStarts;
+                if (started == retry.get()) policy.mClasses[0]->mRetryQueue.push(retry);
+                else policy.addOp(critical);
+            }
+        }
+        assert(normalStarts >= 40 && normal->sends && critical->sends && retry->sends);
+    }
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        policy.createPolicyClass();
+        policy.createPolicyClass();
+        policy.mClasses[0]->mOptions.mConnectionLimit = 8; // default full
+        policy.mClasses[1]->mOptions.mConnectionLimit = 6; // inventory full
+        policy.mClasses[2]->mOptions.mConnectionLimit = 4; // caps independent
+        service.transport.active[0] = 8; service.transport.active[1] = 6;
+        auto inventory = request(1, 1), caps = request(2, 2, true);
+        policy.addOp(inventory); policy.addOp(caps); policy.processReadyQueue();
+        assert(!inventory->sends && caps->sends == 1);
+        auto normal = request(3, 2);
+        policy.addOp(normal);
+        policy.mClasses[2]->mBusyUntil = clockUsec + 100;
+        policy.mClasses[2]->mOptions.mBusyBackoffMaxMs = 100;
+        policy.processReadyQueue(); assert(!normal->sends);
+        clockUsec += 200;
+        policy.mClasses[2]->mOptions.mThrottleRate = 1;
+        policy.mClasses[2]->mTokenTime = clockUsec;
+        policy.mClasses[2]->mTokens = 0;
+        policy.processReadyQueue(); assert(!normal->sends);
+        clockUsec += 1000000;
+        policy.processReadyQueue(); assert(normal->sends == 1);
+    }
+    assert(HttpStatus::live == 0);
+}

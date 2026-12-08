@@ -1,0 +1,518 @@
+// Compile the entire production client against a deterministic CPU transport.
+// These stand-ins do no I/O and never invoke a production message handler.
+#include "lleventpoll.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <new>
+#include <sstream>
+#include <variant>
+#include <vector>
+static double fakeNow = 0.;
+static int preparationFailures = 0, handlerFailures = 0, dispatchCalls = 0, dispatchMode = 0;
+static int preparationStage = 2;
+static unsigned parseCalls = 0;
+static int parseFailures = 0;
+static int postBoundaryFault = 0, cancelBoundaryFault = 0, bodyPreparationFailures = 0;
+static void failPreparation(int stage) {
+    if (preparationFailures && preparationStage == stage) { --preparationFailures; throw std::bad_alloc(); }
+}
+static bool admit = true;
+static std::string observedSender;
+using U64 = unsigned long long;
+template<class T> struct LLPointer: std::shared_ptr<T> {
+    LLPointer() = default;
+    LLPointer(T* ptr): std::shared_ptr<T>(ptr) {}
+};
+struct LLSD {
+    using Integer = int;
+    using Map = std::map<std::string, LLSD>;
+    using Array = std::vector<LLSD>;
+    std::variant<std::monostate, bool, int, std::string, Map, Array> value;
+    LLSD() = default;
+    LLSD(bool v): value(v) {}
+    LLSD(int v): value(v) {}
+    LLSD(const char* v): value(std::string(v)) {}
+    LLSD(const std::string& v): value(v) {}
+    static LLSD emptyArray() { LLSD v; v.value = Array(); return v; }
+    LLSD& operator[](const char* key) {
+        if (std::string(key) == "sender") failPreparation(2);
+        if (!isMap()) value = Map();
+        return std::get<Map>(value)[key];
+    }
+    const LLSD& operator[](const char* key) const {
+        if (std::string(key) == "body") failPreparation(3);
+        static const LLSD undefined;
+        if (!isMap()) return undefined;
+        auto found = std::get<Map>(value).find(key);
+        return found == std::get<Map>(value).end() ? undefined : found->second;
+    }
+    const LLSD& operator[](int index) const { return std::get<Array>(value).at(index); }
+    bool isUndefined() const { return std::holds_alternative<std::monostate>(value); }
+    bool isMap() const { return std::holds_alternative<Map>(value); }
+    bool isArray() const { return std::holds_alternative<Array>(value); }
+    bool has(const char* key) const { return isMap() && std::get<Map>(value).count(key); }
+    int size() const { return isArray() ? int(std::get<Array>(value).size()) : 0; }
+    std::string asString() const { failPreparation(1); return std::get<std::string>(value); }
+    void append(LLSD v) { std::get<Array>(value).push_back(std::move(v)); }
+    bool operator==(const LLSD& other) const { return value == other.value; }
+    bool operator!=(const LLSD& other) const { return !(*this == other); }
+};
+namespace LLNetworkMetrics {
+enum class PollEnd { Timeout, Http502, Http504, Empty200, Events200, Other };
+enum class PollCancel { Explicit, Http404, LibraryError, Exhausted, Shutdown };
+struct Poll { uint64_t endedUsec = 0; bool ended = false; };
+static std::array<unsigned, 6> ends{}, cancels{};
+inline uint64_t nowUsec() noexcept { return uint64_t(fakeNow * 1000000.); }
+inline void pollStart(Poll& poll, uint64_t) noexcept { poll.ended = false; }
+inline void pollEnd(Poll& poll, PollEnd kind, uint64_t now) noexcept {
+    ++ends[unsigned(kind)]; poll.ended = true; poll.endedUsec = now;
+}
+inline void pollCancel(PollCancel kind) noexcept { ++cancels[unsigned(kind)]; }
+}
+constexpr int HTTP_OK = 200, HTTP_NOT_FOUND = 404, HTTP_INTERNAL_SERVER_ERROR = 500, HTTP_BAD_GATEWAY = 502, HTTP_GATEWAY_TIME_OUT = 504;
+constexpr int CURLE_OPERATION_TIMEDOUT = 28, CURLE_ABORTED_BY_CALLBACK = 42;
+const std::string HTTP_OUT_HEADER_CONTENT_TYPE = "Content-Type", HTTP_OUT_HEADER_ACCEPT = "Accept";
+const std::string HTTP_CONTENT_LLSD_XML = "application/llsd+xml";
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_WARNS(...) Log()
+#define LL_ERRS(...) Log()
+#define LL_ENDL 0
+#define LL_PROFILE_ZONE_SCOPED_CATEGORY_APP
+namespace LLError { struct LLUserWarningMsg { static void showOutOfMemory() {} }; }
+namespace LLCore {
+using HttpHandle = void*;
+constexpr int HE_OP_CANCELED = 1, HE_BAD_ALLOC = 10;
+struct HttpStatus {
+    static constexpr int EXT_CURL_EASY = 0, LLCORE = 2;
+    int type = 200, code = 0;
+    HttpStatus() = default;
+    explicit HttpStatus(int http): type(http) {}
+    HttpStatus(int category, int status): type(category), code(status) {}
+    explicit operator bool() const { return type >= 200 && type < 300; }
+    bool operator==(const HttpStatus& s) const { return type == s.type && code == s.code; }
+    int getType() const { return type; }
+    int getStatus() const { return code; }
+};
+struct HttpOptions {
+    using ptr_t = std::shared_ptr<HttpOptions>;
+    unsigned retries = 5, timeout = 30, total = 0;
+    bool retryAfter = true, redirects = true;
+    void setRetries(unsigned v) { retries = v; }
+    void setUseRetryAfter(bool v) { retryAfter = v; }
+    void setFollowRedirects(bool v) { redirects = v; }
+    void setTimeout(unsigned v) { timeout = v; }
+    void setTransferTimeout(unsigned v) { total = v; }
+};
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; void append(const std::string&, const std::string&) {} };
+struct BufferArray {
+    using ptr_t = std::shared_ptr<BufferArray>; LLSD payload;
+    BufferArray() { if (bodyPreparationFailures) { --bodyPreparationFailures; throw std::bad_alloc(); } }
+};
+struct BufferArrayStream: std::stringstream { BufferArray* body; explicit BufferArrayStream(BufferArray* p): body(p) {} };
+struct HttpResponse {
+    HttpStatus status;
+    BufferArray body;
+    int references = 1;
+    size_t encodedBytes = 100;
+    explicit HttpResponse(HttpStatus s, LLSD data = {}): status(s) { body.payload = std::move(data); }
+    void addRef() { ++references; }
+    void release() { if (!--references) delete this; }
+    HttpStatus getStatus() const { return status; }
+    BufferArray* getBody() { return &body; }
+    size_t getBodySize() const { return encodedBytes; }
+};
+struct HttpHandler {
+    using ptr_t = std::shared_ptr<HttpHandler>;
+    virtual ~HttpHandler() = default;
+    virtual void onCompleted(HttpHandle, HttpResponse*) = 0;
+};
+struct HttpRequest {
+    using ptr_t = std::shared_ptr<HttpRequest>;
+    using policy_t = int;
+    struct Reply { HttpHandle handle; HttpHandler::ptr_t handler; HttpResponse* response; };
+    std::deque<Reply> replies;
+    std::vector<LLSD> acknowledgements;
+    HttpHandle live = nullptr;
+    HttpHandle cancel = nullptr;
+    HttpHandler::ptr_t handler;
+    HttpHandler::ptr_t cancelHandler;
+    HttpOptions::ptr_t options;
+    unsigned posts = 0, cancellations = 0;
+    unsigned submissions = 0, cancelSubmissions = 0;
+    static inline bool automatic = false;
+    static inline HttpStatus automaticStatus = HttpStatus(502);
+    static inline LLSD automaticBody;
+    ~HttpRequest() { for (auto& reply : replies) reply.response->release(); }
+    HttpHandle requestPost(int, const std::string&, BufferArray* body,
+                           HttpOptions::ptr_t opts, HttpHeaders::ptr_t, HttpHandler::ptr_t callback) {
+        ++submissions;
+        if (postBoundaryFault == 1) { postBoundaryFault = 0; throw std::bad_alloc(); }
+        if (postBoundaryFault == 3) { postBoundaryFault = 0; return nullptr; }
+        assert(!live && !cancel); ++posts; live = reinterpret_cast<void*>(size_t(posts));
+        handler = std::move(callback); options = opts;
+        acknowledgements.push_back(body->payload["ack"]);
+        if (automatic) reply(automaticStatus, automaticBody);
+        if (postBoundaryFault == 2) { postBoundaryFault = 0; throw std::bad_alloc(); }
+        return live;
+    }
+    void reply(HttpStatus status, LLSD body = {}, size_t bytes = 100) {
+        assert(live); auto* response = new HttpResponse(status, body); response->encodedBytes = bytes;
+        replies.push_back({live, handler, response});
+    }
+    void replyCancel() { assert(cancel); replies.push_back({cancel, cancelHandler, new HttpResponse(HttpStatus(200))}); }
+    void update(long) {
+        if (replies.empty()) return;
+        auto reply = replies.front(); replies.pop_front();
+        if (reply.handle == live) live = nullptr;
+        if (reply.handle == cancel) cancel = nullptr;
+        reply.handler->onCompleted(reply.handle, reply.response); reply.response->release();
+    }
+    HttpHandle requestCancel(HttpHandle handle, HttpHandler::ptr_t callback) {
+        assert(handle == live && callback && !cancel); ++cancelSubmissions;
+        if (cancelBoundaryFault == 1) { cancelBoundaryFault = 0; throw std::bad_alloc(); }
+        ++cancellations;
+        cancel = reinterpret_cast<void*>(size_t(10000 + cancellations));
+        cancelHandler = std::move(callback);
+        if (cancelBoundaryFault == 2) { cancelBoundaryFault = 0; throw std::bad_alloc(); }
+        return cancel;
+    }
+    HttpStatus getStatus() const { return HttpStatus(HttpStatus::LLCORE, HE_BAD_ALLOC); }
+    void setReplyNotifier(std::function<void()>) {}
+};
+}
+#define LLCORE_HTTP_HANDLE_INVALID nullptr
+struct LLSDParser { static constexpr int PARSE_FAILURE = -1; };
+struct LLSDXMLParser {
+    explicit LLSDXMLParser(bool) {}
+    int parse(LLCore::BufferArrayStream& stream, LLSD& result, size_t bytes, int depth) {
+        assert(bytes == 8 * 1024 * 1024 && depth == 64); ++parseCalls;
+        if (parseFailures) { --parseFailures; throw std::bad_alloc(); }
+        result = stream.body->payload; return 1;
+    }
+};
+struct LLSDSerialize { static void toXML(const LLSD& request, LLCore::BufferArrayStream& stream) { stream.body->payload = request; } };
+struct LLHost { std::string value; explicit LLHost(std::string text): value(std::move(text)) {} std::string getIPandPort() const { return value; } };
+struct Wake { void signal() {} };
+struct LLSimpleResponse {
+    int mCode = 200; std::string mMessage;
+    static LLPointer<LLSimpleResponse> create() { failPreparation(4); return new LLSimpleResponse; }
+};
+struct LLMessageSystem {
+    uint64_t generation = 0;
+    uint64_t transportLoginGenerationOnMain() const { return generation; }
+    bool initializeTransportMainWakeOnMain() { return true; }
+    std::shared_ptr<Wake> transportMainWakeOnMain() { return {}; }
+    static void dispatch(const std::string&, const LLSD& message, const LLPointer<LLSimpleResponse>& response) {
+        ++dispatchCalls; observedSender = message["sender"].asString();
+        if (handlerFailures) { --handlerFailures; throw std::bad_alloc(); }
+        if (dispatchMode == 1) { response->mCode = 503; response->mMessage = "Transport peer admission full"; }
+        if (dispatchMode == 2) { response->mCode = 503; response->mMessage = "Messaging unavailable"; }
+    }
+};
+static LLMessageSystem messageSystem;
+static LLMessageSystem* gMessageSystem = &messageSystem;
+static bool gDisconnected = false, gDoDisconnect = false;
+inline bool messagingTeardownPendingOnMain() { return false; }
+struct LLAppCoreHttp { static constexpr int AP_LONG_POLL = 1; int getPolicy(int p) { return p; } };
+struct LLAppViewer {
+    static LLAppViewer* instance() { static LLAppViewer app; return &app; }
+    LLAppCoreHttp& getAppCoreHttp() { static LLAppCoreHttp http; return http; }
+};
+inline float ll_frand() { return .5f; }
+namespace LL {
+struct WorkQueue {
+    std::deque<std::function<void()>> queue;
+    WorkQueue(const char*, int, bool) {}
+    bool tryPost(std::function<void()> callback) { if (!admit || queue.size() == 1024) return false; queue.push_back(std::move(callback)); return true; }
+    size_t size() const { return queue.size(); }
+    void runOne() { auto callback = queue.front(); queue.pop_front(); callback(); }
+};
+}
+#define private public
+@PRODUCTION@
+#undef private
+using namespace LLEventPolling::Details;
+static std::shared_ptr<LLEventPollImpl> makePoll(int postFault = 0)
+{
+    for (auto& entry : sPolls) entry.reset();
+    sPollCursor = 0;
+    sBlockedCapability.reset(); sCapabilityWork.reset();
+    admit = true; dispatchMode = 0; dispatchCalls = 0; fakeNow = 0.;
+    messageSystem.generation = 0; gDisconnected = false;
+    parseCalls = 0; parseFailures = 0;
+    postBoundaryFault = postFault; cancelBoundaryFault = 0; bodyPreparationFailures = 0;
+    auto poll = std::make_shared<LLEventPollImpl>(LLHost("synthetic-sender"));
+    poll->start("synthetic-capability");
+    return poll;
+}
+static LLSD batch(int id, unsigned count)
+{
+    LLSD value; value["id"] = id; value["events"] = LLSD::emptyArray();
+    for (unsigned i = 0; i < count; ++i) { LLSD event; event["message"] = "synthetic-message"; event["body"] = int(i); value["events"].append(event); }
+    return value;
+}
+int main(int argc, char**)
+{
+    using LLCore::HttpStatus;
+    for (auto status : {HttpStatus(502), HttpStatus(504), HttpStatus(0, 28), HttpStatus(200)}) {
+        LLCore::HttpRequest::automatic = true;
+        LLCore::HttpRequest::automaticStatus = status;
+        LLCore::HttpRequest::automaticBody = batch(7, 0);
+        auto poll = makePoll();
+        for (unsigned tick = 0; tick < 10000; ++tick) { fakeNow = tick * .001; poll->serviceReply(); }
+        assert(poll->mHttpRequest->posts <= 201 && poll->mHttpRequest->posts > 150);
+        auto opts = poll->mHttpRequest->options;
+        assert(opts->retries == 0 && !opts->retryAfter && !opts->redirects && opts->timeout == 10 && opts->total == 60);
+        assert(!poll->stopped() && dispatchCalls == 0);
+        poll->stop();
+    }
+    LLCore::HttpRequest::automatic = false;
+    {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        double prior = 0.;
+        for (unsigned error = 0; error < 40; ++error) {
+            fakeNow += 1.; request->reply(HttpStatus(0, 56)); poll->serviceReply();
+            assert(!poll->stopped() && request->posts == error + 1);
+            const double delay = poll->mSchedule.delay(fakeNow);
+            assert(delay >= .5 && delay <= 8.);
+            assert(error == 0 || delay + .00001 >= prior); prior = delay;
+            fakeNow += delay + .001; poll->serviceReply();
+            assert(request->posts == error + 2);
+        }
+        poll->stop();
+    }
+    for (unsigned generation : {0u, 71u}) {
+        auto poll = makePoll();
+        messageSystem.generation = generation; poll->mLoginGeneration = generation;
+        fakeNow = 30.; poll->mHttpRequest->reply(HttpStatus(200), batch(42, 2));
+        admit = false; poll->serviceReply();
+        assert(poll->mHttpRequest->posts == 1 && dispatchCalls == 0);
+        admit = true; fakeNow += 1.; poll->serviceReply();
+        assert(poll->mPending && !poll->mPending->done && poll->mAcknowledge.isUndefined());
+        dispatchMode = 1; sCapabilityWork->runOne(); // reservation backpressure, no ack
+        assert(!poll->mPending->done); dispatchMode = 0;
+        assert(dispatchCapability(sBlockedCapability)); sBlockedCapability.reset();
+        poll->serviceReply(); // queue second event
+        assert(poll->mHttpRequest->posts == 1 && poll->mAcknowledge.isUndefined());
+        sCapabilityWork->runOne(); poll->serviceReply();
+        assert(poll->mHttpRequest->posts == 2 && poll->mHttpRequest->acknowledgements.back() == LLSD(42));
+        assert(observedSender == "synthetic-sender" && dispatchCalls == 3);
+        poll->mHttpRequest->reply(HttpStatus(200), batch(42, 2)); fakeNow += 1.; poll->serviceReply();
+        assert(dispatchCalls == 3); // duplicate acknowledged batch never reapplied
+        poll->stop();
+    }
+    for (bool cancelFirst : {false, true}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        fakeNow = 66.; poll->serviceReply();
+        assert(request->cancellations == 1 && request->posts == 1);
+        fakeNow = 100.; poll->serviceReply();
+        assert(request->cancellations == 1 && request->posts == 1);
+        LLCore::HttpResponse unrelated(HttpStatus(200));
+        poll->completed(nullptr, reinterpret_cast<void*>(size_t(9999)), &unrelated);
+        assert(poll->mSchedule.inFlight() && request->posts == 1);
+        if (cancelFirst) request->replyCancel();
+        else request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED));
+        poll->serviceReply();
+        assert(request->posts == 1); // neither reply alone can admit a successor
+        if (cancelFirst) request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED));
+        else request->replyCancel();
+        poll->serviceReply();
+        fakeNow += 10.; poll->serviceReply();
+        assert(request->posts == 2 && !poll->stopped());
+        poll->stop(); fakeNow += 100.; poll->serviceReply(); assert(request->posts == 2);
+    }
+    for (auto quiet : {HttpStatus(502), HttpStatus(504), HttpStatus(0, 28)}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        for (unsigned i = 0; i < 8; ++i) poll->mSchedule.error(0., 1.);
+        fakeNow = 66.; poll->serviceReply();
+        assert(poll->mSchedule.delay(fakeNow) > 0.);
+        fakeNow += .001; request->reply(quiet); poll->serviceReply();
+        assert(poll->mSchedule.delay(fakeNow) == 0. && request->posts == 1);
+        request->replyCancel(); poll->serviceReply();
+        assert(request->posts == 2); // quiet completion cleared watchdog recovery
+        poll->stop();
+    }
+    for (auto dropped : {HttpStatus(500), HttpStatus(0, 42)}) {
+        // Held, then dropped by the far end: idle, so re-poll at once.
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        fakeNow = 30.; request->reply(dropped); poll->serviceReply();
+        assert(poll->mSchedule.delay(fakeNow) == 0. && request->posts == 2);
+        // Dropped fast: an outage, so back off.
+        fakeNow += 1.; request->reply(dropped); poll->serviceReply();
+        assert(poll->mSchedule.delay(fakeNow) >= .5 && request->posts == 2);
+        poll->stop();
+    }
+    for (int fault : {1, 2, 3}) {
+        auto poll = makePoll(fault); auto request = poll->mHttpRequest;
+        assert(request->submissions == 1);
+        fakeNow = 100.; poll->serviceReply(); fakeNow += 10.; poll->serviceReply();
+        if (fault == 3) {
+            assert(request->submissions == 2 && request->posts == 1); // explicit NotStarted can retry
+        } else {
+            assert(request->submissions == 1 && poll->mPostToken && poll->mSchedule.inFlight());
+            assert(request->posts == unsigned(fault == 2)); // unknown submission never retries
+            if (fault == 2) {
+                request->reply(HttpStatus(200), batch(84, 1)); poll->serviceReply();
+                assert(request->posts == 1 && poll->mPending && poll->mAcknowledge.isUndefined());
+                sCapabilityWork->runOne(); poll->serviceReply();
+                assert(request->posts == 2 && dispatchCalls == 1);
+                assert(request->acknowledgements.back() == LLSD(84));
+            }
+        }
+        poll->stop();
+    }
+    {
+        auto poll = makePoll(2); auto request = poll->mHttpRequest;
+        std::weak_ptr<LLEventPollImpl> lifetime = poll;
+        poll->stop(); poll.reset();
+        assert(!lifetime.expired() && request->cancelSubmissions == 0);
+        request->reply(HttpStatus(200), batch(85, 1));
+        gDisconnected = true; LLEventPoll::serviceMainThread(); gDisconnected = false;
+        assert(lifetime.expired() && request->posts == 1 && dispatchCalls == 0);
+    }
+    for (bool cancelFirst : {false, true}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        cancelBoundaryFault = 2; fakeNow = 66.; poll->serviceReply();
+        assert(request->cancelSubmissions == 1 && request->cancellations == 1);
+        assert(poll->mCancelToken && !poll->mCancelHandle);
+        fakeNow = 100.;
+        if (cancelFirst) request->replyCancel(); else request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED));
+        poll->serviceReply(); assert(request->posts == 1);
+        if (cancelFirst) request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED)); else request->replyCancel();
+        poll->serviceReply(); assert(request->posts == 2 && !poll->mCancelToken);
+        poll->stop();
+    }
+    {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        cancelBoundaryFault = 1; fakeNow = 66.; poll->serviceReply();
+        assert(request->cancelSubmissions == 1 && request->cancellations == 0 && poll->mCancelToken);
+        fakeNow = 100.; request->reply(HttpStatus(502)); poll->serviceReply();
+        fakeNow += 100.; poll->serviceReply();
+        assert(request->posts == 1 && poll->mCancelToken); // ambiguous cancel cannot be bypassed
+        poll->stop(); assert(request->cancelSubmissions == 1);
+    }
+    {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        fakeNow = 30.; request->reply(HttpStatus(502)); bodyPreparationFailures = 1;
+        poll->serviceReply();
+        assert(request->submissions == 1 && !poll->mSchedule.inFlight() && !poll->mPostToken);
+        fakeNow += 10.; poll->serviceReply();
+        assert(request->submissions == 2 && request->posts == 2); // known local preparation can retry
+        poll->stop();
+    }
+    {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        // Saturate an existing outage's window, then stall its live request.
+        for (unsigned i = 0; i < 8; ++i) poll->mSchedule.error(0., 1.);
+        fakeNow = 66.; poll->serviceReply();
+        const double readyAt = fakeNow + poll->mSchedule.delay(fakeNow);
+        assert(readyAt <= 74.);
+        fakeNow += .001;
+        request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED)); poll->serviceReply();
+        request->replyCancel(); poll->serviceReply();
+        fakeNow = readyAt + .001; poll->serviceReply();
+        assert(request->posts == 2); // cancellation did not add a second window
+        poll->stop();
+    }
+    for (bool cancelFirst : {false, true}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        std::weak_ptr<LLEventPollImpl> lifetime = poll;
+        poll->stop(); poll.reset();
+        assert(!lifetime.expired()); // fixed registry owns retirement
+        gDisconnected = true;
+        if (cancelFirst) request->replyCancel();
+        else request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED));
+        LLEventPoll::serviceMainThread();
+        assert(!lifetime.expired()); // one reply is not both replies
+        if (cancelFirst) request->reply(HttpStatus(2, LLCore::HE_OP_CANCELED));
+        else request->replyCancel();
+        LLEventPoll::serviceMainThread();
+        assert(lifetime.expired());
+        assert(request->posts == 1 && dispatchCalls == 0);
+        gDisconnected = false;
+    }
+    {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        fakeNow = 30.; request->reply(HttpStatus(200), batch(82, 0)); parseFailures = 3;
+        poll->serviceReply(); assert(parseCalls == 1 && poll->mResponseDeferred);
+        for (unsigned tick = 1; tick < 500; ++tick) {
+            fakeNow = 30. + tick * .001; poll->serviceReply();
+        }
+        assert(parseCalls == 1); // allocation retry deadline cannot hot-loop
+        fakeNow = 40.; poll->serviceReply(); assert(parseCalls == 2);
+        fakeNow = 50.; poll->serviceReply(); assert(parseCalls == 3 && !poll->mResponse);
+        assert(request->posts == 1 && poll->mAcknowledge.isUndefined());
+        fakeNow = 60.; poll->serviceReply();
+        assert(request->posts == 2 && request->acknowledgements.back().isUndefined());
+        poll->stop(); // wholly undispatched reply can be rederived unacked
+    }
+    for (bool excessiveBytes : {false, true}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        fakeNow = 30.;
+        request->reply(HttpStatus(200), batch(83, excessiveBytes ? 0 : 4097),
+                       excessiveBytes ? 8 * 1024 * 1024 + 1 : 100);
+        poll->serviceReply();
+        assert(poll->mDeliveryBlocked && request->posts == 1 && poll->mAcknowledge.isUndefined());
+        assert(dispatchCalls == 0);
+        poll->stop();
+    }
+    for (int terminal : {404, 0}) {
+        auto poll = makePoll(); auto request = poll->mHttpRequest;
+        request->reply(terminal ? HttpStatus(404) : HttpStatus(2, LLCore::HE_OP_CANCELED)); poll->serviceReply();
+        fakeNow += 100.; poll->serviceReply(); assert(poll->stopped() && request->posts == 1);
+    }
+    {
+        auto poll = makePoll();
+        const auto before = LLNetworkMetrics::cancels[unsigned(LLNetworkMetrics::PollCancel::Shutdown)];
+        gDisconnected = true; poll->stop(); poll->stop();
+        assert(LLNetworkMetrics::cancels[unsigned(LLNetworkMetrics::PollCancel::Shutdown)] == before + 1);
+        gDisconnected = false;
+    }
+    {
+        auto poll = makePoll(); poll->mHttpRequest->reply(HttpStatus(200), batch(77, 1));
+        fakeNow = 30.; poll->serviceReply(); poll->stop(); sCapabilityWork->runOne();
+        assert(dispatchCalls == 0 && poll->mAcknowledge.isUndefined());
+    }
+    {
+        auto poll = makePoll(); poll->mHttpRequest->reply(HttpStatus(200), batch(77, 1));
+        fakeNow = 30.; poll->serviceReply(); ++messageSystem.generation;
+        sCapabilityWork->runOne(); poll->serviceReply();
+        assert(dispatchCalls == 0 && poll->stopped());
+    }
+    if (argc > 1) {
+        for (int stage : {1, 2, 3, 4}) {
+            auto poll = makePoll(); poll->mHttpRequest->reply(HttpStatus(200), batch(99, 1));
+            fakeNow = 30.; poll->serviceReply(); preparationStage = stage; preparationFailures = 1;
+            sCapabilityWork->runOne();
+            assert(dispatchCalls == 0 && !poll->mPending->done && !poll->mPending->failed);
+            fakeNow += .1; assert(!dispatchCapability(sBlockedCapability));
+            fakeNow += 1.; assert(dispatchCapability(sBlockedCapability)); sBlockedCapability.reset();
+            poll->serviceReply(); assert(dispatchCalls == 1 && poll->mAcknowledge == LLSD(99));
+            poll->stop();
+        }
+        {
+            auto poll = makePoll(); poll->mHttpRequest->reply(HttpStatus(200), batch(98, 1));
+            fakeNow = 30.; poll->serviceReply(); preparationStage = 2; preparationFailures = 3;
+            sCapabilityWork->runOne();
+            fakeNow += 1.; assert(!dispatchCapability(sBlockedCapability));
+            fakeNow += 2.; assert(dispatchCapability(sBlockedCapability)); sBlockedCapability.reset();
+            poll->serviceReply();
+            assert(poll->mDeliveryBlocked && poll->mAcknowledge.isUndefined() && dispatchCalls == 0);
+            assert(poll->mBatch.isUndefined() && !poll->mPending && preparationFailures == 0);
+            poll->stop();
+        }
+        auto poll = makePoll(); poll->mHttpRequest->reply(HttpStatus(200), batch(100, 1));
+        fakeNow = 30.; poll->serviceReply(); handlerFailures = 1; sCapabilityWork->runOne();
+        poll->serviceReply(); assert(poll->mDeliveryBlocked && poll->mAcknowledge.isUndefined());
+        for (unsigned i = 0; i < 50; ++i) { fakeNow += 10.; poll->serviceReply(); }
+        assert(dispatchCalls == 1 && poll->mHttpRequest->posts == 1);
+        poll->stop();
+    }
+    std::cout << "entire production client: quiet bursts/options/ack/FIFO/sender/dedup/watchdog/generation/cancel passed\n";
+}

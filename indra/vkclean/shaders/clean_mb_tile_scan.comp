@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// vkclean -- MBOIT ACTIVE-TILE SCAN (LLCleanAlphaMBOITVK::recordCutoff):
+// Scans uMbMomB per 16x16 render tile (or dilated 10x10 moment-texel window in half-res mode so all
+// bilinear edge taps are covered) and emits packed (tx | ty << 16) active tile coordinates +
+// VkDrawIndirectCommand::instanceCount for indirect tile-quad P_CUTOFF_HALF / P_CUTOFF / P_RESOLVE.
+// Zero active pixels => instanceCount stays 0 (all three indirect draws emit 0 quads).
+// Pascal SM 6.1 safe: shared memory + uniform barrier(), no divergent subgroup operations.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform texture2D uMbMomB;
+layout(std430, set = 0, binding = 1) buffer MbTileBuf
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+    uint tiles[];
+} out_tiles;
+
+layout(push_constant) uniform Push
+{
+    uint mw;       // moment target width
+    uint mh;       // moment target height
+    uint mode;     // 1 = 4 power moments (count in B.y), 2 = 6 power moments (count in B.w)
+    uint halfRes;  // 0 = full-res (16x16), 1 = half-res (8x8 + 1-texel halo = 10x10)
+} pc;
+
+shared uint s_any;
+
+void main()
+{
+    const uint lid = gl_LocalInvocationIndex;
+    if (lid == 0u) s_any = 0u;
+    barrier();
+
+    bool activePx = false;
+    if (pc.halfRes == 0u)
+    {
+        const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+        if (p.x < int(pc.mw) && p.y < int(pc.mh))
+        {
+            const vec4 B = texelFetch(uMbMomB, p, 0);
+            const float cnt = (pc.mode == 2u) ? B.w : B.y;
+            activePx = (cnt > 0.5) || (B.x > 1e-7);
+        }
+    }
+    else
+    {
+        // Half-res: render tile (tx, ty) covers [16*tx, 16*tx+15], which bilinearly samples moment
+        // texels [8*tx - 1, 8*tx + 8] x [8*ty - 1, 8*ty + 8] (10x10).
+        const uvec2 lxy = gl_LocalInvocationID.xy;
+        if (lxy.x < 10u && lxy.y < 10u)
+        {
+            const ivec2 mp = ivec2(gl_WorkGroupID.xy * 8u) + ivec2(lxy) - ivec2(1);
+            if (mp.x >= 0 && mp.y >= 0 && mp.x < int(pc.mw) && mp.y < int(pc.mh))
+            {
+                const vec4 B = texelFetch(uMbMomB, mp, 0);
+                const float cnt = (pc.mode == 2u) ? B.w : B.y;
+                activePx = (cnt > 0.5) || (B.x > 1e-7);
+            }
+        }
+    }
+    if (activePx) atomicOr(s_any, 1u);
+    barrier();
+
+    if (lid == 0u && s_any != 0u)
+    {
+        const uint idx = atomicAdd(out_tiles.instanceCount, 1u);
+        out_tiles.tiles[idx] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
+    }
+}

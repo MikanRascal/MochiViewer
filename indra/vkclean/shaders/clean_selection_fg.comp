@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "clean_selection_fg.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D uDepth;
+layout(set=0,binding=1) uniform sampler2D uMotion;
+layout(set=0,binding=2,r32f) uniform writeonly image2D outDepth;
+layout(set=0,binding=3,rg16f) uniform writeonly image2D outMotion;
+layout(push_constant) uniform Push {
+    mat4 reprojection;
+    uvec2 address;
+    vec2 jitter;
+} p;
+void main()
+{
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy), size=imageSize(outDepth);
+    if (any(greaterThanEqual(q,size))) return;
+    SelectionDepth guide=SelectionDepth(p.address);
+    vec2 scale=vec2(guide.dims.xy)/vec2(size);
+    // Display selection is unjittered; FG inputs use this frame's jitter. Cover
+    // the complete render-pixel footprint so a thin display edge is not dropped.
+    vec2 shift=p.jitter*0.5*vec2(guide.dims.xy);
+    ivec2 lo=max(ivec2(floor(vec2(q)*scale-shift)),ivec2(0));
+    ivec2 hi=min(ivec2(ceil(vec2(q+1)*scale-shift)),ivec2(guide.dims.xy));
+    uint nearest=0u;
+    ivec2 chosen=lo;
+    for (int y=lo.y;y<hi.y;++y) for (int x=lo.x;x<hi.x;++x) {
+        uint d=guide.depths[uint(x)+uint(y)*guide.dims.x];
+        if (d>nearest) { nearest=d; chosen=ivec2(x,y); }
+    }
+    if (nearest==0u) return; // keep the copied upscaler guides outside selection
+    float z=uintBitsToFloat(nearest);
+    vec2 current=(vec2(chosen)+0.5)/vec2(guide.dims.xy)*2.0-1.0+p.jitter;
+    vec4 previous=p.reprojection*vec4(current,z,1.0);
+    if (previous.w<=1e-8) return;
+    vec2 mv=(previous.xy/previous.w-current)*0.5;
+    // Same surface inheritance as the facade's FG guides: a fixed 3x3 depth
+    // match inherits moving-object motion; floating/hidden edges use parallax.
+    ivec2 motionPixel=q;
+    float best=abs(z-texelFetch(uDepth,q,0).r);
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        ivec2 tap=clamp(q+ivec2(x,y),ivec2(0),size-1);
+        float difference=abs(z-texelFetch(uDepth,tap,0).r);
+        if (difference<best) { best=difference; motionPixel=tap; }
+    }
+    if (best<=max(1e-7,abs(z)*0.0001)) mv=texelFetch(uMotion,motionPixel,0).xy;
+    if (any(isnan(mv)) || any(isinf(mv))) return;
+    imageStore(outDepth,q,vec4(z));
+    imageStore(outMotion,q,vec4(clamp(mv,vec2(-2.0),vec2(2.0)),0.0,0.0));
+}

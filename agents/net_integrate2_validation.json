@@ -1,0 +1,37 @@
+{
+  "tested_source_commit": "dd884a4d7034fc63a0006cbd076e2f31ca2a79e1",
+  "base": "31d11428a27fe234b6f8dbb977848e7e8632383b",
+  "indra_tree": "81fb649a873062cdc2d5fae9404feade254de43e",
+  "checks_tree": "201cce1c1a7843cf71e5ee9ab66d25603db536d0",
+  "source_counts": {
+    "PASS": 311,
+    "WARN": 2,
+    "FAIL": 0
+  },
+  "source_exit": 0,
+  "warnings": [
+    "No configured local NVIDIA application ID",
+    "xui_lookup_names.txt is out of date"
+  ],
+  "final_libraries_exit": 0,
+  "trial_core_libraries": {
+    "A": "PASS real GCC16 -Werror; compile only",
+    "B": "PASS real GCC16 -Werror; compile only",
+    "C": "PASS real GCC16 -Werror; compile only",
+    "D": "PASS real GCC16 -Werror; compile only"
+  },
+  "configured_trial": "A",
+  "runtime_asset_trials": "not measured; owner gate",
+  "logs": {
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-final-source.log": "4f286b5d44aec6198ea5868b3b829b9c83c6bd8b9f541026b6a65ad267ea1adc",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-final-libraries.log": "0b226b3da4708588b91b96f3f2191b0119e28bd0c011250b6af8109f7de67b49",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-generic.log": "dd100b7b9a60caf8c3be8686a9070e93200c3ed0a4d2fd947720610bcedff64d",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-restored-A.log": "d6ead968611799dcdd40875b0cfd21985ab148ab5a00e4ba26de2a7a0aaec772",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-native-proxy.log": "bab1dd7e32af9352eb523693b7d216ab1be0e9401769ce0cddbbd2332473c062",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-native-llsd-restored-A.log": "0bb8a48cd755cd7a0a2167731087b5721ea30318af3de3a34d85242aadc7c34e",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-trial-A.log": "ed8db8a2bd66278a93b39523025e4c68e243938f555a801d4571a13d42e96033",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-trial-B.log": "612b8c4fb7715fdfc4ecccf0745e8019e766ed5607c87afd2ca7a1a19ee10f25",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-trial-C.log": "2372d683057f211be74d137b4ce7316f89e500c1ddc78a7dc9a8bef26eeade6c",
+    "/home/bryan/.cache/slipstream-build-tmp/net-integrate2-libraries-trial-D.log": "8e7f99b79b6f30219539d5335ad3bcf309273d427243ff0502c8d8fedc03c6a7"
+  }
+}

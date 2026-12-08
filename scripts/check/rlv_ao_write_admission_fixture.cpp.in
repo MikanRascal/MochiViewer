@@ -1,0 +1,567 @@
+// Reduced main-thread host. Only selected production controller bodies run;
+// inventory admission, model, attachment and UI boundaries are inert.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cctype>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <vector>
+#include <boost/bind/bind.hpp>
+#include <boost/algorithm/string.hpp>
+#include <boost/function.hpp>
+using boost::placeholders::_1;
+using U32 = std::uint32_t;
+using U64 = std::uint64_t;
+using S32 = std::int32_t;
+struct LLUUID
+{
+    U64 value = 0;
+    static const LLUUID null;
+    bool isNull() const { return !value; }
+    bool notNull() const { return value; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+    bool operator<(LLUUID other) const { return value < other.value; }
+    std::string asString() const { return std::to_string(value); }
+};
+const LLUUID LLUUID::null{};
+using uuid_vec_t = std::vector<LLUUID>;
+using uuid_set_t = std::set<LLUUID>;
+@ADMISSION@
+struct RefCount
+{
+    mutable unsigned refs=0;
+    RefCount()=default;
+    RefCount(const RefCount&) {}
+    virtual ~RefCount()=default;
+    void ref()const{++refs;}
+    void unref()const{assert(refs);if(!--refs)delete this;}
+};
+// Intrusive ownership matches the production model boundary: a raw model
+// pointer acquires another reference, not a second shared_ptr control block.
+template<class T> class LLPointer
+{
+    T* ptr=nullptr;
+public:
+    LLPointer()=default;
+    LLPointer(T* value):ptr(value){if(ptr)ptr->ref();}
+    LLPointer(const LLPointer& other):LLPointer(other.ptr){}
+    LLPointer(LLPointer&& other)noexcept:ptr(other.ptr){other.ptr=nullptr;}
+    ~LLPointer(){if(ptr)ptr->unref();}
+    LLPointer& operator=(const LLPointer& other){return *this=other.ptr;}
+    LLPointer& operator=(T* other){if(ptr!=other){if(other)other->ref();if(ptr)ptr->unref();ptr=other;}return *this;}
+    T* get()const{return ptr;}
+    T* operator->()const{return ptr;}
+    operator T*()const{return ptr;}
+};
+template<class T> using LLConstPointer = const T*;
+struct LLInventoryObject : RefCount
+{
+    using const_object_list_t = std::vector<LLConstPointer<LLInventoryObject>>;
+    LLUUID id, parent;
+    std::string name = "item";
+    virtual ~LLInventoryObject() = default;
+    LLUUID getUUID() const { return id; }
+    LLUUID getParentUUID() const { return parent; }
+    const std::string& getName() const { return name; }
+    void rename(const std::string& value) { name = value; }
+    void setParent(LLUUID value) { parent = value; }
+    static void correctInventoryName(std::string&) {}
+};
+struct Permissions
+{
+    bool modify = true;
+    bool allowModifyBy(LLUUID) const { return modify; }
+    LLUUID getOwner() const { return {1}; }
+};
+static std::deque<LLAdmission::Code> planned;
+static unsigned notices = 0, callbacks = 0, moves = 0, copies = 0, removes = 0, links = 0, rezzes = 0;
+static LLAdmission admit()
+{
+    auto code = planned.empty() ? LLAdmission::Code::Accepted : planned.front();
+    if (!planned.empty()) planned.pop_front();
+    return code == LLAdmission::Code::Accepted ? LLAdmission::admitted() : LLAdmission::refused(code);
+}
+static bool inventory_operation_admitted(const LLAdmission& value)
+{ if (!value.accepted()) ++notices; return value.accepted(); }
+struct LLViewerInventoryItem : LLInventoryObject
+{
+    Permissions permissions;
+    bool linked = true;
+    LLUUID target;
+    LLViewerInventoryItem() = default;
+    explicit LLViewerInventoryItem(const LLViewerInventoryItem* p) : LLViewerInventoryItem(*p) {}
+    const Permissions& getPermissions() const { return permissions; }
+    bool getIsLinkType() const { return linked; }
+    bool isFinished() const { return true; }
+    LLUUID getLinkedUUID() const { return target.notNull() ? target : id; }
+    LLUUID getAssetUUID() const { return id; }
+    LLAdmission updateServer(bool) const;
+};
+struct LLViewerInventoryCategory : LLInventoryObject
+{
+    LLViewerInventoryCategory() = default;
+    explicit LLViewerInventoryCategory(const LLViewerInventoryCategory* p) : LLViewerInventoryCategory(*p) {}
+    LLAdmission updateServer(bool) const;
+};
+static bool is_animation(const LLViewerInventoryItem* item){return item != nullptr;}
+struct LLInventoryCallback : RefCount
+{
+    virtual ~LLInventoryCallback() = default;
+    virtual void fire(const LLUUID&) = 0;
+};
+using inventory_func_type = boost::function<void(const LLUUID&)>;
+using nullary_func_type = boost::function<void()>;
+static void no_op() {}
+@BOOST_CALLBACK@
+struct LLInventoryObserver { enum { LABEL, STRUCTURE }; };
+struct LLFolderType { enum EType { FT_NONE, FT_ANIMATION }; };
+struct LLAssetType { enum EType { AT_OBJECT }; };
+struct LLInventoryModel
+{
+    using item_array_t = std::vector<LLPointer<LLViewerInventoryItem>>;
+    using cat_array_t = std::vector<LLPointer<LLViewerInventoryCategory>>;
+    std::map<LLUUID, LLPointer<LLViewerInventoryItem>> items;
+    std::map<LLUUID, LLPointer<LLViewerInventoryCategory>> cats;
+    std::map<LLUUID, item_array_t> direct;
+    bool sync = false, linkSync = false, failCreate = false;
+    unsigned labels = 0, createAttempts = 0;
+    std::vector<inventory_func_type> created;
+    LLPointer<LLInventoryCallback> linkCallback, categoryCallback;
+    LLViewerInventoryItem* getItem(LLUUID id) { auto i=items.find(id); return i==items.end()?nullptr:i->second.get(); }
+    LLViewerInventoryItem* getLinkedItem(LLUUID id) { return getItem(id); }
+    LLViewerInventoryCategory* getCategory(LLUUID id) { auto i=cats.find(id); return i==cats.end()?nullptr:i->second.get(); }
+    LLUUID getRootFolderID() const { return {1}; }
+    bool isInventoryUsable() const { return true; }
+    bool isObjectDescendentOf(LLUUID id, LLUUID root)
+    {
+        for (unsigned i=0;i<32;++i)
+        {
+            if (id==root) return true;
+            auto* item=getItem(id); auto* cat=getCategory(id);
+            if (!item && !cat) return false;
+            id=item?item->parent:cat->parent;
+        }
+        return false;
+    }
+    void updateItem(LLPointer<LLViewerInventoryItem> p) { items[p->id]=p; }
+    void updateCategory(LLPointer<LLViewerInventoryCategory> p) { cats[p->id]=p; }
+    void addChangedMask(int,LLUUID) { ++labels; }
+    void notifyObservers() {}
+    void removeObserver(void*) {}
+    LLUUID findCategoryUUIDForType(int) const { return {9}; }
+    void getDirectDescendentsOf(LLUUID id,cat_array_t*& c,item_array_t*& i) { c=nullptr; i=&direct[id]; }
+    LLAdmission createNewCategory(LLUUID parent,int,const std::string& name,const inventory_func_type& cb)
+    {
+        ++createAttempts;
+        if(failCreate)throw std::bad_alloc(); // argument/pre-entry allocation boundary
+        const auto result=admit();
+        if (!result.accepted()) return result; // REFUSAL NEVER FIRES/CAPTURES CALLBACK
+        const auto callback=cb;
+        if (sync)
+        {
+            LLPointer<LLViewerInventoryCategory> cat=new LLViewerInventoryCategory;
+            cat->id={1000+createAttempts}; cat->parent=parent;cat->name=name; cats[cat->id]=cat;
+            callback(cat->id);
+        }
+        else created.push_back(callback);
+        return result;
+    }
+} gInventory;
+LLAdmission LLViewerInventoryItem::updateServer(bool) const
+{ assert(gInventory.getItem(id)->name != name); return admit(); }
+LLAdmission LLViewerInventoryCategory::updateServer(bool) const
+{ assert(gInventory.getCategory(id)->name != name); return admit(); }
+struct Agent { LLUUID getID()const{return{1};} LLUUID getSessionID()const{return{2};} } gAgent;
+static LLAdmission remove_inventory_item(LLUUID,LLPointer<LLInventoryCallback>) { ++removes;return admit(); }
+static LLAdmission link_inventory_array(LLUUID folder,LLInventoryObject::const_object_list_t& objects,LLPointer<LLInventoryCallback> cb)
+{
+    ++links; const auto result=admit(); if(!result.accepted())return result;
+    gInventory.linkCallback=cb;
+    if(gInventory.linkSync)
+    {
+        for(auto* object:objects)
+        {
+            LLPointer<LLViewerInventoryItem> link=new LLViewerInventoryItem;
+            link->id={5000+object->id.value};link->target=object->id;gInventory.direct[folder].push_back(link);
+        }
+        cb->fire({6000});
+    }
+    return result;
+}
+struct LLStringUtil
+{
+    static const std::string null;
+    static void toLower(std::string& s) { for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c))); }
+    static void truncate(std::string& s,size_t size) { if(s.size()>size)s.resize(size); }
+    static void trim(std::string& s) { while(!s.empty()&&std::isspace(static_cast<unsigned char>(s.back())))s.pop_back(); }
+    static void replaceChar(std::string& s,char a,char b) { std::replace(s.begin(),s.end(),a,b); }
+};
+const std::string LLStringUtil::null;
+struct LLViewerJointAttachment { std::string getName()const{return "Hand";} } attachment;
+struct LLVOAvatar { using attachment_map_t=std::map<int,LLViewerJointAttachment*>; };
+struct Avatar
+{
+    LLVOAvatar::attachment_map_t mAttachmentPoints{{1,&attachment}};
+    LLViewerJointAttachment* getWornAttachmentPoint(LLUUID) { return &attachment; }
+} avatar;
+static Avatar* gAgentAvatarp=&avatar;
+static bool isAgentAvatarValid(){return true;}
+struct RlvSettings {static bool getEnableSharedWear(){return false;}static bool getSharedInvAutoRename(){return true;}};
+constexpr int STATE_STARTED=1,DB_INV_ITEM_NAME_STR_LEN=63;
+struct LLStartUp { static int getStartupState(){return STATE_STARTED;} };
+struct RlvAttachPtLookup
+{
+    static S32 getAttachPointIndex(const LLViewerJointAttachment*){return 1;}
+    static S32 getAttachPointIndex(const LLViewerInventoryItem* i){return i->name.find("(hand)")==std::string::npos?0:1;}
+};
+struct LLViewerFolderType { static std::string lookupNewCategoryName(int){return "New Folder";} };
+namespace LLInvCreateLog { struct Site {explicit Site(const char*){}}; }
+#define RLV_ASSERT(x) assert(x)
+static const std::string RLV_ROOT_FOLDER="#RLV",RLV_PUTINV_PREFIX="#RLV/",RLV_PUTINV_SEPARATOR="/";
+constexpr size_t RLV_PUTINV_MAXDEPTH=16;
+struct RlvInventory
+{
+    static RlvInventory& instance(){static RlvInventory i;return i;}
+    LLViewerInventoryCategory* getSharedRoot(){return gInventory.getCategory({42});}
+    const LLUUID& getSharedRootID(){static LLUUID root;root=getSharedRoot()?LLUUID{42}:LLUUID::null;return root;}
+    const LLViewerInventoryCategory* getSharedFolder(LLUUID parent,const std::string& name,bool)
+    {for(const auto& p:gInventory.cats)if(p.second->parent==parent&&p.second->name==name)return p.second.get();return nullptr;}
+    static bool isFoldedFolder(const LLViewerInventoryCategory*,bool){return false;}
+    static int getDirectDescendentsItemCount(const LLViewerInventoryCategory*,int){return 1;}
+};
+struct RlvRenameOnWearObserver
+{
+    uuid_vec_t mComplete;
+    void doneIdle();
+    static void onCategoryCreate(const LLUUID&,const LLUUID);
+};
+struct RlvGiveToRLVOffer
+{
+    std::list<std::string> m_DestPath;
+    virtual ~RlvGiveToRLVOffer()=default;
+    virtual void onDestinationCreated(const LLUUID&,const std::string&)=0;
+    bool createDestinationFolder(const std::string&);
+    static void onCategoryCreateCallback(LLUUID,RlvGiveToRLVOffer*);
+    static void moveAndRename(const LLUUID&,const LLUUID&,const std::string&,LLPointer<LLInventoryCallback>);
+};
+static void rez_attachment(LLViewerInventoryItem*,LLViewerJointAttachment*,bool){++rezzes;}
+static void rez_attachment_cb(const LLUUID&,LLViewerJointAttachment*,bool){++rezzes;++callbacks;}
+static LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,LLPointer<LLInventoryCallback> cb)
+{ ++copies;const auto result=admit();if(result.accepted())cb->fire({7000+copies});return result; }
+struct LLViewerAttachMenu { static void attachObjects(const uuid_vec_t&,const std::string&); };
+struct LLSD
+{
+    std::map<std::string,std::string> text;
+    std::map<std::string,LLUUID> ids;
+    struct Entry
+    {
+        LLSD& owner;std::string key;
+        Entry& operator=(const std::string& value){owner.text[key]=value;return *this;}
+        Entry& operator=(const char* value){owner.text[key]=value;return *this;}
+        Entry& operator=(LLUUID value){owner.ids[key]=value;return *this;}
+    };
+    Entry operator[](const char* key){return {*this,key};}
+    int size()const{return static_cast<int>(text.size()+ids.size());}
+};
+static bool get_is_category_renameable(LLInventoryModel*,LLUUID){return true;}
+static LLAdmission update_inventory_category(LLUUID id,const LLSD& updates,LLPointer<LLInventoryCallback> cb)
+{
+    ++moves;const auto result=admit();if(!result.accepted())return result;
+    gInventory.categoryCallback=cb;
+    if(gInventory.sync)
+    {
+        if(updates.ids.count("parent_id"))gInventory.getCategory(id)->parent=updates.ids.at("parent_id");
+        if(updates.text.count("name"))gInventory.getCategory(id)->name=updates.text.at("name");
+        if(cb)cb->fire(id);
+    }
+    return result;
+}
+static LLAdmission update_inventory_item(LLUUID id,const LLSD& updates,LLPointer<LLInventoryCallback>)
+{
+    ++moves;const auto result=admit();if(!result.accepted())return result;
+    if(gInventory.sync&&updates.ids.count("parent_id"))gInventory.getItem(id)->parent=updates.ids.at("parent_id");
+    return result;
+}
+struct LLNotificationsUtil { static void add(const char*,LLSD) {++notices;} };
+struct Log {template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_ENDL 0
+enum EState {STATE_NONE,STATE_STAND,STATE_COUNT};
+struct SLAOAnim {LLUUID mItemID,mTargetID,mAssetID;std::string mName;};
+struct SLAOSet
+{
+    bool mFromSnapshot=false;
+    std::array<LLUUID,STATE_COUNT> mStateFolders{};
+    std::array<std::vector<SLAOAnim>,STATE_COUNT> mAnims;
+    LLUUID mCopiesFolderID;
+};
+static std::string stateFolderName(EState){return "Standing";}
+static LLUUID find_child_folder(LLUUID parent,const std::string& name)
+{for(const auto& p:gInventory.cats)if(p.second->parent==parent&&p.second->name==name)return p.second->id;return{};}
+@AO_LIMITS@
+struct SLAOSets
+{
+    static inline SLAOSets* current=nullptr;
+    static const std::string ROOT_FOLDER_NAME,COPIES_FOLDER_NAME;
+    static bool instanceExists(){return current!=nullptr;}
+    static SLAOSets& instance(){assert(current);return *current;}
+    struct PendingKey
+    {
+        LLUUID mSetID;S32 mState;
+        bool operator<(const PendingKey& p)const{return mSetID!=p.mSetID?mSetID<p.mSetID:mState<p.mState;}
+    };
+    bool mCreatingRoot=false,mSaveScheduled=false;
+    std::vector<std::function<void(const LLUUID&)>> mRootWaiters;
+    std::map<LLUUID,std::vector<std::function<void(const LLUUID&)>>> mCopiesFolderWaiters;
+    std::map<PendingKey,uuid_vec_t> mPendingLinks;
+    std::map<LLUUID,SLAOSet> mSets;
+    unsigned rescans=0,saved=0,changed=0;
+    LLUUID findRootFolder()const{return find_child_folder({1},ROOT_FOLDER_NAME);}
+    const SLAOSet* getSet(LLUUID id)const{auto i=mSets.find(id);return i==mSets.end()?nullptr:&i->second;}
+    std::string uniqueSetName(const std::string& name)const{return name;}
+    void requestRescan(){++rescans;}
+    void storeOptions(const SLAOSet&){++saved;}
+    void notifyChanged(){++changed;}
+    void saveToDisk(){}
+    void ensureRootFolder(std::function<void(const LLUUID&)>);
+    void createSet(const std::string&,std::function<void(const LLUUID&)>);
+    void renameSet(const LLUUID&,const std::string&);
+    void addAnimations(const LLUUID&,EState,const uuid_vec_t&);
+    void queueLinks(const LLUUID&,EState,const uuid_vec_t&);
+    void flushPendingLinks(const LLUUID&,EState,const LLUUID&);
+    void removeAnimation(const LLUUID&,EState,const LLUUID&);
+    void ensureCopiesFolder(const LLUUID&,std::function<void(const LLUUID&)>);
+    void cleanupSingleton();
+};
+const std::string SLAOSets::ROOT_FOLDER_NAME="#Slipstream AO",SLAOSets::COPIES_FOLDER_NAME="Animations";
+@RENAME@
+@RLVROOT@
+@RLVCREATE@
+@RLVMOVE@
+@RLVFINAL@
+@ROOT@
+@SET@
+@RENAMESET@
+@ADD@
+@QUEUE@
+@FLUSH@
+@REMOVE@
+@COPIES@
+@CLEANUP@
+@ATTACH@
+static void category(U64 id,U64 parent,const std::string& name)
+{LLPointer<LLViewerInventoryCategory> c=new LLViewerInventoryCategory;c->id={id};c->parent={parent};c->name=name;gInventory.cats[c->id]=c;}
+static void item(U64 id,U64 parent,bool modify=true)
+{LLPointer<LLViewerInventoryItem> i=new LLViewerInventoryItem;i->id={id};i->parent={parent};i->permissions.modify=modify;gInventory.items[i->id]=i;}
+static void reset(SLAOSets& self)
+{gInventory={};planned.clear();self={};SLAOSets::current=&self;notices=callbacks=moves=copies=removes=links=rezzes=0;}
+struct Offer : RlvGiveToRLVOffer
+{
+    LLUUID result{999};unsigned completed=0;bool deleteOnComplete=false;bool* deleted=nullptr;
+    ~Offer()override{if(deleted)*deleted=true;}
+    void onDestinationCreated(const LLUUID& id,const std::string&)override
+    {result=id;++completed;if(deleteOnComplete)delete this;}
+};
+int main()
+{
+    SLAOSets self;
+    for(bool modify:{true,false})for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::Accepted})
+    {
+        reset(self);category(42,1,"#RLV");category(44,42,"outer");category(43,44,"New Folder");item(100,43,modify);
+        planned.push_back(code);
+        auto* observer=new RlvRenameOnWearObserver;observer->mComplete={{100}};observer->doneIdle();
+        if(code==LLAdmission::Code::Busy)
+            assert(gInventory.getItem({100})->name=="item"&&gInventory.getCategory({43})->name=="New Folder"&&!gInventory.labels);
+        else assert(gInventory.labels==1);
+    }
+    reset(self);
+    Offer root;planned.push_back(LLAdmission::Code::Busy);
+    assert(!root.createDestinationFolder("#RLV/a/target"));
+    assert(root.m_DestPath.front()=="#RLV"&&!root.completed&&gInventory.created.empty());
+    reset(self);gInventory.failCreate=true;
+    Offer oom;assert(!oom.createDestinationFolder("#RLV/a/target"));
+    assert(oom.m_DestPath.front()=="#RLV"&&!oom.completed);
+    reset(self);category(42,1,"#RLV");
+    Offer nested;nested.m_DestPath={"a","target"};planned.push_back(LLAdmission::Code::AllocationDeferred);
+    Offer::onCategoryCreateCallback({42},&nested);
+    assert(nested.completed==1&&nested.result.isNull()&&nested.m_DestPath.front()=="a");
+    reset(self);gInventory.sync=true;
+    bool deleted=false;auto* dying=new Offer;dying->deleted=&deleted;dying->deleteOnComplete=true;
+    assert(dying->createDestinationFolder("#RLV/a/target")&&deleted); // real callback deletes source synchronously
+
+    for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::Accepted})
+    {
+        reset(self);category(42,1,"#RLV");category(43,42,"before");category(50,42,"destination");
+        LLUUID result{999};unsigned fired=0;
+        LLPointer<LLInventoryCallback> complete=new LLBoostFuncInventoryCallback(
+            [&](const LLUUID& id){result=id;++fired;});
+        planned.push_back(code);gInventory.sync=true;
+        Offer::moveAndRename({43},{50},"after",complete);
+        assert(fired==1&&moves==1);
+        if(code==LLAdmission::Code::Accepted) {gInventory.categoryCallback->fire({43});assert(fired==1);}
+        if(code==LLAdmission::Code::Busy)
+            assert(result.isNull()&&gInventory.getCategory({43})->name=="before"&&gInventory.getCategory({43})->parent==LLUUID{42});
+        else assert(result==LLUUID{43}&&gInventory.getCategory({43})->name=="after"&&gInventory.getCategory({43})->parent==LLUUID{50});
+    }
+    reset(self);category(42,1,"#RLV");category(43,42,"before");category(50,42,"destination");
+    LLUUID unconfirmed{999};unsigned terminalCalls=0;
+    LLPointer<LLInventoryCallback> final=new LLBoostFuncInventoryCallback([&](const LLUUID& id){unconfirmed=id;++terminalCalls;});
+    Offer::moveAndRename({43},{50},"after",final);
+    gInventory.categoryCallback->fire({43}); // non-null error metadata, no model confirmation
+    gInventory.categoryCallback->fire({43}); // duplicate must not call a dead source again
+    assert(unconfirmed.isNull()&&terminalCalls==1);
+    reset(self);category(42,1,"#RLV");category(43,42,"container");category(44,43,".(hand)");item(100,43,false);
+    planned.push_back(LLAdmission::Code::Busy);
+    auto* retry=new RlvRenameOnWearObserver;retry->mComplete={{100}};retry->doneIdle();
+    assert(moves==1&&!gInventory.createAttempts&&gInventory.getItem({100})->parent==LLUUID{43});
+    gInventory.sync=true;
+    retry=new RlvRenameOnWearObserver;retry->mComplete={{100}};retry->doneIdle();
+    assert(moves==2&&!gInventory.createAttempts&&gInventory.getItem({100})->parent==LLUUID{44});
+
+    reset(self);unsigned failed=0;
+    planned.push_back(LLAdmission::Code::Busy);
+    self.ensureRootFolder([&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(failed==1&&!self.mCreatingRoot&&self.mRootWaiters.empty());
+    self.ensureRootFolder([&](const LLUUID& id){assert(id.notNull());++failed;});
+    assert(self.mCreatingRoot&&self.mRootWaiters.size()==1);
+    gInventory.created.back()({10});
+    assert(!self.mCreatingRoot&&failed==2);
+
+    // A waiter may destroy the source singleton. Remaining waiters get explicit
+    // null results from detached local ownership, never the dead self reference.
+    reset(self);auto* dyingAO=new SLAOSets;SLAOSets::current=dyingAO;
+    unsigned cancelled=0;
+    dyingAO->ensureRootFolder([dyingAO](const LLUUID& id)
+        {assert(id.notNull());dyingAO->cleanupSingleton();SLAOSets::current=nullptr;delete dyingAO;});
+    dyingAO->ensureRootFolder([&](const LLUUID& id){assert(id.isNull());++cancelled;});
+    gInventory.created.back()({10});assert(cancelled==1);
+    reset(self);category(1,0,"root");category(10,1,SLAOSets::ROOT_FOLDER_NAME);
+    failed=0;planned.push_back(LLAdmission::Code::Busy);
+    self.createSet("draft",[&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(failed==1);
+    reset(self);category(10,1,SLAOSets::ROOT_FOLDER_NAME);gInventory.sync=true;
+    unsigned terminalOOM=0;
+    self.createSet("draft",[&](const LLUUID& id){assert(id.notNull());++terminalOOM;throw std::bad_alloc{};});
+    assert(terminalOOM==1&&gInventory.createAttempts==1); // accepted terminal failure never becomes local refusal/replay
+    reset(self);category(20,1,"set");
+    failed=0;planned.push_back(LLAdmission::Code::Busy);
+    self.ensureCopiesFolder({20},[&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(failed==1&&self.mCopiesFolderWaiters.empty());
+
+    // Accepted null results are not proof of non-submission. A repeated source
+    // request must not blindly create the root/copies folder for a second time.
+    reset(self);failed=0;
+    self.ensureRootFolder([&](const LLUUID& id){assert(id.isNull());++failed;});
+    gInventory.created.back()(LLUUID::null);
+    assert(self.mCreatingRoot&&failed==1);
+    self.ensureRootFolder([&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(gInventory.createAttempts==1&&failed==2);
+    category(10,1,SLAOSets::ROOT_FOLDER_NAME);
+    self.ensureRootFolder([](const LLUUID& id){assert(id.notNull());});
+    assert(!self.mCreatingRoot&&gInventory.createAttempts==1);
+    reset(self);category(20,1,"set");failed=0;
+    self.ensureCopiesFolder({20},[&](const LLUUID& id){assert(id.isNull());++failed;});
+    gInventory.created.back()(LLUUID::null);
+    self.ensureCopiesFolder({20},[&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(gInventory.createAttempts==1&&failed==2&&self.mCopiesFolderWaiters.count({20}));
+    category(30,20,SLAOSets::COPIES_FOLDER_NAME);
+    self.ensureCopiesFolder({20},[](const LLUUID& id){assert(id.notNull());});
+    assert(gInventory.createAttempts==1&&self.mCopiesFolderWaiters.empty());
+
+    // Coalescing is bounded before accepting another waiter or folder group.
+    reset(self);failed=0;unsigned succeeded=0;
+    for(size_t i=0;i<MAX_AO_WAITERS;++i)
+        self.ensureRootFolder([&](const LLUUID& id){assert(id.notNull());++succeeded;});
+    self.ensureRootFolder([&](const LLUUID& id){assert(id.isNull());++failed;});
+    assert(failed==1&&gInventory.createAttempts==1&&self.mRootWaiters.size()==MAX_AO_WAITERS);
+    gInventory.created.back()({10});assert(succeeded==MAX_AO_WAITERS);
+    reset(self);item(100,1);
+    for(size_t i=0;i<MAX_AO_PENDING_GROUPS;++i) self.queueLinks({20+i},STATE_STAND,{{100}});
+    const auto attempts=gInventory.createAttempts;
+    self.queueLinks({999},STATE_STAND,{{100}});
+    assert(self.mPendingLinks.size()==MAX_AO_PENDING_GROUPS&&gInventory.createAttempts==attempts);
+    reset(self);
+    uuid_vec_t many;for(size_t i=0;i<MAX_AO_PENDING_IDS;++i)many.push_back({100+i});
+    planned.push_back(LLAdmission::Code::Busy);
+    self.queueLinks({20},STATE_STAND,many);
+    assert(self.mPendingLinks.begin()->second.size()==MAX_AO_PENDING_IDS);
+    self.queueLinks({20},STATE_STAND,{{9000}});
+    assert(self.mPendingLinks.begin()->second==many&&gInventory.createAttempts==1); // atomic overflow refusal
+    reset(self);self.mSets[{20}]={};
+    self.addAnimations({20},STATE_STAND,uuid_vec_t(MAX_AO_PENDING_IDS+1,LLUUID{100}));
+    assert(self.mPendingLinks.empty()&&self.mSets[{20}].mAnims[STATE_STAND].empty()&&!self.saved);
+
+    reset(self);category(20,1,"set");item(100,1);item(101,1);
+    planned.push_back(LLAdmission::Code::Busy);
+    self.queueLinks({20},STATE_STAND,{{100},{101}});
+    const SLAOSets::PendingKey key{{20},STATE_STAND};
+    assert(self.mPendingLinks[key]==uuid_vec_t({{100},{101}}));
+    planned.push_back(LLAdmission::Code::Accepted);
+    self.queueLinks({20},STATE_STAND,{{100},{101}});
+    assert(gInventory.createAttempts==2&&self.mPendingLinks[key].size()==3);
+    self.queueLinks({20},STATE_STAND,{{100}});
+    assert(gInventory.createAttempts==2); // accepted folder create cannot replay
+    category(30,20,"Standing");planned.push_back(LLAdmission::Code::Busy);
+    gInventory.created.back()({30});
+    assert(links==1&&self.mPendingLinks[key]==uuid_vec_t({{100},{101}}));
+    planned.push_back(LLAdmission::Code::Accepted);
+    self.flushPendingLinks({20},STATE_STAND,{30});
+    assert(links==2&&self.mPendingLinks[key].front().isNull());
+    self.queueLinks({20},STATE_STAND,{{100},{101}});
+    assert(links==2); // accepted links held until actual model proof
+    gInventory.linkCallback->fire({500}); // positive callback without model proof is insufficient
+    assert(self.mPendingLinks.count(key));
+    for(auto id:{100u,101u}){LLPointer<LLViewerInventoryItem> link=new LLViewerInventoryItem;link->target={id};gInventory.direct[{30}].push_back(link);}
+    self.queueLinks({20},STATE_STAND,{{100},{101}}); // reconcile from model even if terminal callback was lost
+    assert(!self.mPendingLinks.count(key)&&links==2);
+    gInventory.linkCallback->fire({501});assert(links==2);
+
+    reset(self);category(20,1,"set");category(30,20,"Standing");item(100,1);gInventory.linkSync=true;
+    self.queueLinks({20},STATE_STAND,{{100}});
+    assert(links==1&&self.mPendingLinks.empty());
+    reset(self);category(20,1,"set");category(30,20,"Standing");item(100,1);
+    self.queueLinks({20},STATE_STAND,{{100},{101}});
+    assert(!links&&self.mPendingLinks[key]==uuid_vec_t({{100},{101}}));
+    item(101,1);gInventory.linkSync=true;
+    self.flushPendingLinks({20},STATE_STAND,{30});
+    assert(links==1&&self.mPendingLinks.empty()); // missing suffix retained until usable
+    reset(self);item(100,1);self.mSets[{20}].mAnims[STATE_STAND].push_back({{100},{100},{100},"draft"});
+    planned.push_back(LLAdmission::Code::Busy);self.removeAnimation({20},STATE_STAND,{100});
+    assert(self.mSets[{20}].mAnims[STATE_STAND].size()==1&&!self.saved&&!self.changed);
+    self.removeAnimation({20},STATE_STAND,{100});
+    assert(self.mSets[{20}].mAnims[STATE_STAND].empty()&&self.saved==1);
+
+    reset(self);item(100,1);gInventory.getItem({100})->linked=false;
+    self.mSets[{20}].mAnims[STATE_STAND].push_back({{100},{100},{100},"draft"});
+    planned.push_back(LLAdmission::Code::Busy);self.removeAnimation({20},STATE_STAND,{100});
+    assert(self.mSets[{20}].mAnims[STATE_STAND].size()==1&&!self.saved);
+    self.removeAnimation({20},STATE_STAND,{100});
+    assert(self.mSets[{20}].mAnims[STATE_STAND].empty()&&moves==2);
+    reset(self);category(20,1,"before");planned.push_back(LLAdmission::Code::Busy);
+    self.renameSet({20},"after");assert(!self.rescans&&gInventory.getCategory({20})->name=="before");
+    gInventory.sync=true;self.renameSet({20},"after");
+    assert(self.rescans==1&&gInventory.getCategory({20})->name=="after");
+
+    reset(self);item(100,0);item(101,0);item(102,0);
+    planned={LLAdmission::Code::Accepted,LLAdmission::Code::Busy,LLAdmission::Code::Accepted};
+    LLViewerAttachMenu::attachObjects({{100},{101},{102}},"Hand");
+    assert(copies==2&&rezzes==1&&callbacks==1&&planned.size()==1);
+
+    reset(self);self.ensureRootFolder([](const LLUUID&){});
+    auto stale=gInventory.created.back();self.cleanupSingleton();
+    SLAOSets fresh;SLAOSets::current=&fresh;fresh.mCreatingRoot=true;
+    fresh.mRootWaiters.push_back([](const LLUUID&){assert(false);});
+    stale({50});assert(fresh.mCreatingRoot&&fresh.mRootWaiters.size()==1);
+    SLAOSets::current=nullptr;
+    std::cout<<"actual RLV/AO/attach write controllers PASS; inert admission/model/UI, no live write\n";
+}

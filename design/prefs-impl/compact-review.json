@@ -1,0 +1,457 @@
+{
+  "production_commit": "f320fe00a7daa7f0175737d8c793a77d7d73954a",
+  "assigned_base": "c1526870a77f87bacda1513cf5813b0c30b09358",
+  "owner_pointer_correction": "a591f2c6fbc7238e80649a831aa9014079a248fd",
+  "configuration": "assigned gpt-6.1-sol / high; runtime identity not introspectable",
+  "viewer_build_or_link": false,
+  "production_files": {
+    "design/prefs-impl/catalog.json": "d54b454cbcd1437c316820e616515383cf754e8c9e5b8f9a769f7148551c075e",
+    "design/prefs-impl/compact-contract.md": "eaf9a68c579028e131e3ade1ccc0045146e61efdab344aec029db3d2fb0a416d",
+    "design/prefs-impl/compact-handoff.md": "60f10a34ee82cf8f181a4950cd40d9bc0704bc430dd4f15f8222bdea626af898",
+    "doc/newui-preferences.md": "5291a1fa4a7235e1c4a075f50e7fcbf95cc0409c7f58393fec78fa36c140c88d",
+    "doc/newui-windows.md": "8d1a3c4b68cd7c8f9dcd20dfa5e6176b8f72a4f2c7ca43309fcb5c393e0bab2a",
+    "indra/newview/llnewuimetrics.cpp": "f941eb2d3fd0a67efa40769f01175165a7b35a7064cdbd870f29f9c9768454e8",
+    "indra/newview/llnewuimetrics.h": "e642e32d81d8526dbb58030649c771b0b992bf61fc6c27c5078668ca393a4a9f",
+    "indra/newview/llnewuimetricsexplorer.cpp": "8cfad40dcbc4f5125d03e4a6930bdd92240b6bbf201971613b96f8c22d8ed823",
+    "indra/newview/llnewuimetricsexplorer.h": "7259087afe470ac42a6897d9fa46c98d05f887097109b26804bd0774f669707d",
+    "indra/newview/llnewuiprefs.cpp": "41c3aacfde77e49f7ad9b11e2d0f3871fcf429c33ae07358e862d1621b3bdfd8",
+    "indra/newview/llnewuiprefsadapter.cpp": "3132f1c2a9e5f6631d1c79579e50cb982090b9a24c4e01636fa9658165a5f1b5",
+    "indra/newview/llnewuiprefsadapter.h": "f105f985d9e26f7f7876a72a7d930cbad5ad658f433d5d221f2dc463866c4176",
+    "indra/newview/llnewuiprefscatalog.h": "75007de54df09c18d075b7d1bfc1ff7372236ef8db5e7196f94a4ff28cb1cb08",
+    "indra/newview/llnewuiprefsfeatures.h": "e2cd8a21cce9c0c0b05ecd52127bea9dea6a6e7eaef18a9bc19efe3ae545e626",
+    "indra/newview/llnewuiprefslayout.h": "4a0802d6086386938ca091d8749b002b9c8d1c23b0812afb928f39c991856b19",
+    "indra/newview/llnewuiprefslayoutdata.h": "0ea67a3c2861eabd721ab7a4237ea21904551d56daa23571d337e6e8e7cb8207",
+    "indra/newview/llnewuiprefsmodel.h": "c27fe7de223c9043614f77b3df4d68cc4b0472d041df43744094297eb66de431",
+    "indra/newview/llnewuiprefsview.h": "40a0a316990700d1d427e1d227d90db25ae624fb71a6965c452a62e496b02d95",
+    "indra/newview/llnewuiwindowdocs.h": "10eae9bd501adb8943d9d20a9ea6f5657b365c9bea4e1493848dac2edda94f86",
+    "scripts/check/checks/newui_prefs.py": "6463a1c7786de8b43c2d121fb84c17b9ae8953822a4ceee5750245a34d06ba84",
+    "scripts/check/checks/newui_prefs_layout.py": "a0a75285a3809df17811120d583a976b1dec386f14cc384a26cd90381443cdf8",
+    "scripts/check/test_newui_prefs_layout.cpp": "6e31a4216b310f96b77b76a17c0d6dc793d9d02fbaa3a9e3bd7634998c97b4b1",
+    "scripts/ui/prefs_catalog.py": "1062b7265b68c938922a46e419a620b6b773cb510a3a67803ee2120e807e62f1",
+    "scripts/ui/prefs_visual_fixtures.py": "e2e5226c30074b7cf68a701bda04b9d5034cae3ef55035180fe3de354b820109",
+    "scripts/ui/settings_compact_fixtures.py": "299f3de5132df753a3254cc7785451f3fc66b257785959d80c32a0ff8ccd1856",
+    "scripts/ui/settings_compact_render.py": "d66bc4e0da146d90ca85d5c7a7c9e4910186510695d5f9056f81ed8a09d20ccd",
+    "scripts/ui/settings_layout.py": "3051b53387022927a66c3c3394835b636b34b3dde08cb5330187a15318e3d87e",
+    "scripts/ui/settings_visual_fixtures.py": "0bd348562de31728738263f245ab6c02ef9f448a91de01a49d1519bbe7005a9a"
+  },
+  "checks": [
+    "newui-prefs-layout",
+    "newui-prefs",
+    "newui-metrics",
+    "newui-kit",
+    "newui-windows",
+    "win-macros",
+    "camera-rml"
+  ],
+  "source_check_log": {
+    "path": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/source-final.log",
+    "sha256": "ecc053a11a0b8f88b02b1b4844a6484bc2cc40b6e88454261b2d0ae20c777842"
+  },
+  "syntax_only_units": [
+    "llnewuiprefs.cpp",
+    "llnewuiprefsadapter.cpp",
+    "llnewuimetrics.cpp",
+    "llnewuimetricsexplorer.cpp"
+  ],
+  "images": [
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/account-search-autoresponse.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "706f6656533e840d59420fd17f34257a716bed14955722c24201476011611aa6",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/account-search-autoresponse.rml",
+      "input_sha256": "7e8b5576e81fc7f6610241a2957966f54bee7545257e04c41dab111ed63cacb9",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-1080-dark-off.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "4577352dc9615958267e7d5331d79d7fb590589f2f42fa4d0ec72ff25d6eac0a",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-1080-dark-off.rml",
+      "input_sha256": "efd85bb6de981edd01d0ec6303f862aecf6a02aec00305e79ddd8a1f5694e22b",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-1080-dark-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "03dc4782453597798ecba9d47b13990ef8ef5736d9dc0af74ce4d27476aa89b1",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-1080-dark-on.rml",
+      "input_sha256": "de4665dadfe8bfb1c248b05243d157a3ca65f7849d639bc9478d91fc892e36b5",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-1080-light-off.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "76c6d070306726d5c6ae1ee9fa0840694ac1c4b86371d31b1de314778834cce4",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-1080-light-off.rml",
+      "input_sha256": "04ef6775d74b57099e8ee3deb2edccf27238aa94dc7a2677ccb4a4ffa05b2ea6",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-1080-light-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "03b2b0d998eae0eeed6e9f3f81804625152018c95f9b137fbcd59716138696dc",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-1080-light-on.rml",
+      "input_sha256": "fa2e7cd71750b49fbe74f37e0a611c6b8e4f16ea7e18244c5d4d741014925a41",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-narrow-dark-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "9e475e7cf9581722129f6d735bc3a17a3fbbc7028d039cddf0446664da91c9b9",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-narrow-dark-on.rml",
+      "input_sha256": "c0393cab1c038cd2ceaf36c0fc90069474505e637e88e6df3510b89b47800833",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/graphics-search-framegen.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "2fbbb74cad315fe508a333f3b921860bc9f8226fb175e6b4d560abd41ba6b1b1",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/graphics-search-framegen.rml",
+      "input_sha256": "7af844c4c75c27883151a7d0fcaa51c45cc44984323160997a5161c5d2b91f85",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/network-caches-actions.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "3912c0b3826a9700faab4ce4b7ba0e5960d873f59340e2df520914ac128b711a",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/network-caches-actions.rml",
+      "input_sha256": "333bd83ef9c4f0c9715c278dff7c108fc013ff35a9996974a6d7e806fdbe20ec",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/performance-auto-tuning.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "a60428ac737df2ed0b81edc3e80785cec3a85173b713a50b0b2740a8c5924310",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/performance-auto-tuning.rml",
+      "input_sha256": "01849cfc8ab1a8042664e77621723a7a546a78eb67a718e508b31fe27aaf0146",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-1080-dark-off.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "6d3e65d9871a8866fa576fe3bb1fbe3c0e99f90f3b6d3b79c0e44cea40172aac",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-1080-dark-off.rml",
+      "input_sha256": "c72ce2d21c5a43b0ed5e63d74728e4e730ba3cd0286a15174ba8bc5c290d7d95",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-1080-dark-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "20bb16d237c1a4ea92173928fc26be12e31443c46189572f6e106383fa448488",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-1080-dark-on.rml",
+      "input_sha256": "2eb8744fe125e793347c6bfb94b44634be67316424e3e932e75c1650c0278c91",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-1080-light-off.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "27b7f2307f8f76e0dad467494ea72f85b372fcf2b64668ad1d102c37c37db4ba",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-1080-light-off.rml",
+      "input_sha256": "7d26e92768e5116bb4a2df29e8f9c378735100246008cd04928d284eb7ecddff",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-1080-light-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "4d3159b2e3a05c76ab8eb17873e66c6f6eb81b7ab8165c15ab66387b1751e764",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-1080-light-on.rml",
+      "input_sha256": "1592d41a915bf24d1313d8a079e98f0d64463acf00af6a7ac384d0d6a4f5fd69",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-inline-actions.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "f07b82d91f7d6cd01620fbf369cc734bf533ac2385e7f5ca3e94d859b5beb2e5",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-inline-actions.rml",
+      "input_sha256": "c5aefa2d8a39601623a99e578ac63c8344aa5029898f0a0ffcb01b076ff9ab24",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/sound-narrow-dark-on.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "243584b700df1bbbfb03ed435eea08a1002efa9f547751f458044d6c7d9ab86f",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/sound-narrow-dark-on.rml",
+      "input_sha256": "69dbc084133218e91bf3354a358fa10f5b831951d3621441af5399836b1f9a0f",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/voice-devices-test.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "a77ccf8732c1d83b1643685dab3ddf354e41c86120b156b4a623b90bc98ca5cc",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/1080/voice-devices-test.rml",
+      "input_sha256": "2cb2abfbf06fedcd846417d39e9292d2de63daf4ffe93625694f52c02afec90d",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/graphics-4k-dark-off.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "e1911c76889afcce28ce349a1e1e7689c461496995bea3854835a717c4c63cb7",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/graphics-4k-dark-off.rml",
+      "input_sha256": "ab64c59331d267ed1fffc468a6343855b53219a8e4f01d5212838aded7252c39",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/graphics-4k-dark-on.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "4cefa1e572ed3fb2d616a4e231a573d0f0678642cbeaf073dec5d83cb95d8b6e",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/graphics-4k-dark-on.rml",
+      "input_sha256": "86d1ea98f6d2bce157225aab1af2f5619c2c3874207bd43a3f1b9d0d210b916b",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/graphics-4k-light-off.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "72242fd318033777964de05a0e67224a14243352e5e8760596117fa36ebaac84",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/graphics-4k-light-off.rml",
+      "input_sha256": "d27c9b387e05e02e05aa42eabfead5fd3f2ce7a7a34e6dbf8159a36bbfc34767",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/graphics-4k-light-on.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "3352dc7b42ecb455c427892bf5e21736928f75a9e070fb47edda4442828e36c9",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/graphics-4k-light-on.rml",
+      "input_sha256": "2c6c4aeba05da4636b3bb998ff234b2ae23fa1771c52182307efb53ea35bc0ab",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/sound-4k-dark-off.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "9a1b764385d540770530684404dbce83b4f4434f53e7d68d37c0b28e9824fbc2",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/sound-4k-dark-off.rml",
+      "input_sha256": "f1560d6608c9e1e4151fc30b758e321f02492208776cab289499dcbcb9b6edea",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/sound-4k-dark-on.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "8c7da66321f533ccf0451c1661f5096a88d4f70d3fe0f56f6069fe57eb6cb192",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/sound-4k-dark-on.rml",
+      "input_sha256": "fec1ec7dfa6a37dcb80f129be9bceb025b8d76ede6a119b1f0e9278669b3358a",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/sound-4k-light-off.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "1d1b2a1c717cacbe64652895de1a5feea1af31a3e8f61ebc8596c45e8bd3c181",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/sound-4k-light-off.rml",
+      "input_sha256": "16993618e07ffc134b02ba9a018635b3e694d16a039ee7ee0801fc0987ff23df",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/sound-4k-light-on.png",
+      "size": [
+        3840,
+        2160
+      ],
+      "sha256": "2725803714996b39af1a171202f9e82cf828aa56d1620fc7d8e5bc76acdf5dff",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact/4k/sound-4k-light-on.rml",
+      "input_sha256": "6d053d4bddc444cb6fb43f2c71c26eed9a5e299495411202cf65165f117dd481",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/about-system.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "ca8a29f4c2fa396c720c0f6e00ff7bfb41369b8e64afb0fd35cf389aacd2c933",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/about-system.rml",
+      "input_sha256": "5cf4de9a4aa0db85ef68c0d138b13356e9f614b9db5bf0da520d58ab8ff7bad0",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/debug-settings.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "f7b457ab4b5583aecd38cb87dd2f8f7be11dbc2bf54b95d5cf91e6948a5524d9",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/debug-settings.rml",
+      "input_sha256": "c1666c1a05958019c45336d643c8dc8b03c95946bbbb2d469437110e2d22f367",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/monitor-gpu-tree.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "ca28d25e6e6000c03a0e05602d5ee25ad03eb48a900c3fd90ddf8649d6dfaff9",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/monitor-gpu-tree.rml",
+      "input_sha256": "f168ca17ae1606c42088878f114a37351c80c10d8cf27889cc2ab463771d048a",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/monitor-vram.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "50c97093e54111814837e01eaeef273405155209066130aba2a94f943cef3096",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/monitor-vram.rml",
+      "input_sha256": "3f5511f0064d4123dbea127df36f426b81ee7ab79204bbbba2d263dcaa74dd41",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/perf-gpu-search.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "b2f6210bed34372faa1cefa11c3164d1ac8b8751fb4134adb2eb59702ea08010",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/perf-gpu-search.rml",
+      "input_sha256": "4924864b44421b186fdf6efa99eee6ab133200538f6eb5e2fbf4eb9935a5c828",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/perf-memory.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "633252739e5901be287f941758672ad22b383d12b8d1fbab517b7dd6feebfb77",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/perf-memory.rml",
+      "input_sha256": "61938de06cd5d770182118bf46e00b0b58c7fa94de80759ea8c23f4ec1a38364",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/perf-overview.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "0af6f6518677256b8bae3bcc12704edef9442753807ee9b58557741dbca97826",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/perf-overview.rml",
+      "input_sha256": "4e739e84e2a5e16db6a4126c50b380c8aea2cac54a353c48ef7eaf9ed9591a93",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/perf-quick-settings.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "6b22c5d4e9df9f60127f4b6725a92d88646eee2e273a72abf7e7878e10e792db",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/perf-quick-settings.rml",
+      "input_sha256": "8974cb1ec297cc6375c95b242bd981b6578fcde4cb0a6ebf50f510e8944d1681",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/perf-tuning.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "6b1ac70492b3103723a232ebccf36434f98a8cb036b5a5e35de294565f21e2b9",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/perf-tuning.rml",
+      "input_sha256": "d4cca8209a3a01d827a3a2bde3a3bcaa204cbcdeeb363380f38962639316453a",
+      "inspected": true
+    },
+    {
+      "png": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/report-composer.png",
+      "size": [
+        1920,
+        1080
+      ],
+      "sha256": "b730aee6b42ea582394ed540d7c198a2ccd2fb65f4665197b4fd336b8e42cb1c",
+      "input": "/home/bryan/.cache/slipstream-build-tmp/prefs-impl/compact-metrics/selected/report-composer.rml",
+      "input_sha256": "75f3910820a8e751a8f00ae676968283ebfdd3e723da88de97f3d77020c2f3e3",
+      "inspected": true
+    }
+  ],
+  "render_logs": {
+    "1080": {
+      "path": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/1080/render.log",
+      "sha256": "ae4f70f733723e5d12fa370219242bfe197fd078b48c31828dd7919ebb0b0d30",
+      "warnings_or_errors": false
+    },
+    "4k": {
+      "path": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/4k/render.log",
+      "sha256": "a5a271ad43d3a60a97432156b81dcdd56ef56e9e5744a32714214ac2544c72e1",
+      "warnings_or_errors": false
+    },
+    "metrics": {
+      "path": "/home/bryan/Documents/git/slipstream/agents/prefs-impl-compact-renders/metrics/render.log",
+      "sha256": "a541d877c3beb90a153505bc8486fcb125bea5217b8bbc84bf9bd119b7b9a670",
+      "warnings_or_errors": false
+    }
+  },
+  "notes": [
+    "All images explicitly inert/synthetic; shipped defaults only, no user settings, private logs or measured histories read.",
+    "Production compact row/group/tab/quality code and styles; existing standalone executable read-only; llvmpipe; owned outputs/cache.",
+    "Required matrix Graphics/Sound x1080/4K xlight/dark xparent on/off inspected, plus narrow/search/account/action/voice/performance/meta/monitor samples.",
+    "One associated observed GPU scope per badge; inclusive/async children are not added; frame-generation numeric duration unavailable.",
+    "No Rml lab hook/source changes; kPrefsRml-only shared style/document edits for Addendum2."
+  ],
+  "inspected_image_count": 34
+}

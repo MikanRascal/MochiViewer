@@ -1,0 +1,6 @@
+<!-- Slipstream original: avatar aligned between guides, not a compass. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M32 40v176M224 40v176"/>
+  <circle cx="128" cy="56" r="20" fill="currentColor" stroke="none"/>
+  <path d="M128 100v60M80 120h96M104 208l24-48 24 48"/>
+</svg>

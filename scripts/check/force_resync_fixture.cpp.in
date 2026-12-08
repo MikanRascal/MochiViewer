@@ -1,0 +1,436 @@
+// Production bounded two-folder source admission, original queue, and in-flight guard.
+// No transport or mutation APIs exist in this fixture.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <list>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <type_traits>
+#define LL_WARNS(tag) std::cerr
+#define LL_ENDL '\n'
+using U64 = std::uint64_t;
+using U32 = unsigned;
+using U8 = unsigned char;
+struct LLInventoryReadIntent {U32 generation=0;U8 kind=0,allocationAttempts=0;bool needed=false,queued=false,forced=false,paused=false,dispatching=false;};
+using F64 = double;
+static unsigned failAt = 0;
+void* operator new(std::size_t bytes)
+{
+    if (failAt && --failAt == 0) throw std::bad_alloc();
+    if (void* value = std::malloc(bytes ? bytes : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+static size_t equalityChecks = 0;
+struct LLUUID
+{
+    std::uint32_t value;
+    unsigned char padding[12]{};
+    LLUUID(unsigned number = 0) : value(number) {}
+    static const LLUUID null;
+    bool isNull() const { return value == 0; }
+    void setNull() { value = 0; }
+    bool operator==(const LLUUID& other) const { ++equalityChecks; return value == other.value; }
+    bool operator!=(const LLUUID& other) const { ++equalityChecks; return value != other.value; }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+static_assert(sizeof(LLUUID) == 16);
+@ADMISSION@
+struct LLTimer { static inline size_t calls = 0; static inline double step = 0;
+    static double getTotalSeconds() { return ++calls * step; } };
+static bool gDisconnected = false;
+struct LLApp { static inline bool exiting = false; static bool isExiting() { return exiting; } };
+struct LLViewerInventoryCategory
+{
+    enum EFetchType { FETCH_NONE, FETCH_NORMAL, FETCH_RECURSIVE, FETCH_FAILED };
+    EFetchType fetching = FETCH_NONE;
+    int version = 42;
+    EFetchType getFetching() const { return fetching; }
+};
+struct Inventory
+{
+    std::map<LLUUID, LLViewerInventoryCategory> categories;
+    LLViewerInventoryCategory* getCategory(const LLUUID& id)
+    {
+        auto it = categories.find(id);
+        return it == categories.end() ? nullptr : &it->second;
+    }
+} gInventory;
+struct Idle
+{
+    bool registered = false;
+    void addFunction(void (*)(void*), void*) { registered = true; }
+} gIdleCallbacks;
+class LLInventoryModelBackgroundFetch
+{
+public:
+    @LIMITS@
+    @FETCHTYPE@
+    @FETCHINFO@
+    @QUEUE@
+    fetch_queue_t mFetchFolderQueue;
+    std::set<LLUUID> mForceFetchSet;
+    std::list<LLUUID> mExpectedFolderIds;
+    bool mBackgroundFetchActive = false, mFolderFetchActive = false;
+    bool mReadDriverRegistered=false,mReadAssemblyPaused=false,mReadDriverPaused=false;
+    unsigned mReadAssemblyAttempts=0,mReadDriverAttempts=0;
+    size_t mReadFolderHighWater=0,mReadForcedHighWater=0;
+    LLInventoryReadIntent* readIntent(const LLUUID&,bool){return nullptr;}
+    FetchQueueInfo modelReadInfo(const FetchQueueInfo& info){return info;}
+    void consumeRead(const FetchQueueInfo&,U32){}
+    void noteReadAllocationFailure(){}
+    bool ensureReadDriver(){return true;}
+    bool queueRead(bool front,LLUUID id,EFetchType type){return front?mFetchFolderQueue.emplace_front(id,type):mFetchFolderQueue.emplace_back(id,type);}
+    unsigned mFetchCount = 0, emittedReads = 0;
+    unsigned reads[32]{};
+    static void backgroundFetchCB(void*) {}
+    LLAdmission requestFolderResync(const LLUUID&, const LLUUID& = LLUUID::null);
+    bool folderReadInFlight(const FetchQueueInfo&) const;
+    void scheduleFolderFetch(const LLUUID&, bool);
+    @DISPATCHTYPE@ bulkFetchViaAis(const FetchQueueInfo& info)
+    {
+        // The inert GET boundary accepts. The dispatch/hold/pop control flow
+        // around it below is the exact production folder drain loop.
+        auto* cat = gInventory.getCategory(info.mUUID);
+        assert(cat && cat->fetching == LLViewerInventoryCategory::FETCH_NONE);
+        assert(info.mForceRead || cat->version == -1); // normal B needs a fetch
+        assert(info.mUUID.value < 32);
+        ++reads[info.mUUID.value];
+        cat->fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        ++mFetchCount;
+        ++emittedReads;
+        mForceFetchSet.erase(info.mUUID);
+        @DISPATCHRETURN@
+    }
+    void drain()
+    {
+        const U32 max_concurrent_fetches = 19;
+        F64 curent_time = 0;
+        const F64 end_time = 1;
+        @DRAIN@
+    }
+};
+@API@
+@INFLIGHT@
+@SCHEDULE@
+
+template<class Queue, class... Args> bool fixtureAppend(Queue& queue, Args&&... args)
+{
+    if constexpr (std::is_void_v<decltype(queue.emplace_back(std::forward<Args>(args)...))>)
+    { queue.emplace_back(std::forward<Args>(args)...); return true; }
+    else return queue.emplace_back(std::forward<Args>(args)...);
+}
+
+int main()
+{
+    using BG = LLInventoryModelBackgroundFetch;
+    using Code = LLAdmission::Code;
+    const LLUUID target{10}, parent{11};
+    gInventory.categories[target] = {};
+    gInventory.categories[parent] = {};
+    {
+        BG source;
+        source.mFetchFolderQueue.emplace_front(target, BG::FT_DEFAULT);
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.mFetchFolderQueue.size() == 1 && source.mForceFetchSet.size() == 1);
+        assert(source.mFetchFolderQueue.front().mFetchType == BG::FT_FORCED);
+        assert(source.mFetchFolderQueue.front().mForceRead);
+        for (unsigned i = 0; i < 10; ++i) assert(source.requestFolderResync(target, target).accepted());
+        assert(source.mFetchFolderQueue.size() == 1 && source.mForceFetchSet.size() == 1);
+        assert(gInventory.categories[target].version == 42);
+    }
+    {
+        BG source;
+        source.mFetchFolderQueue.emplace_back(target, BG::FT_RECURSIVE);
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.mFetchFolderQueue.front().mFetchType == BG::FT_RECURSIVE);
+        assert(source.mFetchFolderQueue.front().mForceRead);
+    }
+    {
+        BG source;
+        auto& model = gInventory.categories[target];
+        model.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.folderReadInFlight(source.mFetchFolderQueue.front()));
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.mFetchFolderQueue.size() == 1 && model.version == 42);
+        assert(model.fetching == LLViewerInventoryCategory::FETCH_NORMAL);
+        source.mFetchCount = 1; // the older normal GET already owns its request
+        source.drain(); source.drain();
+        assert(source.emittedReads == 0 && source.mFetchFolderQueue.size() == 1);
+        model.fetching = LLViewerInventoryCategory::FETCH_NONE; // original read settled externally
+        --source.mFetchCount;
+        assert(!source.folderReadInFlight(source.mFetchFolderQueue.front()));
+        assert(source.mFetchFolderQueue.front().mForceRead && model.version == 42);
+        source.drain();
+        assert(source.emittedReads == 1 && source.mFetchFolderQueue.empty());
+        source.drain(); source.drain();
+        assert(source.emittedReads == 1); // older response cannot count as, or duplicate, followup
+        // Another failure while this followup is active owns the next dirty
+        // generation, still represented by exactly one pending source node.
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.requestFolderResync(target).accepted());
+        source.drain();
+        assert(source.emittedReads == 1 && source.mFetchFolderQueue.size() == 1);
+        model.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        --source.mFetchCount;
+        source.drain();
+        assert(source.emittedReads == 2 && source.mFetchFolderQueue.empty());
+        model.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        --source.mFetchCount;
+        source.drain();
+        assert(source.emittedReads == 2 && source.mFetchCount == 0 && model.version == 42);
+    }
+    {
+        std::cerr << "case: A in-flight must not block unrelated normal B\n";
+        BG source;
+        auto& a = gInventory.categories[target];
+        auto& b = gInventory.categories[parent];
+        b.version = -1;
+        a.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        source.mFetchCount = 1;
+        source.mFetchFolderQueue.emplace_back(parent, BG::FT_DEFAULT);
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.mFetchFolderQueue.front().mUUID == target);
+        source.drain();
+        assert(source.reads[parent.value] == 1 && source.reads[target.value] == 0);
+        assert(source.mFetchFolderQueue.size() == 1 && source.mForceFetchSet.count(target) == 1);
+        assert(source.requestFolderResync(target, target).accepted());
+        source.drain();
+        assert(source.emittedReads == 1);
+        b.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        --source.mFetchCount;
+        source.drain();
+        assert(source.reads[target.value] == 0); // B's completion is not A's completion
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        --source.mFetchCount;
+        source.drain();
+        assert(source.reads[target.value] == 1 && source.reads[parent.value] == 1);
+        assert(source.mFetchFolderQueue.empty() && source.mForceFetchSet.empty());
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        --source.mFetchCount;
+        source.drain(); source.drain();
+        assert(source.emittedReads == 2 && source.mFetchCount == 0);
+        b.version = 42;
+    }
+    {
+        std::cerr << "case: timer expiry cannot settle an actual older read\n";
+        BG source;
+        auto& a = gInventory.categories[target];
+        auto& b = gInventory.categories[parent];
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        b.version = -1;
+        source.mFetchCount = 1;
+        source.mExpectedFolderIds.push_back(target); // old HTTP command still owned
+        source.mFetchFolderQueue.emplace_back(parent, BG::FT_DEFAULT);
+        assert(source.requestFolderResync(target).accepted());
+        source.drain();
+        assert(source.reads[parent.value] == 1 && source.reads[target.value] == 0);
+        assert(source.mFetchFolderQueue.size() == 1);
+        source.mExpectedFolderIds.clear(); // actual older completion, not timer
+        --source.mFetchCount;
+        source.drain(); source.drain();
+        assert(source.reads[target.value] == 1 && source.reads[parent.value] == 1);
+        a.fetching = b.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        b.version = 42;
+    }
+    {
+        std::cerr << "case: a duplicate normal A must not block unrelated B\n";
+        BG source;
+        auto& a = gInventory.categories[target];
+        auto& b = gInventory.categories[parent];
+        a.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        b.version = -1;
+        source.mFetchFolderQueue.emplace_back(target, BG::FT_DEFAULT);
+        source.mFetchFolderQueue.emplace_back(parent, BG::FT_DEFAULT);
+        source.drain();
+        assert(source.reads[parent.value] == 1 && source.reads[target.value] == 0);
+        assert(source.mFetchFolderQueue.size() == 1);
+        a.fetching = b.fetching = LLViewerInventoryCategory::FETCH_NONE;
+        b.version = 42;
+    }
+    {
+        BG source;
+        for (size_t i = 0; i < BG::MAX_FETCH_QUEUED + 1; ++i) source.mExpectedFolderIds.push_back(target);
+        equalityChecks = 0;
+        assert(source.requestFolderResync(target).code() == LLAdmission::Code::Busy);
+        assert(equalityChecks == 0 && source.mFetchFolderQueue.empty());
+        const BG::FetchQueueInfo held(target, BG::FT_FORCED);
+        assert(source.folderReadInFlight(held) && equalityChecks == 0);
+    }
+    {
+        std::cerr << "case: all blocked legacy entries have capped visits\n";
+        BG source;
+        auto& a = gInventory.categories[target];
+        a.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        source.mForceFetchSet.insert(target);
+        for (unsigned i = 0; i < BG::MAX_FETCH_QUEUED + 9; ++i)
+            source.mFetchFolderQueue.emplace_back(target, BG::FT_FORCED);
+        const auto count = source.mFetchFolderQueue.size();
+        LLTimer::calls = 0;
+        source.drain();
+        assert(LLTimer::calls == BG::MAX_FETCH_QUEUED);
+        assert(source.mFetchFolderQueue.size() == count && source.emittedReads == 0);
+        assert(source.mForceFetchSet.count(target) == 1);
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+    }
+    {
+        std::cerr << "case: blocked rotation observes the existing time budget\n";
+        BG source;
+        auto& a = gInventory.categories[target];
+        a.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        for (unsigned i = 0; i < 4; ++i)
+            source.mFetchFolderQueue.emplace_back(target, BG::FT_FORCED);
+        LLTimer::calls = 0;
+        LLTimer::step = 0.6;
+        source.drain();
+        assert(LLTimer::calls == 2 && source.emittedReads == 0);
+        assert(source.mFetchFolderQueue.size() == 4);
+        LLTimer::step = 0;
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+    }
+    {
+        std::cerr << "case: blocked deque append OOM preserves the original front\n";
+        bool faultExercised = false;
+        auto& a = gInventory.categories[target];
+        a.fetching = LLViewerInventoryCategory::FETCH_NORMAL;
+        for (unsigned count = 1; count <= 128 && !faultExercised; ++count)
+        {
+            BG source;
+            source.mForceFetchSet.insert(target);
+            for (unsigned i = 0; i < count; ++i)
+                source.mFetchFolderQueue.emplace_back(target, BG::FT_FORCED);
+            // Locate a real deque block boundary, without assumptions about
+            // the standard library's internal allocation sizes.
+            bool appendFailed = false;
+            failAt = 1;
+            try { appendFailed = !fixtureAppend(source.mFetchFolderQueue, source.mFetchFolderQueue.front()); }
+            catch (const std::bad_alloc&) { appendFailed = true; }
+            failAt = 0;
+            if (!appendFailed) continue;
+            const auto before = source.mFetchFolderQueue.size();
+            const auto original = source.mFetchFolderQueue.front();
+            failAt = 1;
+            source.drain();
+            assert(failAt == 0); // actual production rotation attempted allocation
+            failAt = 0;
+            assert(source.mFetchFolderQueue.size() == before);
+            assert(source.mFetchFolderQueue.front().mUUID == original.mUUID);
+            assert(source.mFetchFolderQueue.front().mForceRead && source.mForceFetchSet.count(target) == 1);
+            assert(source.emittedReads == 0);
+            LLTimer::calls = 0;
+            source.drain(); // later turn can rotate without losing any intent
+            assert(LLTimer::calls == before && source.mFetchFolderQueue.size() == before);
+            faultExercised = true;
+        }
+        assert(faultExercised);
+        a.fetching = LLViewerInventoryCategory::FETCH_NONE;
+    }
+    {
+        std::cerr << "case: normal scheduling keeps constant-time front comparison\n";
+        BG source;
+        for (unsigned i = 0; i < BG::MAX_FETCH_QUEUED - 3; ++i)
+            source.mFetchFolderQueue.emplace_back(LLUUID{100 + i}, BG::FT_DEFAULT);
+        const auto before = equalityChecks;
+        source.scheduleFolderFetch(target, false);
+        assert(equalityChecks - before == 1);
+        assert(source.mFetchFolderQueue.front().mUUID == target);
+        source.scheduleFolderFetch(target, false);
+        assert(source.mFetchFolderQueue.size() == BG::MAX_FETCH_QUEUED - 2);
+    }
+    {
+        std::cerr << "case: oversized legacy queue refuses without contains scans\n";
+        BG source;
+        for (unsigned i = 0; i < BG::MAX_FETCH_QUEUED + 1; ++i)
+            source.mFetchFolderQueue.emplace_back(LLUUID{100 + i}, BG::FT_DEFAULT);
+        const auto before = equalityChecks;
+        assert(source.requestFolderResync(target, parent).code() == Code::Busy);
+        if (source.mFetchFolderQueue.size() > BG::MAX_FETCH_QUEUED) assert(equalityChecks == before);
+        assert(source.mForceFetchSet.empty());
+        assert(source.mFetchFolderQueue.size() >= BG::MAX_FETCH_QUEUED);
+        source.mFetchFolderQueue.clear();
+        for (unsigned i = 0; i < BG::MAX_FORCED_FETCHES + 1; ++i)
+            source.mForceFetchSet.insert(LLUUID{100 + i});
+        const auto beforeSet = equalityChecks;
+        assert(source.requestFolderResync(target, parent).code() == Code::Busy);
+        assert(equalityChecks == beforeSet && source.mFetchFolderQueue.empty());
+    }
+    {
+        BG source;
+        source.mFetchFolderQueue.emplace_back(target, BG::FT_DEFAULT);
+        for (unsigned i = 1; i < BG::MAX_FETCH_QUEUED; ++i)
+            source.mFetchFolderQueue.emplace_back(LLUUID{100 + i}, BG::FT_DEFAULT);
+        const auto version = source.mFetchFolderQueue.version();
+        assert(source.requestFolderResync(target, parent).code() == Code::Busy);
+        assert(source.mFetchFolderQueue.size() == BG::MAX_FETCH_QUEUED);
+        assert(source.mFetchFolderQueue.version() == version && source.mForceFetchSet.empty());
+        assert(!source.mFetchFolderQueue.front().mForceRead);
+        // A full queue can promote an existing node without allocating another slot.
+        assert(source.requestFolderResync(target).accepted());
+        assert(source.mFetchFolderQueue.size() == BG::MAX_FETCH_QUEUED);
+    }
+    {
+        BG source;
+        source.mFetchFolderQueue.emplace_front(target, BG::FT_DEFAULT);
+        for (unsigned i = 0; i < BG::MAX_FORCED_FETCHES; ++i) source.mForceFetchSet.emplace(100 + i);
+        assert(source.requestFolderResync(target).code() == Code::Busy);
+        assert(!source.mFetchFolderQueue.front().mForceRead);
+        assert(source.mForceFetchSet.size() == BG::MAX_FORCED_FETCHES);
+    }
+    unsigned allocationRefusals = 0, admittedPairs = 0;
+    for (unsigned fault = 1; fault <= 10; ++fault)
+    {
+        BG source;
+        source.mFetchFolderQueue.emplace_front(target, BG::FT_DEFAULT);
+        failAt = fault;
+        const auto result = source.requestFolderResync(target, parent);
+        failAt = 0;
+        if (result.accepted())
+        {
+            ++admittedPairs;
+            assert(source.mFetchFolderQueue.size() == 2 && source.mForceFetchSet.size() == 2);
+            for (const auto& info : source.mFetchFolderQueue) assert(info.mForceRead);
+        }
+        else
+        {
+            ++allocationRefusals;
+            assert(result.code() == Code::AllocationDeferred);
+            assert(source.mFetchFolderQueue.size() == 1 && source.mForceFetchSet.empty());
+            assert(!source.mFetchFolderQueue.front().mForceRead);
+            assert(source.mFetchFolderQueue.front().mFetchType == BG::FT_DEFAULT);
+        }
+        assert(gInventory.categories[target].version == 42 && gInventory.categories[parent].version == 42);
+    }
+    assert(allocationRefusals && admittedPairs);
+    {
+        BG source;
+        assert(source.requestFolderResync(target, LLUUID{999}).code() == Code::Unavailable);
+        assert(source.mFetchFolderQueue.empty() && source.mForceFetchSet.empty());
+        assert(source.requestFolderResync(LLUUID::null).code() == Code::Unavailable);
+        assert(source.requestFolderResync(target, parent).accepted());
+        assert(source.mFetchFolderQueue.size() == 2);
+    }
+    {
+        BG source;
+        gDisconnected = true;
+        assert(source.requestFolderResync(target, parent).code() == Code::Closed);
+        gDisconnected = false;
+        LLApp::exiting = true;
+        assert(source.requestFolderResync(target).code() == Code::Closed);
+        LLApp::exiting = false;
+        assert(source.mFetchFolderQueue.empty() && source.mForceFetchSet.empty());
+    }
+    std::cout << "production two-folder resync admission PASS: queued upgrade/in-flight hold/dedup/pair atomicity/full Busy/OOM rollback/no version or delete mutation; source limit "
+              << BG::MAX_FETCH_QUEUED << ", metadata payload bytes "
+              << BG::MAX_FETCH_QUEUED * sizeof(BG::FetchQueueInfo) << '\n';
+}

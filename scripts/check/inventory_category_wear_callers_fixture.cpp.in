@@ -1,0 +1,64 @@
+// Actual category-wear branches + actual callback-byte adapter/receiver and
+// actual public API declaration. Appearance ownership/terminal delivery is an
+// inert boundary here; Dewey's production controller fixture is separate.
+@BRIDGE@
+struct WearCall
+{
+    LLUUID category;
+    bool copy, append;
+    const LLInventoryCallback* callback;
+    size_t bytes;
+};
+Code wearReply=Code::Accepted;
+std::vector<WearCall> wearCalls;
+LLPointer<LLInventoryCallback> wearCallback;
+LLAdmission LLAppearanceMgr::tryWearInventoryCategory(LLInventoryCategory* category, bool copy, bool append,
+    const LLPointer<LLInventoryCallback>& callback, size_t bytes)
+{
+    wearCalls.push_back({category->getUUID(),copy,append,callback.get(),bytes});
+    if(wearReply!=Code::Accepted)return LLAdmission::refused(wearReply);
+    wearCallback=callback;
+    return LLAdmission::admitted(category->getUUID());
+}
+@METHODS@
+int main()
+{
+    reset(); LLInventoryPanel panel; LLHandle<LLInventoryPanel> handle; handle.value=&panel;
+    LLPointer<LLInventoryCallback> original=new LLPasteIntoFolderCallback(handle);
+    auto receiver=dynamic_cast<LLPasteIntoFolderCallback*>(original.get());
+    auto category=gInventory.getCategory(700);
+    for(Code code:{Code::Busy,Code::Closed,Code::AllocationDeferred})
+    {
+        wearReply=code;
+        assert(!bridgeAgent(category,true,original));
+        assert(!bridgeLibrary(category,true,true,original));
+        assert(!galleryAgent(category,true));
+        assert(!galleryLibrary(category,true,true));
+        assert(!wearCallback && receiver->mChangedIds.empty() && selectionChanges==0);
+    }
+    wearReply=Code::Accepted;
+    assert(bridgeAgent(category,true,original));
+    auto first=wearCalls.back();
+    assert(!first.copy && first.append && first.callback==original.get());
+    assert(first.bytes>=sizeof(LLPasteIntoFolderCallback)+Source::MAX_IDS*sizeof(LLUUID));
+    assert(wearCallback.get()==original.get() && receiver->mChangedIds.empty());
+    // Only the declared terminal-delivery boundary fires, not the caller's
+    // Accepted path. Refusal above never invoked this boundary.
+    wearCallback->fire(category->getUUID()); assert(receiver->mChangedIds.size()==1);
+    wearCallback={};
+    assert(bridgeLibrary(category,true,true,original));
+    assert(wearCalls.back().copy && !wearCalls.back().append && wearCallback.get()==original.get());
+    assert(receiver->mChangedIds.size()==1); wearCallback={};
+    assert(galleryAgent(category,true)); assert(!wearCalls.back().copy && wearCalls.back().append && !wearCalls.back().callback && wearCalls.back().bytes==0);
+    assert(galleryLibrary(category,true,true)); assert(wearCalls.back().copy && !wearCalls.back().append && !wearCalls.back().callback);
+    const auto before=wearCalls.size();
+    assert(bridgeLibrary(category,true,false,original));
+    assert(galleryLibrary(category,true,false));
+    assert(wearCalls.size()==before); // hover never submits
+    LLPointer<LLInventoryCallback> opaque=new LLInventoryCallback;
+    assert(!bridgeAgent(category,true,opaque) && !bridgeLibrary(category,true,true,opaque));
+    assert(wearCalls.size()==before && opaque->calls==0);
+    assert(bridgeAgent(category,true,LLPointer<LLInventoryCallback>()));
+    assert(wearCalls.back().bytes==0 && !wearCalls.back().callback);
+    std::cout<<"actual category-wear callers passed; inert appearance source/terminal boundary\n";
+}

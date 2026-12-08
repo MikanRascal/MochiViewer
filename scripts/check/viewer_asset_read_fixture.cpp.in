@@ -1,0 +1,128 @@
+#include <cassert>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <memory>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+static long fault=-1,allocations=0;
+void* operator new(size_t n){if(fault>=0&&allocations++==fault){fault=-1;throw std::bad_alloc();}if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+using S32=int;using U64=unsigned long long;
+struct LLUUID{int n=0;static const LLUUID null;bool operator==(const LLUUID&r)const{return n==r.n;}};const LLUUID LLUUID::null{};
+namespace std{template<>struct hash<LLUUID>{size_t operator()(LLUUID id)const noexcept{return id.n;}};}
+@ADMISSION@
+namespace LLAssetType{enum EType{AT_NONE=-1,AT_TEXTURE};}enum class LLExtStat{NONE};
+constexpr int LL_ERR_NOERR=0,LL_ERR_ASSET_REQUEST_FAILED=-1;
+using LLGetAssetCallback=std::function<void(const LLUUID&,LLAssetType::EType,void*,S32,LLExtStat)>;
+#define LL_WARNS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+static int sFailedDownloadCount=0;static void add(int&value,int n){value+=n;}
+struct LLAssetRequest
+{
+    LLUUID uuid;LLAssetType::EType type;LLGetAssetCallback mDownCallback;void*mUserData=nullptr;bool mIsPriority=false;int mBytesFetched=0;
+    LLAssetRequest(LLUUID id,LLAssetType::EType t):uuid(id),type(t){}virtual ~LLAssetRequest()=default;
+    LLUUID getUUID()const{return uuid;}LLAssetType::EType getType()const{return type;}
+};
+struct LLViewerAssetRequest:LLAssetRequest{int mMetricsStartTime=0;LLViewerAssetRequest(LLUUID id,LLAssetType::EType t,bool):LLAssetRequest(id,t){}};
+struct LLMessageSystem{};struct LLXferManager{};struct LLHost{};
+struct LLAssetStorage
+{
+    bool mShutDown=false;using request_list_t=std::list<LLAssetRequest*>;request_list_t mPendingDownloads;
+@KEYS@
+    LLAssetStorage(LLMessageSystem*,LLXferManager*){}LLAssetStorage(LLMessageSystem*,LLXferManager*,const LLHost&){}
+    virtual ~LLAssetStorage(){for(auto p:mPendingDownloads)delete p;}
+    static void removeAndCallbackPendingDownloads(const LLUUID&,LLAssetType::EType,const LLUUID&,LLAssetType::EType,S32,LLExtStat,S32);
+};
+static LLAssetStorage*gAssetStorage=nullptr;
+namespace LLViewerAssetStatsFF{static int get_timestamp(){return 1;}static void record_enqueue(LLAssetType::EType,bool,bool){}}
+struct LLCoprocedureManager
+{
+    enum class WorkClass{Read,Write};using CoProcedure_t=std::function<void(int&,const LLUUID&)>;
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline CoProcedure_t queued;static inline unsigned enqueued=0;static inline bool immediate=false;
+    static LLCoprocedureManager& instance(){static LLCoprocedureManager m;return m;}
+    void initializePool(const std::string&){}
+    template<class F>LLAdmission enqueueCoprocedure(const std::string&,const char*,WorkClass kind,size_t charge,const F&factory)
+    {assert(kind==WorkClass::Read&&charge==sizeof(LLViewerAssetRequest));if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);queued=factory();++enqueued;if(immediate){int adapter=0;queued(adapter,{});}return LLAdmission::admitted();}
+};
+static const std::string VIEWER_ASSET_STORAGE_CORO_POOL="AssetStorage";static U64 sViewerAssetGeneration=0;
+struct LLViewerAssetStorage:LLAssetStorage
+{
+    U64 mRequestGeneration=0;unsigned mCountRequests=0,mCountStarted=0,mCountCompleted=0,mCountSucceeded=0,mTotalBytesFetched=0;
+    static inline unsigned entered=0;static inline bool finishInline=false;
+    LLViewerAssetStorage(LLMessageSystem*,LLXferManager*,const LLHost&);LLViewerAssetStorage(LLMessageSystem*,LLXferManager*);~LLViewerAssetStorage();
+    static bool isCurrentRequestOwner(const LLViewerAssetStorage*,U64)noexcept;
+    void queueRequestHttp(const LLUUID&,LLAssetType::EType,LLGetAssetCallback,void*,bool,bool);
+    bool enqueueRead(const LLUUID&,LLAssetType::EType,LLViewerAssetRequest*,LLAdmission&);void drainDeferredReads();
+    struct DeferredRead{LLUUID uuid;LLAssetType::EType atype=LLAssetType::AT_NONE;bool unregistered=false;LLGetAssetCallback callback=nullptr;void*user_data=nullptr;bool is_priority=false;};
+    static constexpr size_t kMaxDeferredReads=8192;std::deque<DeferredRead> mDeferredReads;bool mDeferredLogged=false;
+    void assetRequestCoro(LLUUID id,LLAssetType::EType type){++entered;if(finishInline)removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);}
+};
+@CTORS@
+@METHODS@
+int main()
+{
+    LLMessageSystem msg;LLXferManager xfer;const LLUUID id{1};constexpr auto type=LLAssetType::AT_TEXTURE;
+    unsigned callbacks=0;bool loading=true;
+    const LLGetAssetCallback callback=[&](const LLUUID&,LLAssetType::EType,void*,S32 status,LLExtStat){assert(status==LL_ERR_ASSET_REQUEST_FAILED);++callbacks;loading=false;};
+    unsigned refusalSites=0;
+    for(long site=0;site<14;++site)
+    {
+        LLViewerAssetStorage storage(&msg,&xfer);gAssetStorage=&storage;loading=true;auto before=callbacks;
+        LLCoprocedureManager::code=LLAdmission::Code::Accepted;
+        fault=site;allocations=0;storage.queueRequestHttp(id,type,callback,nullptr,false,false);fault=-1;
+        if(storage.mPendingDownloads.empty()){++refusalSites;assert(!loading&&callbacks==before+1&&storage.mPendingDownloadIndex.empty());}
+        else LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);
+        LLCoprocedureManager::queued={};
+    }
+    assert(refusalSites>=4);
+    LLViewerAssetStorage storage(&msg,&xfer);gAssetStorage=&storage;LLCoprocedureManager::code=LLAdmission::Code::Busy;
+    auto before=callbacks;storage.queueRequestHttp(id,type,callback,nullptr,false,false);
+    assert(callbacks==before&&storage.mPendingDownloads.size()==1&&storage.mDeferredReads.size()==1); // waits, not failed
+    storage.drainDeferredReads();assert(storage.mDeferredReads.size()==1); // the pool is still full
+    LLCoprocedureManager::code=LLAdmission::Code::Accepted;auto drained=LLCoprocedureManager::enqueued;
+    storage.drainDeferredReads();assert(storage.mDeferredReads.empty()&&LLCoprocedureManager::enqueued==drained+1);
+    {int a=0;LLCoprocedureManager::queued(a,{});}assert(LLViewerAssetStorage::entered==1);LLViewerAssetStorage::entered=0;
+    LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);before=callbacks;
+    // A read that timed out while waiting is dropped from the queue, not started.
+    LLCoprocedureManager::code=LLAdmission::Code::Busy;storage.queueRequestHttp(id,type,callback,nullptr,false,false);
+    LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);
+    LLCoprocedureManager::code=LLAdmission::Code::Accepted;drained=LLCoprocedureManager::enqueued;
+    storage.drainDeferredReads();assert(storage.mDeferredReads.empty()&&LLCoprocedureManager::enqueued==drained);
+    const auto enqueued=LLCoprocedureManager::enqueued;
+    storage.queueRequestHttp(id,type,callback,nullptr,false,false);storage.queueRequestHttp(id,type,callback,nullptr,true,false);
+    assert(storage.mPendingDownloads.size()==2&&LLCoprocedureManager::enqueued==enqueued+1);
+    int adapter=0;LLCoprocedureManager::queued(adapter,{});assert(LLViewerAssetStorage::entered==1);
+    before=callbacks;LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);assert(callbacks==before+2&&storage.mPendingDownloadIndex.empty());
+    // Cleanup uses existing list nodes, even under allocator failure; one
+    // throwing observer must not prevent the remaining model's retirement.
+    std::vector<int> order;order.reserve(3);
+    for(int n=0;n<3;++n){auto req=std::make_unique<LLAssetRequest>(id,type);req->mDownCallback=[&,n](const LLUUID&,LLAssetType::EType,void*,S32,LLExtStat){order.push_back(n);if(n==1)throw std::bad_alloc();};assert(storage.addPendingDownload(req.get()).accepted());req.release();}
+    fault=0;allocations=0;LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);fault=-1;assert((order==std::vector<int>{2,1,0})&&storage.mPendingDownloads.empty());
+    for(size_t n=0;n<storage.MAX_PENDING_DOWNLOADS;++n){auto req=std::make_unique<LLAssetRequest>(id,type);assert(storage.addPendingDownload(req.get()).accepted());req.release();}
+    before=callbacks;storage.queueRequestHttp(id,type,callback,nullptr,true,false);
+    assert(callbacks==before&&storage.mPendingDownloads.size()==storage.MAX_PENDING_DOWNLOADS&&storage.mDeferredReads.size()==1&&storage.mDeferredReads.front().unregistered);
+    LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);
+    storage.drainDeferredReads();assert(storage.mDeferredReads.empty()&&storage.mPendingDownloads.size()==1); // asked again, registered
+    {int a=0;LLCoprocedureManager::queued(a,{});}LLViewerAssetStorage::entered=0;
+    LLAssetStorage::removeAndCallbackPendingDownloads(id,type,id,type,-1,LLExtStat::NONE,0);
+    // Actual factory completion may delete the request before enqueue returns.
+    LLViewerAssetStorage::finishInline=true;LLCoprocedureManager::immediate=true;
+    const auto startedBefore=LLViewerAssetStorage::entered;storage.queueRequestHttp(id,type,callback,nullptr,false,false);
+    assert(storage.mPendingDownloads.empty()&&LLViewerAssetStorage::entered==startedBefore+1);
+    LLViewerAssetStorage::finishInline=false;LLCoprocedureManager::immediate=false;
+    const auto priorEntered=LLViewerAssetStorage::entered;
+    // Same address ABA: actual constructors assign a new generation and the
+    // queued factory/owner helper must reject an old continuation.
+    alignas(LLViewerAssetStorage) unsigned char memory[sizeof(LLViewerAssetStorage)];
+    auto old=new(memory)LLViewerAssetStorage(&msg,&xfer);gAssetStorage=old;old->queueRequestHttp(id,type,callback,nullptr,false,false);auto queued=std::move(LLCoprocedureManager::queued);const auto generation=old->mRequestGeneration;old->~LLViewerAssetStorage();gAssetStorage=nullptr;
+    assert(!LLViewerAssetStorage::isCurrentRequestOwner(old,generation));
+    auto replacement=new(memory)LLViewerAssetStorage(&msg,&xfer,LLHost{});gAssetStorage=replacement;assert(!LLViewerAssetStorage::isCurrentRequestOwner(old,generation));queued(adapter,{});assert(LLViewerAssetStorage::entered==priorEntered);replacement->queueRequestHttp(id,type,callback,nullptr,false,false);LLCoprocedureManager::queued(adapter,{});assert(LLViewerAssetStorage::entered==priorEntered+1);replacement->~LLViewerAssetStorage();gAssetStorage=nullptr;
+    std::cout<<"actual read transaction/refusal/reask/duplicate/fanout/generation cases passed\n";
+}

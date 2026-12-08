@@ -1,0 +1,5 @@
+<!-- Slipstream original: payment information, not a parcel-for-sale tag. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="24" y="56" width="208" height="144" rx="16"/>
+  <path d="M24 104h208M56 160h32M120 160h24"/>
+</svg>

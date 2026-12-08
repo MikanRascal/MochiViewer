@@ -1,0 +1,69 @@
+// Actual saveChanges body + actual source/facades. Wearable asset saving,
+// model, editor and callbacks are explicit inert boundaries, no asset traffic.
+@BRIDGE@
+using U32 = unsigned;
+struct LLPanel { virtual ~LLPanel() = default; };
+struct Wearable { LLUUID getItemID() const { return 1; } int getType() const { return 0; } } wearable;
+struct Editor
+{
+    std::string text = "draft-name";
+    unsigned clears = 0;
+    std::string getText() const { return text; }
+    void setText(const std::string& value) { text = value; ++clears; }
+} editor;
+struct AgentWearables
+{
+    unsigned saves = 0, savesAs = 0;
+    Code saveAsReply = Code::Accepted, saveReply = Code::Accepted;
+    bool refresh = false; std::string savedName, savedDescription;
+    bool getWearableIndex(Wearable*, unsigned& index) { index = 0; return true; }
+    LLAdmission trySaveWearableAs(int, unsigned, const std::string&, const std::string&, bool)
+    { if (saveAsReply != Code::Accepted) return LLAdmission::refused(saveAsReply); ++savesAs; return LLAdmission::admitted(); }
+    LLAdmission trySaveWearable(int, unsigned, const std::string& name, bool cof, const std::string& description)
+    {
+        if (saveReply != Code::Accepted) return LLAdmission::refused(saveReply);
+        ++saves; savedName = name; savedDescription = description; refresh = cof;
+        return LLAdmission::admitted();
+    }
+} gAgentWearables;
+struct LLPanelEditWearable : LLPanel
+{
+    LLHandle<LLPanel> getHandle() { return {this}; }
+    Wearable* mWearablePtr = &wearable;
+    LLViewerInventoryItem* mWearableItem = nullptr;
+    Editor* mNameEditor = &editor;
+    bool isDirty() const { return true; }
+    void saveChanges(bool);
+};
+@ENTRY@
+void prepareWearable(LLPanelEditWearable& panel)
+{
+    reset(); gAgentWearables = {}; editor = {};
+    panel.mWearableItem = gInventory.getItem(1);
+    gInventory.items[1]->link = true; gInventory.cofLinks = {gInventory.items[1]};
+    gAgentAvatarp->mEndCustomizeCallback = new LLInventoryCallback;
+}
+int main()
+{
+    LLPanelEditWearable panel;
+    prepareWearable(panel); gAgentWearables.saveReply = Code::Busy;
+    const auto callback = gAgentAvatarp->mEndCustomizeCallback;
+    panel.saveChanges(false);
+    assert(accepted.empty() && gAgentWearables.saves == 0 && callback->calls == 0);
+    assert(editor.text == "draft-name" && editor.clears == 0);
+    gAgentWearables.saveReply = Code::AllocationDeferred; panel.saveChanges(false);
+    assert(gAgentWearables.saves == 0 && accepted.empty());
+    gAgentWearables.saveReply = Code::Accepted; panel.saveChanges(false);
+    assert(gAgentWearables.saves == 1 && gAgentWearables.refresh && accepted.empty());
+    assert(gAgentWearables.savedName == "draft-name" && gAgentWearables.savedDescription == "original-description");
+    prepareWearable(panel); gInventory.cofLinks.clear(); panel.saveChanges(false);
+    assert(gAgentWearables.saves == 1 && !gAgentWearables.refresh && accepted.empty());
+    prepareWearable(panel); gAgentWearables.saveAsReply = Code::Busy;
+    panel.saveChanges(true); assert(gAgentWearables.savesAs == 0 && editor.clears == 0 && accepted.empty());
+    assert(editor.text == "draft-name" && gAgentAvatarp->mEndCustomizeCallback->calls == 0);
+    gAgentWearables.saveAsReply = Code::AllocationDeferred; panel.saveChanges(true);
+    assert(gAgentWearables.savesAs == 0 && editor.clears == 0);
+    gAgentWearables.saveAsReply = Code::Accepted; panel.saveChanges(true);
+    assert(gAgentWearables.savesAs == 1 && editor.clears == 1 && accepted.empty());
+    std::cout << "actual wearable UI/refresher passed; inert asset/editor/COF boundary\n";
+}

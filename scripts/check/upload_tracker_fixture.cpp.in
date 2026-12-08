@@ -1,0 +1,70 @@
+#include <algorithm>
+#include <cassert>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using U32=unsigned;using S32=int;using F64=double;
+struct LLUUID{int value=0;static const LLUUID null;bool notNull()const{return value;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T>struct LLSingleton{static inline T* current=nullptr;static bool instanceExists(){return current;}static T& instance(){assert(current);return *current;}};
+#define LLSINGLETON_EMPTY_CTOR(T) public:T()=default
+#define LL_WARNS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+template<class T>T llmax(T a,T b){return std::max(a,b);}
+struct LLFrameTimer{static inline double now=1;static double getTotalSeconds(){return now;}};
+namespace LLStringUtil{using format_map_t=std::map<std::string,std::string>;static void replaceChar(std::string& s,char a,char b){std::replace(s.begin(),s.end(),a,b);}static void trim(std::string&) {}}
+static std::string tr(const std::string& key,const LLStringUtil::format_map_t& ={}){return key;}
+static std::string llformat(const char*,int n){return std::to_string(n);}
+static void show_in_inventory(LLUUID){}
+struct LLSD{std::map<std::string,LLSD> data;std::string text;LLSD()=default;LLSD(const std::string&s):text(s){}LLSD& operator[](const char*k){return data[k];}};
+struct LLNotificationsUtil
+{
+    using cb=std::function<void(const LLSD&,const LLSD&)>;
+    static inline std::vector<cb> callbacks;
+    static void add(const char*,const LLSD&,const LLSD&,cb fn){callbacks.push_back(std::move(fn));}
+    static int getSelectedOption(const LLSD&,const LLSD&){return 0;}
+};
+struct LLViewerAssetUpload{static inline unsigned notices=0;static bool CheckAdmission(const LLAdmission&a){if(!a.accepted())++notices;return a.accepted();}};
+struct LLUploadQueue{static LLUploadQueue& instance(){static LLUploadQueue q;return q;}void purgeCancelled(){}};
+constexpr double SHOW_FINISHED_SECONDS=6,CANCEL_ARM_SECONDS=5;
+constexpr size_t MAX_BATCHES=256,MAX_LISTED_FAILURES=5;
+@CLASS@
+@METHODS@
+int main()
+{
+    LLUploadTracker tracker;LLUploadTracker::current=&tracker;
+    const auto huge=std::string(20000,'x');
+    for(unsigned i=0;i<MAX_BATCHES;++i)assert(tracker.begin(huge,1,0,true));
+    assert(tracker.begin("refused",1,0,true)==0&&tracker.mBatches.size()==MAX_BATCHES);
+    assert(tracker.mBatches.front().mName.size()==4096);
+    tracker.mBatches.clear();
+    auto id=tracker.begin("first",2,0,false);
+    auto payload=std::make_shared<int>(17);std::weak_ptr<int> weak=payload;unsigned retried=0;
+    LLUploadTracker::Failure f;f.mName=f.mReason=huge;f.mRetryBytes=20*1024*1024;f.mRetry=[payload,&retried]{++retried;};
+    tracker.failed(id,f);f.mRetry=nullptr;payload.reset();assert(!weak.expired());
+    LLUploadTracker::Failure other;other.mName="second";other.mRetryBytes=20*1024*1024;other.mRetry=[&]{assert(false);};
+    tracker.failed(id,other);
+    assert(tracker.find(id)->mFailures.size()==2&&!tracker.find(id)->mFailures[1].mRetry&&tracker.find(id)->mFailures[0].mReason.size()==4096);
+    assert(!LLNotificationsUtil::callbacks.empty());
+    LLFrameTimer::now+=10;tracker.expire();assert(tracker.find(id)); // retry button still useful after bar fades
+    auto notice=LLNotificationsUtil::callbacks.back();notice({},{});assert(retried==1&&weak.expired());notice({},{});assert(retried==1);
+    tracker.expire();assert(!tracker.find(id));notice({},{});assert(LLViewerAssetUpload::notices==1);
+    // Toasts never copy payload graphs outside tracker capacity/lifetime.
+    id=tracker.begin("owned",1,0,false);payload=std::make_shared<int>(8);weak=payload;
+    f.mRetryBytes=1024;f.mRetry=[payload]{};tracker.failed(id,f);f.mRetry={};payload.reset();
+    auto heldNotice=LLNotificationsUtil::callbacks.back();assert(!weak.expired());tracker.mBatches.clear();assert(weak.expired());heldNotice({},{});
+    id=tracker.begin("unknown",2,0,false);
+    f.mRetry=[] {assert(false);};f.mRetryBytes=0;tracker.failed(id,f);assert(!tracker.find(id)->mFailures.back().mRetry);
+    f.mRetryBytes=64;f.mChargeUnknown=true;tracker.failed(id,f);assert(!tracker.find(id)->mFailures.back().mRetry);
+    // A retry can replace the record containing it. Each next step must relookup.
+    tracker.mBatches.clear();id=tracker.begin("reentrant",2,0,false);f.mChargeUnknown=false;
+    f.mRetry=[&]{++retried;tracker.mBatches.clear();};tracker.failed(id,f);tracker.retryFailed(id);assert(retried==2);
+    std::cout<<"actual tracker bounded metadata/graph/toast/retry/relookup cases passed\n";
+}

@@ -1,0 +1,6 @@
+<!-- Slipstream interface icon set, drawn in the design (doc/design/mockups.html): Radar. 24-unit grid, round caps and joins. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 4.5a8 8 0 0 0 0 10M18 4.5a8 8 0 0 1 0 10"/>
+  <circle cx="12" cy="9.5" r="2.5"/>
+  <path d="M7.5 19c.6-2.8 2.3-4.2 4.5-4.2s3.9 1.4 4.5 4.2"/>
+</svg>

@@ -1,0 +1,231 @@
+// Actual caller/callback/marker/LLPointer/LLRefCount. Model and typed root are inert boundaries.
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <set>
+#include <unordered_set>
+#include <utility>
+using S32 = int;
+static int failAfter = -1;
+void* operator new(std::size_t bytes)
+{
+    if (failAfter >= 0 && failAfter-- == 0) { failAfter = -1; throw std::bad_alloc(); }
+    if (auto* pointer = std::malloc(bytes ? bytes : 1)) return pointer;
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+struct LLUUID
+{
+    unsigned value = 0; static const LLUUID null;
+    bool isNull() const { return !value; } bool notNull() const { return value; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+    bool operator<(LLUUID other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+namespace std { template<> struct hash<LLUUID> { size_t operator()(LLUUID id) const noexcept { return id.value; } }; }
+@ADMISSION@
+using Code = LLAdmission::Code;
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) QuietLog()
+#define LL_DEBUGS(...) QuietLog()
+#define LL_WARNS(...) QuietLog()
+#define LL_ERRS(...) QuietLog()
+#define LL_ENDL 0
+#define llassert(value) assert(value)
+#define LL_COMMON_API
+#define LL_REFCOUNT_FREE 1234567890
+constexpr S32 gMaxRefCount = 1000000;
+@REFCOUNT@
+@REFCTOR@
+@REFDTOR@
+@POINTER@
+@CALLBACKBASE@
+struct LLAssetType { enum EType { AT_CALLINGCARD, AT_SOUND }; };
+struct LLViewerInventoryItem
+{
+    LLUUID id, creator; LLAssetType::EType type = LLAssetType::AT_CALLINGCARD;
+    LLUUID getCreatorUUID() const { return creator; } LLAssetType::EType getType() const { return type; }
+};
+struct Inventory
+{
+    std::array<LLViewerInventoryItem, 32> rows{};
+    const LLViewerInventoryItem* getItem(LLUUID id) const
+    { for (const auto& row : rows) if (id.notNull() && row.id == id) return &row; return nullptr; }
+    void add(LLUUID id, LLUUID avatar, LLAssetType::EType type = LLAssetType::AT_CALLINGCARD)
+    { for (auto& row : rows) if (row.id.isNull() || row.id == id) { row = {id, avatar, type}; return; } assert(false); }
+} gInventory;
+struct LLFriendCardsManager
+{
+    using avatar_uuid_set_t = std::set<LLUUID>;
+    avatar_uuid_set_t mBuddyIDSet;
+    static inline LLFriendCardsManager* current = nullptr;
+    static inline unsigned instanceLookups = 0;
+    bool ready = true, failModelRead = false; LLUUID parent{7};
+    LLFriendCardsManager() { current = this; }
+    ~LLFriendCardsManager() { if (current == this) current = nullptr; }
+    static bool instanceExists() { return current; }
+    static LLFriendCardsManager& instance() { ++instanceLookups; assert(current); return *current; }
+    bool isManagerReady() const { return ready; }
+    bool isAvatarDataStored(const LLUUID& avatar) const { return mBuddyIDSet.count(avatar); }
+    LLUUID findFriendAllSubfolderUUIDImpl() const { return parent; }
+    LLUUID findFriendCardInventoryUUIDImpl(LLUUID avatar) const
+    {
+        if (failModelRead) throw std::bad_alloc();
+        for (const auto& row : gInventory.rows)
+            if (row.id.notNull() && row.creator == avatar && row.type == LLAssetType::AT_CALLINGCARD) return row.id;
+        return {};
+    }
+    void putAvatarData(const LLUUID&);
+    const LLUUID extractAvatarID(const LLUUID&);
+    void addFriendCardToInventory(const LLUUID&, const std::unordered_set<LLUUID>* = nullptr);
+};
+@MARKERS@
+@CALLBACK@
+static unsigned notices = 0;
+bool inventory_operation_admitted(const LLAdmission& status) { if (status.accepted()) return true; ++notices; return false; }
+struct InertCallingCardRoot
+{
+    // The real source bound/proof lives in Russell's native queue fixture. Two
+    // inert credits deliberately force local pressure through this caller.
+    static constexpr size_t CAPACITY = 2;
+    struct Slot { bool occupied = false, forwarded = false; LLUUID avatar, parent; LLPointer<LLInventoryCallback> callback; };
+    enum Mode { Deferred, Normal, Null, Missing, Foreign, WrongType } mode = Deferred;
+    std::array<Slot, CAPACITY> slots;
+    Code next = Code::Accepted;
+    unsigned attempts = 0, forwarded = 0; size_t count = 0, bytes = 0;
+    LLAdmission submit(LLUUID avatar, LLUUID parent, const LLPointer<LLInventoryCallback>& cb, size_t declared)
+    {
+        ++attempts; assert(cb.notNull() && declared == 0);
+        assert(LLFriendCardsManager::instance().isAvatarDataStored(avatar));
+        if (next != Code::Accepted) return LLAdmission::refused(next);
+        if (parent.isNull()) return LLAdmission::refused(Code::Unavailable);
+        if (count == CAPACITY) return LLAdmission::refused(Code::Busy);
+        size_t index = 0; while (slots[index].occupied) ++index;
+        slots[index] = {true, false, avatar, parent, cb}; ++count; bytes += 4096;
+        const LLUUID receipt{100 + avatar.value};
+        if (mode == Normal) { gInventory.add(receipt, avatar); deliver(index, receipt); }
+        if (mode == Null) deliver(index, {});
+        if (mode == Missing) deliver(index, receipt);
+        if (mode == Foreign) { gInventory.add(receipt, {avatar.value + 10}); deliver(index, receipt); }
+        if (mode == WrongType) { gInventory.add(receipt, avatar, LLAssetType::AT_SOUND); deliver(index, receipt); }
+        return LLAdmission::admitted(avatar);
+    }
+    void deliver(size_t index, LLUUID receipt)
+    {
+        auto& slot = slots[index]; assert(slot.occupied);
+        if (slot.forwarded) return;
+        slot.forwarded = true; ++forwarded;
+        slot.callback->fire(receipt);
+        const auto* item = gInventory.getItem(receipt);
+        // Exact final seam proof, not UUID positivity alone. Unknown stays in
+        // the SAME bounded owner; no new retry or callback registry.
+        if (item && item->creator == slot.avatar && item->type == LLAssetType::AT_CALLINGCARD)
+        { slot.callback = nullptr; slot.occupied = false; --count; bytes -= 4096; }
+    }
+    void teardown()
+    {
+        // Inert session teardown only; never a production accepted-write drop.
+        for (auto& slot : slots) { slot.callback = nullptr; slot.occupied = false; slot.forwarded = false; }
+        next = Code::Accepted; mode = Deferred; attempts = forwarded = 0; count = bytes = 0;
+    }
+} root;
+LLAdmission try_create_inventory_callingcard(const LLUUID& avatar, const LLUUID& parent,
+    const LLPointer<LLInventoryCallback>& callback, size_t retainedCallbackBytes = 0)
+{ return root.submit(avatar, parent, callback, retainedCallbackBytes); }
+@CALLER@
+static void reset()
+{
+    failAfter = -1; root.teardown(); gInventory = {}; notices = 0;
+    LLFriendCardsManager::instanceLookups = 0;
+}
+static void falseAndSetupOOM()
+{
+    for (const auto code : {Code::Busy, Code::AllocationDeferred, Code::Closed, Code::TooLarge, Code::Unavailable, Code::Unsupported})
+    {
+        reset(); LLFriendCardsManager manager; root.next = code;
+        manager.addFriendCardToInventory({1});
+        assert(root.attempts == 1 && !root.count && !root.forwarded && manager.mBuddyIDSet.empty() && notices == 1);
+        root.next = Code::Accepted; manager.addFriendCardToInventory({1});
+        assert(root.attempts == 2 && root.count == 1 && manager.isAvatarDataStored({1}));
+    }
+    for (int fault = 0; fault < 4; ++fault)
+    {
+        reset(); LLFriendCardsManager manager;
+        failAfter = fault; manager.addFriendCardToInventory({1}); failAfter = -1;
+        if (fault < 2) assert(!root.attempts && manager.mBuddyIDSet.empty() && notices == 1);
+        else assert(root.count == 1 && manager.isAvatarDataStored({1}));
+    }
+    reset(); LLFriendCardsManager unreadable; unreadable.failModelRead = true;
+    unreadable.addFriendCardToInventory({1}); assert(!root.attempts && unreadable.mBuddyIDSet.empty() && notices == 1);
+    unreadable.failModelRead = false; root.mode = InertCallingCardRoot::Null; unreadable.addFriendCardToInventory({1});
+    unreadable.failModelRead = true; unreadable.addFriendCardToInventory({1});
+    assert(root.attempts == 1 && root.count == 1 && unreadable.isAvatarDataStored({1}) && notices == 2);
+    reset(); LLFriendCardsManager absent; absent.parent = {};
+    absent.addFriendCardToInventory({1}); assert(root.attempts == 1 && !root.count && absent.mBuddyIDSet.empty());
+}
+static void realReceiptAndSynchronousOrdering()
+{
+    reset(); LLFriendCardsManager manager; manager.addFriendCardToInventory({1});
+    assert(root.count == 1 && manager.isAvatarDataStored({1}));
+    LLPointer<LLInventoryCallback> old = root.slots[0].callback;
+    gInventory.add({101}, {1});
+    failAfter = 0; root.deliver(0, {101}); assert(failAfter == 0); failAfter = -1;
+    assert(!root.count && !root.bytes && !manager.isAvatarDataStored({1}));
+    manager.addFriendCardToInventory({1}); assert(root.attempts == 1); // Real model already contains this card.
+    // An old duplicate callback cannot clear a later request's marker.
+    gInventory = {}; manager.addFriendCardToInventory({1}); assert(manager.isAvatarDataStored({1}));
+    gInventory.add({101}, {1}); old->fire({101}); assert(manager.isAvatarDataStored({1}));
+    reset(); LLFriendCardsManager synchronous; root.mode = InertCallingCardRoot::Normal;
+    synchronous.addFriendCardToInventory({1});
+    assert(root.attempts == 1 && !root.count && !synchronous.isAvatarDataStored({1}));
+    synchronous.addFriendCardToInventory({1}); assert(root.attempts == 1); // No post-call marker reinstallation.
+}
+static void unknownFenceAndQuota()
+{
+    for (const auto mode : {InertCallingCardRoot::Null, InertCallingCardRoot::Missing, InertCallingCardRoot::Foreign, InertCallingCardRoot::WrongType})
+    {
+        reset(); LLFriendCardsManager manager; root.mode = mode;
+        manager.addFriendCardToInventory({1});
+        assert(root.count == 1 && root.bytes == 4096 && root.forwarded == 1 && manager.isAvatarDataStored({1}));
+        manager.addFriendCardToInventory({1}); assert(root.attempts == 1 && manager.isAvatarDataStored({1}));
+        std::unordered_set<LLUUID> staleCreatorSet{{1}};
+        manager.addFriendCardToInventory({1}, &staleCreatorSet);
+        assert(manager.isAvatarDataStored({1}) && root.attempts == 1); // A cached creator set is not model proof.
+        gInventory.add({201}, {1}); manager.addFriendCardToInventory({1});
+        assert(!manager.isAvatarDataStored({1}) && root.attempts == 1 && root.count == 1); // Conservative credit may outlive model reconciliation.
+    }
+    reset(); LLFriendCardsManager pressure; root.mode = InertCallingCardRoot::Null;
+    pressure.addFriendCardToInventory({1}); pressure.addFriendCardToInventory({2}); pressure.addFriendCardToInventory({3});
+    assert(root.count == 2 && pressure.mBuddyIDSet.size() == 2 && !pressure.isAvatarDataStored({3}) && notices == 1);
+    pressure.addFriendCardToInventory({1}); assert(root.attempts == 3); // No repeated create after accepted null.
+    reset(); LLFriendCardsManager unknown;
+    unknown.addFriendCardToInventory({1}); root.deliver(0, {});
+    LLPointer<LLInventoryCallback> retained = root.slots[0].callback; retained = nullptr;
+    assert(unknown.isAvatarDataStored({1})); // No destructor callback or synthetic success.
+}
+static void wrongCreatorAndOwnerLifetime()
+{
+    reset(); LLFriendCardsManager manager;
+    manager.addFriendCardToInventory({1}); manager.addFriendCardToInventory({2});
+    gInventory.add({102}, {2}); root.deliver(0, {102});
+    assert(manager.isAvatarDataStored({1}) && manager.isAvatarDataStored({2}) && root.count == 2);
+    root.deliver(1, {102}); assert(manager.isAvatarDataStored({1}) && !manager.isAvatarDataStored({2}) && root.count == 1);
+    reset(); auto gone = std::make_unique<LLFriendCardsManager>(); gone->addFriendCardToInventory({1}); gone.reset();
+    const auto lookups = LLFriendCardsManager::instanceLookups; gInventory.add({101}, {1}); root.deliver(0, {101});
+    assert(LLFriendCardsManager::instanceLookups == lookups && !root.count); // Does not recreate or touch a destroyed singleton.
+    reset(); LLFriendCardsManager notReady; notReady.ready = false; notReady.addFriendCardToInventory({1}); assert(!root.attempts);
+    notReady.ready = true; std::unordered_set<LLUUID> existing{{1}};
+    notReady.addFriendCardToInventory({1}, &existing); assert(!root.attempts && notReady.mBuddyIDSet.empty());
+}
+int main()
+{
+    falseAndSetupOOM(); realReceiptAndSynchronousOrdering(); unknownFenceAndQuota(); wrongCreatorAndOwnerLifetime();
+    reset();
+    std::cout << "actual friend-card caller/callback with production intrusive ownership, marker rollback and unknown fence PASS\n";
+}
