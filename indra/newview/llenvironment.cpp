@@ -1029,7 +1029,13 @@ void LLEnvironment::onRegionChange()
     }
     if (!cur_region->capabilitiesReceived())
     {
-        cur_region->setCapabilitiesReceivedCallback([](const LLUUID &region_id, LLViewerRegion* regionp) {  LLEnvironment::instance().requestRegion(); });
+        cur_region->setCapabilitiesReceivedCallback([](const LLUUID &region_id, LLViewerRegion* regionp)
+        {
+            if (gAgent.getRegion() == regionp)
+            {
+                LLEnvironment::instance().requestRegion();
+            }
+        });
         return;
     }
     requestRegion();
@@ -1037,6 +1043,19 @@ void LLEnvironment::onRegionChange()
 
 void LLEnvironment::onParcelChange()
 {
+    LLViewerRegion* cur_region = gAgent.getRegion();
+    if (cur_region && !cur_region->capabilitiesReceived())
+    {
+        cur_region->setCapabilitiesReceivedCallback([](const LLUUID &region_id, LLViewerRegion* regionp)
+        {
+            if (gAgent.getRegion() == regionp)
+            {
+                LLEnvironment::instance().onParcelChange();
+            }
+        });
+        return;
+    }
+
     S32 parcel_id(INVALID_PARCEL_ID);
 
     if (LLParcel* parcel = LLViewerParcelMgr::instance().getAgentParcel())

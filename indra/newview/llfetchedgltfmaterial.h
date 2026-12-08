@@ -74,6 +74,8 @@ protected:
     void materialComplete(bool success);
 
     F64 mExpectedFlusTime; // since epoch in seconds
+    F64 mNextRetryTime = 0.0;
+    U8 mRetryCount = 0;
     bool mActive = true;
     bool mFetching = false;
     bool mFetchSuccess = false;

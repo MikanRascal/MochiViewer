@@ -2895,7 +2895,9 @@ if (WINDOWS)
         )
 
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/viewerRes.rc
-      PROPERTIES COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/res"
+      PROPERTIES
+        COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/res"
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/ll_icon.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/icon1.ico"
       )
 
     SOURCE_GROUP("Resource Files" FILES ${viewer_RESOURCE_FILES})

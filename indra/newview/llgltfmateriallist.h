@@ -138,6 +138,9 @@ protected:
     typedef boost::unordered_map<LLUUID, LLPointer<LLFetchedGLTFMaterial > > uuid_mat_map_t;
     uuid_mat_map_t mList;
 
+    // Materials waiting for a bounded retry after a transient teleport/HTTP fetch failure.
+    std::vector<LLUUID> mPendingRetries;
+
     typedef std::vector<LLPointer<LLGLTFMaterial> > override_list_t;
     typedef boost::unordered_map<LLUUID, override_list_t > queued_override_map_t;
     queued_override_map_t mQueuedOverrides;

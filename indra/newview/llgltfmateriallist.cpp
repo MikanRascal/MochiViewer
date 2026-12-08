@@ -529,8 +529,27 @@ void LLGLTFMaterialList::onAssetLoadComplete(const LLUUID& id, LLAssetType::ETyp
 
     if (status != LL_ERR_NOERR)
     {
+        static constexpr U8 kMaxFetchRetries = 2;
+        static constexpr size_t kMaxPendingRetries = 512;
         LL_WARNS("GLTF") << "Error getting material asset data: " << LLAssetStorage::getErrorString(status) << " (" << status << ")" << LL_ENDL;
-        asset_data->mMaterial->materialComplete(false);
+        LLFetchedGLTFMaterial* mat = asset_data->mMaterial;
+        const bool can_retry = mat && !LLApp::isExiting() && gAssetStorage != nullptr
+            && mat->mRetryCount < kMaxFetchRetries
+            && gGLTFMaterialList.mPendingRetries.size() < kMaxPendingRetries
+            && gGLTFMaterialList.mList.find(id) != gGLTFMaterialList.mList.end()
+            && mat->getNumRefs() > 2;
+        if (can_retry)
+        {
+            const F64 delay = mat->mRetryCount == 0 ? 2.0 : 6.0;
+            ++mat->mRetryCount;
+            mat->mNextRetryTime = LLTimer::getTotalSeconds() + delay;
+            gGLTFMaterialList.mPendingRetries.push_back(id);
+        }
+        else if (mat)
+        {
+            mat->mNextRetryTime = 0.0;
+            mat->materialComplete(false);
+        }
         delete asset_data;
     }
     else
@@ -667,6 +686,44 @@ void LLGLTFMaterialList::flushMaterials()
 
     const F64 MAX_INACTIVE_TIME = 30.f;
     F64 cur_time = LLTimer::getTotalSeconds();
+
+    if (!mPendingRetries.empty())
+    {
+        LLViewerRegion* cur_region = gAgent.getRegion();
+        const bool caps_ready = cur_region && cur_region->capabilitiesReceived();
+        size_t w = 0;
+        for (size_t i = 0; i < mPendingRetries.size(); ++i)
+        {
+            const LLUUID& id = mPendingRetries[i];
+            auto it = mList.find(id);
+            if (it == mList.end())
+            {
+                continue;
+            }
+            LLFetchedGLTFMaterial* mat = it->second;
+            if (!mat || !mat->mFetching)
+            {
+                continue;
+            }
+            if (mat->getNumRefs() <= 1 || LLApp::isExiting() || gAssetStorage == nullptr
+                || cur_time > mat->mNextRetryTime + 30.0)
+            {
+                mat->mNextRetryTime = 0.0;
+                mat->materialComplete(false);
+                continue;
+            }
+            if (caps_ready && cur_time >= mat->mNextRetryTime)
+            {
+                mat->mNextRetryTime = 0.0;
+                AssetLoadUserData* user_data = new AssetLoadUserData();
+                user_data->mMaterial = mat;
+                gAssetStorage->getAssetData(id, LLAssetType::AT_MATERIAL, onAssetLoadComplete, (void*)user_data);
+                continue;
+            }
+            mPendingRetries[w++] = id;
+        }
+        mPendingRetries.resize(w);
+    }
 
     // advance iter one past the last key we updated
     uuid_mat_map_t::iterator iter = mList.find(mLastUpdateKey);

@@ -10804,7 +10804,14 @@ void LLCleanRendererVK::buildBuffers()
     // (#595: a free-first re-create may have dropped queued copies -- never underflow)
     const size_t preserved = mGrowCopies.size() > copies0 ? mGrowCopies.size() - copies0 : 0;
     const bool fresh = (grew && allocs > preserved) || tbl_restream;
-    if (fresh) { mGeomDirty = true; mMatDirty = true; }
+    if (fresh)
+    {
+        mGeomDirty = true;
+        mMatDirty = true;
+        mMatUVDirty = true;
+        mPrevUploadedMaterials.clear();
+        mPrevMatUV.clear();
+    }
 
     // FUNNEL DIAG: host-visible readback mirrors. CREATE ONCE and PERSIST. Fixed size.
     if (!mCounterReadback.buffer)
