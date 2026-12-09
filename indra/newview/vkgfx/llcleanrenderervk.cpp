@@ -48255,7 +48255,7 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
                 if (s_glowTexel) si.blend_policy[2] |= 0x40000000u;
                 // bit 29: UV-space hashed alpha for non-glass, non-glow avatar blend meshes (RenderVKAvatarHashedAlpha).
                 // Requires live TAA/DLSS/FSR jitter and RenderVKBlendOpaqueGBuffer so pass 1a/G-buffer own the surface.
-                static LLCachedControl<bool> s_avHashed(gSavedSettings, "RenderVKAvatarHashedAlpha", true);
+                static LLCachedControl<bool> s_avHashed(gSavedSettings, "RenderVKAvatarHashedAlpha", false);
                 static LLCachedControl<bool> s_blendGbufFlag(gSavedSettings, "RenderVKBlendOpaqueGBuffer", true);
                 if (s_avHashed && s_blendGbufFlag && mTaaNow && !mOffscreen && !mLiveCapNow
                     && !mSnapMatteSeq && !litDebugWanted() && !stereoActive()

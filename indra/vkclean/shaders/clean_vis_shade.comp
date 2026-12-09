@@ -351,6 +351,9 @@ void main()
                 const VsInst vi = vs_inst[instId];
                 flags = vi.flags & ~16384u;
                 matId = vi.material_id;
+                m = materials[matId];
+                const bool needTan = (flags & 4096u) == 0u && ((m.flags & 2u) != 0u || legacyBumpCode(m.flags) != 0u);
+                const bool needPrevNrm = (g_draw_push.flags & 1u) != 0u;
                 const mat4 inst_uv = mat4(vec4(vi.uvlin.xy, 0.0, 0.0), vec4(vi.uvlin.zw, 0.0, 0.0),
                                           vec4(0.0, 0.0, 1.0, 0.0), vec4(vi.uvoff, 0.0, 1.0));
                 const mat4 full_uv = (flags & 1024u) != 0u ? instances[instId].uv_matrix : inst_uv;
@@ -371,6 +374,7 @@ void main()
                     const mat4 inst_model = vsiModel(vi);
                     const bool attached = (flags & 512u) != 0u && vi.skin_id != 0xFFFFFFFFu
                                        && vi.skin_id < uint(avatar_joints.length());
+                    const bool isDyn = attached || ((vi.aux & VSI_DYNAMIC) != 0u);
                     mat4 M = inst_model;
                     if (attached)
                     {
@@ -382,27 +386,30 @@ void main()
                         M = spinPose(M, instances[instId].spin_axis, instances[instId].spin_pivot, pc.u_cam_time.w);
                     }
 
-                    // Previous model matrix
+                    // Previous model matrix (skipped for static non-movers: prevWPos == wPos).
                     mat4 prevM = M;
                     receiverClass = attached ? 2u : 1u;
-                    const VsInst pvi = prev_vs_inst[instId];
-                    const mat4 pinst_model = vsiModel(pvi);
-                    if (attached)
+                    if (isDyn)
                     {
-                        if ((pvi.flags & 512u) != 0u && pvi.skin_id != 0xFFFFFFFFu
-                            && pvi.skin_id < uint(prev_avatar_joints.length()))
+                        const VsInst pvi = prev_vs_inst[instId];
+                        const mat4 pinst_model = vsiModel(pvi);
+                        if (attached)
                         {
-                            const uint pbone = min(vsiBone(pvi), 215u);
-                            prevM = jointWorld(prev_avatar_joints[pvi.skin_id].world[pbone]) * pinst_model;
+                            if ((pvi.flags & 512u) != 0u && pvi.skin_id != 0xFFFFFFFFu
+                                && pvi.skin_id < uint(prev_avatar_joints.length()))
+                            {
+                                const uint pbone = min(vsiBone(pvi), 215u);
+                                prevM = jointWorld(prev_avatar_joints[pvi.skin_id].world[pbone]) * pinst_model;
+                            }
                         }
-                    }
-                    else
-                    {
-                        mat4 PM = pinst_model;
-                        if ((pvi.aux & VSI_SPIN) != 0u)
-                            PM = spinPose(PM, prev_instances[instId].spin_axis,
-                                          prev_instances[instId].spin_pivot, ssr.taa_params.x);
-                        prevM = PM;
+                        else
+                        {
+                            mat4 PM = pinst_model;
+                            if ((pvi.aux & VSI_SPIN) != 0u)
+                                PM = spinPose(PM, prev_instances[instId].spin_axis,
+                                              prev_instances[instId].spin_pivot, ssr.taa_params.x);
+                            prevM = PM;
+                        }
                     }
 
                     const mat3 M3 = mat3(M);
@@ -410,12 +417,20 @@ void main()
                     const mat3 Ncof = mat3(cross(M3[1], M3[2]), cross(M3[2], M3[0]), cross(M3[0], M3[1]));
                     const float nSign = det < 0.0 ? -1.0 : 1.0;
 
-                    const mat3 prevM3 = mat3(prevM);
-                    const float prevDet = dot(prevM3[0], cross(prevM3[1], prevM3[2]));
-                    const mat3 prevCof = mat3(cross(prevM3[1], prevM3[2]), cross(prevM3[2], prevM3[0]), cross(prevM3[0], prevM3[1]));
-                    const float prevNSign = prevDet < 0.0 ? -1.0 : 1.0;
+                    const bool calcPrevFrame = attached && needPrevNrm;
+                    mat3 prevM3 = mat3(1.0);
+                    mat3 prevCof = mat3(1.0);
+                    float prevDet = 1.0;
+                    float prevNSign = 1.0;
+                    if (calcPrevFrame)
+                    {
+                        prevM3 = mat3(prevM);
+                        prevDet = dot(prevM3[0], cross(prevM3[1], prevM3[2]));
+                        prevCof = mat3(cross(prevM3[1], prevM3[2]), cross(prevM3[2], prevM3[0]), cross(prevM3[0], prevM3[1]));
+                        prevNSign = prevDet < 0.0 ? -1.0 : 1.0;
+                    }
 
-                    const mat4 nuvm = matMapOwnUV(matId, MAP_NORMAL) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
+                    const mat4 nuvm = (needTan && matMapOwnUV(matId, MAP_NORMAL)) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
                     const QvHeader qh = QV_LOAD_HEADER(qv_words, uint(max(dc.vertexOffset, int(QV_HEADER_VERTS))));
                     const uint vids[3] = uint[3](v0, v1, v2);
 
@@ -426,31 +441,45 @@ void main()
                         const uint w1 = qv_words[qb + 1u];
                         const uint w2 = qv_words[qb + 2u];
                         const uint w3 = qv_words[qb + 3u];
-                        const uint w4 = qv_words[qb + 4u];
                         const vec3 lpos = qvPos(qh, w0, w1);
                         const vec2 luv  = qvUV(qh, w2);
                         const vec3 lnrm = qvNormal(w3);
-                        const vec4 ltan = qvTangent(w1, w4);
 
                         const vec3 relPos = M3 * lpos + (M[3].xyz - pc.u_origin.xyz);
                         clipPos[k] = pc.u_view_proj * vec4(relPos, 1.0);
                         wPos[k] = (M * vec4(lpos, 1.0)).xyz;
                         wNrm[k] = nSign * (Ncof * lnrm);
 
-                        const vec4 tl = cleanFaceTangent(flags, nuvm, lnrm, ltan);
-                        const vec3 wt = M3 * tl.xyz;
-                        wTan[k] = (dot(wt, wt) > 1e-16) ? vec4(normalize(wt), det < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+                        vec4 tl = vec4(0.0);
+                        if (needTan)
+                        {
+                            const vec4 ltan = qvTangent(w1, qv_words[qb + 4u]);
+                            tl = cleanFaceTangent(flags, nuvm, lnrm, ltan);
+                            const vec3 wt = M3 * tl.xyz;
+                            wTan[k] = (dot(wt, wt) > 1e-16) ? vec4(normalize(wt), det < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+                        }
+                        else
+                        {
+                            wTan[k] = vec4(0.0);
+                        }
 
                         uvV[k]    = cleanFaceUV(flags, full_uv, luv, lnrm, lpos, inst_model, pc.u_cam_time.w);
                         rawUvV[k] = cleanFaceRawUV(flags, luv, lnrm, lpos, inst_model);
 
-                        prevWPos[k] = (prevM * vec4(lpos, 1.0)).xyz;
-                        if (attached)
+                        prevWPos[k] = isDyn ? (prevM * vec4(lpos, 1.0)).xyz : wPos[k];
+                        if (calcPrevFrame)
                         {
                             prevWNrm[k] = prevNSign * (prevCof * lnrm);
-                            const vec3 pwt = prevM3 * tl.xyz;
-                            prevWTan[k] = (dot(pwt, pwt) > 1e-16)
-                                        ? vec4(normalize(pwt), prevDet < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+                            if (needTan)
+                            {
+                                const vec3 pwt = prevM3 * tl.xyz;
+                                prevWTan[k] = (dot(pwt, pwt) > 1e-16)
+                                            ? vec4(normalize(pwt), prevDet < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+                            }
+                            else
+                            {
+                                prevWTan[k] = vec4(0.0);
+                            }
                         }
                         else
                         {
@@ -511,7 +540,7 @@ void main()
                         }
                     }
 
-                    const mat4 nuvm = matMapOwnUV(matId, MAP_NORMAL) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
+                    const mat4 nuvm = (needTan && matMapOwnUV(matId, MAP_NORMAL)) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
                     const uint vids[3] = uint[3](v0, v1, v2);
                     const bool srcOk = sbase != 0xFFFFFFFFu;
                     const QvHeader sqh = srcOk ? QV_LOAD_HEADER(qv_words, max(sbase, QV_HEADER_VERTS)) : QvHeader(vec3(0.0), vec3(0.0), vec2(0.0), vec2(0.0));
@@ -521,22 +550,25 @@ void main()
                         const uint sv = vids[k];
                         const vec3 sp = SV_POS(skin_words, sv);
                         const vec3 sn = SV_NRM(skin_words, sv);
-                        const vec4 st = SV_TAN(skin_words, sv);
+                        const vec4 st = needTan ? SV_TAN(skin_words, sv) : vec4(0.0);
 
                         vec3 pos = is_local ? (R * sp + pelvRel) : sp;
                         const vec3 nrm = is_local ? (R * sn) : sn;
-                        const vec4 tng = is_local ? vec4(R * st.xyz, st.w) : st;
+                        const vec4 tng = (needTan && is_local) ? vec4(R * st.xyz, st.w) : st;
 
                         vec3 pw = pos + eye;
-                        vec3 pn = nrm;
-                        vec4 pt = tng;
+                        vec3 pn = needPrevNrm ? nrm : vec3(0.0);
+                        vec4 pt = (needPrevNrm && needTan) ? tng : vec4(0.0);
                         if (held_local)
                         {
                             if (hasPrevPelv)
                             {
                                 pw = PR * sp + prevPelvPos;
-                                pn = PR * sn;
-                                pt = vec4(PR * st.xyz, st.w);
+                                if (needPrevNrm)
+                                {
+                                    pn = PR * sn;
+                                    if (needTan) pt = vec4(PR * st.xyz, st.w);
+                                }
                             }
                         }
                         else
@@ -545,8 +577,11 @@ void main()
                             if (pvb + 5u <= uint(prev_skinned.length()))
                             {
                                 pw = uintBitsToFloat(uvec3(prev_skinned[pvb+0u], prev_skinned[pvb+1u], prev_skinned[pvb+2u])) + eye;
-                                pn = receiverUnpackSkinnedNormal(prev_skinned[pvb+3u]);
-                                pt = svUnpackTangent(prev_skinned[pvb+4u]);
+                                if (needPrevNrm)
+                                {
+                                    pn = receiverUnpackSkinnedNormal(prev_skinned[pvb+3u]);
+                                    if (needTan) pt = svUnpackTangent(prev_skinned[pvb+4u]);
+                                }
                             }
                         }
 
@@ -564,7 +599,7 @@ void main()
                         clipPos[k] = pc.u_view_proj * vec4(pos, 1.0);
                         wPos[k] = pos + eye;
                         wNrm[k] = nrm;
-                        wTan[k] = cleanFaceTangent(flags & ~64u, nuvm, nrm, tng);
+                        wTan[k] = needTan ? cleanFaceTangent(flags & ~64u, nuvm, nrm, tng) : vec4(0.0);
 
                         vec2 texcoord0 = vec2(0.0);
                         if (srcOk && (sbase + local + 1u) * QV_WORDS <= uint(qv_words.length()))
@@ -574,7 +609,8 @@ void main()
 
                         prevWPos[k] = pw;
                         prevWNrm[k] = pn;
-                        prevWTan[k] = (dot(pn, pn) > 1e-12) ? cleanFaceTangent(flags & ~64u, nuvm, pn, pt) : vec4(0.0);
+                        prevWTan[k] = (needPrevNrm && needTan && dot(pn, pn) > 1e-12)
+                                    ? cleanFaceTangent(flags & ~64u, nuvm, pn, pt) : vec4(0.0);
                     }
 
                     celWord = celVertexWord(flags, vi.skin_id, true, false);
@@ -647,7 +683,6 @@ void main()
                 rawDY = rawUvV[0] * db_dy.x + rawUvV[1] * db_dy.y + rawUvV[2] * db_dy.z;
 
                 // Material decode (mirrors clean_draw.frag decodeSurface for non-terrain world geometry).
-                m = materials[matId];
                 const vec4 tint = vi.tint;
                 vec4 base = m.base_color_factor * tint;
                 vec4 texel = vec4(1.0);
