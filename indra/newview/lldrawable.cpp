@@ -747,11 +747,26 @@ void LLDrawable::setRadius(F32 radius)
     }
 }
 
+bool LLDrawable::vkAttachmentEaseSettled() const
+{
+    if (mVObjp.isNull()) return false;
+    const LLVector3 target_pos = mXform.isRoot() ? mVObjp->getPositionAgent() : mVObjp->getPosition();
+    return vkEaseAtTarget(mXform.getPosition(), target_pos)
+        && vkEaseAtTarget(mXform.getRotation(), mVObjp->getRotation())
+        && vkEaseAtTarget(mCurrentScale, mVObjp->getScale());
+}
+
 void LLDrawable::moveUpdatePipeline(bool moved)
 {
     if (moved)
     {
         makeActive();
+    }
+
+    // Vulkan world renderer does not read LLFace::mCenterAgent on worn attachments.
+    if (mVObjp.notNull() && mVObjp->isAttachment())
+    {
+        return;
     }
 
     // Update the face centers.

@@ -3185,9 +3185,55 @@ void LLVOAvatar::idleUpdateMisc(bool detailed_update)
                 }
                 else
                 {
-                    // Note: SL-17415; While most objects follow joints,
-                    // some objects get position updates from server
-                    gPipeline.updateMoveDampedAsync(attached_object->mDrawable);
+                    // Skip damped move/xform/mMovedList churn on settled rigged-only attachments
+                    // that carry no CPU world-matrix consumers (lights, particles, text, audio,
+                    // flexi, animesh, HUD, or non-rigged prims).
+                    auto needsCpuMove = [](const LLViewerObject* root) -> bool
+                    {
+                        if (root->isHUDAttachment()
+                            || !root->getAngularVelocity().isExactlyZero()
+                            || root->isChanged(LLXform::MOVED))
+                        {
+                            return true;
+                        }
+                        const LLDrawable* dr = root->mDrawable;
+                        if (!dr || !dr->isActive() || dr->getGeneration() < 0
+                            || dr->isState(LLDrawable::ON_MOVE_LIST | LLDrawable::EARLY_MOVE
+                                           | LLDrawable::MOVE_UNDAMPED | LLDrawable::FORCE_INVISIBLE
+                                           | LLDrawable::LIGHT | LLDrawable::MIRROR)
+                            || !dr->vkAttachmentEaseSettled())
+                        {
+                            return true;
+                        }
+                        auto primNeedsCpu = [](const LLViewerObject* obj) -> bool
+                        {
+                            if (!obj || obj->isDead()) return false;
+                            if (obj->isParticleSource() || obj->mText.notNull() || obj->isAudioSource()
+                                || obj->isFlexible() || obj->isAnimatedObject())
+                            {
+                                return true;
+                            }
+                            const LLDrawable* odr = obj->mDrawable;
+                            const LLVOVolume* vov = odr ? odr->getVOVolume() : nullptr;
+                            if (!vov || !vov->isRiggedMeshFast() || vov->getIsLightFast())
+                            {
+                                return true;
+                            }
+                            return false;
+                        };
+                        if (primNeedsCpu(root)) return true;
+                        for (const LLViewerObject* child : root->getChildren())
+                        {
+                            if (primNeedsCpu(child)) return true;
+                        }
+                        return false;
+                    };
+                    if (needsCpuMove(attached_object))
+                    {
+                        // Note: SL-17415; While most objects follow joints,
+                        // some objects get position updates from server
+                        gPipeline.updateMoveDampedAsync(attached_object->mDrawable);
+                    }
                 }
                 // No updateText() here: LLHUDText::updateVisibility() re-derives the text
                 // position from its source object every frame anyway.

@@ -228,6 +228,10 @@ private:
     S32             mLOD;
     bool            mHidden;
     U32             mTextGen = 0;
+    bool            mSizeValid = false;
+    U32             mSizedTextGen = 0;
+    S32             mSizedLOD = -1;
+    S32             mSizedMaxLines = -1;
     // Overlap solver scratch (#336): this frame's pixel vectors at mPositionAgent.
     LLVector3       mSolverXPixel;
     LLVector3       mSolverYPixel;

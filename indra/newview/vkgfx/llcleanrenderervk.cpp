@@ -14316,8 +14316,11 @@ void LLCleanRendererVK::buildRiggedFrame()
         uint64_t routed_verts = 0;
         uint32_t no_path = 0, no_path_rig = 0;   // live rows with neither path (mRowsNoPath)
         rigWeldTopoBegin();   // #641: per-avatar rigged topology signature (weld pairs)
-        for (uint32_t id = 0; id < inst_n; ++id)
+        const bool fast_rig_scan = (mInstLiveCount != 0xFFFFFFFFu) && (mRiggedInstPos.size() == inst_n);
+        const size_t scan_n = fast_rig_scan ? mRiggedInstIds.size() : (size_t)inst_n;
+        for (size_t si = 0; si < scan_n; ++si)
         {
+            const uint32_t id = fast_rig_scan ? mRiggedInstIds[si] : (uint32_t)si;
             const Instance& in = insts[id];
             if (in.lod_group_id == LOD_SENTINEL) continue;
             {
@@ -25458,6 +25461,9 @@ void LLCleanRendererVK::updateInstDynAuxCounts(size_t run_from)
         if (r.lod_group_id == 0xFFFFFFFFu) return 0u;
         return ((r.flags & 1u) != 0u && (r.flags & 524288u) != 0u) ? 1u : 0u;
     };
+    auto riggedOf = [](const Instance& r) -> bool {
+        return r.lod_group_id != 0xFFFFFFFFu && (r.flags & 1u) != 0u && r.skin_id != 0xFFFFFFFFu;
+    };
     bool removed_attach = false;
     auto setAttach = [&](uint32_t id, uint16_t ns) {
         const uint16_t os = mInstAttachSlot[id];
@@ -25473,20 +25479,42 @@ void LLCleanRendererVK::updateInstDynAuxCounts(size_t run_from)
         if (nf) ++mClassFlexiCount;
         mInstFlexiFlag[id] = nf;
     };
+    auto setRigged = [&](uint32_t id, bool want) {
+        const uint32_t pos = mRiggedInstPos[id];
+        if (want)
+        {
+            if (pos == 0xFFFFFFFFu)
+            {
+                mRiggedInstPos[id] = (uint32_t)mRiggedInstIds.size();
+                mRiggedInstIds.push_back(id);
+            }
+        }
+        else if (pos != 0xFFFFFFFFu)
+        {
+            const uint32_t last_id = mRiggedInstIds.back();
+            mRiggedInstIds[pos] = last_id;
+            mRiggedInstPos[last_id] = pos;
+            mRiggedInstIds.pop_back();
+            mRiggedInstPos[id] = 0xFFFFFFFFu;
+        }
+    };
     if (mInstAttachSlot.size() > n)
     {
         for (size_t id = n; id < mInstAttachSlot.size(); ++id)
         {
             setAttach((uint32_t)id, 0u);
             setFlexi((uint32_t)id, 0u);
+            setRigged((uint32_t)id, false);
         }
         mInstAttachSlot.resize(n);
         mInstFlexiFlag.resize(n);
+        mRiggedInstPos.resize(n);
     }
     if (mInstAttachSlot.size() < n)
     {
         mInstAttachSlot.resize(n, 0u);
         mInstFlexiFlag.resize(n, 0u);
+        mRiggedInstPos.resize(n, 0xFFFFFFFFu);
     }
     for (size_t i = run_from; i < mInstRuns.size(); ++i)
     {
@@ -25495,6 +25523,7 @@ void LLCleanRendererVK::updateInstDynAuxCounts(size_t run_from)
         {
             setAttach(id, attachSlotOf(rows[id]));
             setFlexi(id, flexiOf(rows[id]));
+            setRigged(id, riggedOf(rows[id]));
         }
     }
     if (removed_attach) mAttachDecayFrames = kClassRing;
@@ -42850,7 +42879,8 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
         if (mCtx->fragmentShaderBarycentricEnabled())
         {
             VkShaderModule ttf = moduleFromSpv(dev, kWorldTermTriFragSpv, kWorldTermTriFragSpv_bytes, "kWorldTermTriFragSpv");
-            VkShaderModule ttvs = moduleFromSpv(dev, kWorldVertGbufSpv, kWorldVertGbufSpv_bytes, "kWorldVertGbufSpv");
+            VkShaderModule ttvs = moduleFromSpv(dev, kWorldVertTermTriSpv, kWorldVertTermTriSpv_bytes, "kWorldVertTermTriSpv");
+            VkShaderModule ttrvs = moduleFromSpv(dev, kWorldRiggedVertTermTriSpv, kWorldRiggedVertTermTriSpv_bytes, "kWorldRiggedVertTermTriSpv");
             GraphicsPipelineDesc tp = pp;
             tp.colorFormat = kTermTriFormat; tp.glowFormat = VK_FORMAT_UNDEFINED;
             tp.colorWrite = true; tp.glowWrite = false; tp.blend = false;
@@ -42863,8 +42893,9 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
             {
                 tp.cullMode = cm[i];
                 tp.vert = ttvs ? ttvs : vs; vkWorldStaticVI(tp); createGraphicsPipelineInto(dev, tp, &mTermTriPipe[0][i], "mTermTriPipe[0][i]");
-                tp.vert = prvs; vkWorldRiggedVI(tp); createGraphicsPipelineInto(dev, tp, &mTermTriPipe[1][i], "mTermTriPipe[1][i]");
+                tp.vert = ttrvs ? ttrvs : prvs; vkWorldRiggedVI(tp); createGraphicsPipelineInto(dev, tp, &mTermTriPipe[1][i], "mTermTriPipe[1][i]");
             }
+            if (ttrvs) destroyShaderModuleDeferred(dev, ttrvs, nullptr);
             if (ttvs) destroyShaderModuleDeferred(dev, ttvs, nullptr);
             destroyShaderModuleDeferred(dev, ttf, nullptr);
         }
@@ -51776,7 +51807,10 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
     bool rigPrePossible = do_rigged;
     bool rigPostPossible = do_rigged;
     bool mbMerged = false;
-    bool mbEarlyDone = false;
+    bool mbEarlyPreDone = false;
+    bool mbEarlyPostDone = false;
+    bool mbEarlyMerged = false;
+    bool mbParamsDone = false;
     bool mbMomDepthDone = false;
     // Conservative zero-lag CPU per-side rigged-alpha occupancy against mWater[15] (matches
     // clean_alpha_sort.comp / clean_cluster_alpha.comp water-plane split).
@@ -51861,6 +51895,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
 #endif
     auto recordMbMomentsAndCutoff = [&](bool post, bool merged)
     {
+        mAlphaMB->selectSlot((post && !merged) ? 1u : 0u);
         VkBuffer buf = post ? mAlphaPost[0].buffer : mCmd[BUCKET_ALPHA].buffer;
         const uint32_t ctr = post ? 6u : (uint32_t)BUCKET_ALPHA;
         VkBuffer rbuf = post ? mAlphaPost[1].buffer : mCmd[BUCKET_R_ALPHA].buffer;
@@ -51878,8 +51913,9 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         };
         const bool rigDoPre  = merged && rigPrePossible;
         const bool rigDoSide = post ? rigPostPossible : rigPrePossible;
-        if (!post || merged)
+        if (!mbParamsDone)
         {
+            mbParamsDone = true;
             LLCleanAlphaMBOITVK::Params prm{};
 #if defined(LL_HAS_CLEAN_PIPELINE)
             static LLCachedControl<F32> s_mb_cut(gSavedSettings, "RenderVKMBOITCutoff", 0.004f);
@@ -52198,8 +52234,10 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         gpuSubMark(cmd, "g_av_alpha_depth");
                         avDepthEarlyDone = true;
                     }
-                    // Overlap merged MBOIT moments + cutoff with async deferred lighting while mDepth
+                    // Overlap MBOIT moments + cutoff with async deferred lighting while mDepth
                     // is DEPTH_READ_ONLY_OPTIMAL and final (mBlendGbufNow guarantees g_alpha_depth skips mDepth).
+                    // Merged when water is out of view; dual-slot (pre in slot 0, post in slot 1) when water
+                    // is in view so both sides overlap the lighting wait without waiting for Pass 2b.
                     bool earlyGrSafe = true;
 #if defined(LL_HAS_CLEAN_PIPELINE)
                     {
@@ -52207,17 +52245,31 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         earlyGrSafe = (bool)s_gr_after_mb || mVolFogNow || !mGodRays;
                     }
 #endif
+                    const bool mbEarlyOk = mMbNow && mBlendGbufNow && depthRoHeld && !mSnapMatte;
                     const bool rrEarlyOk = mRrOverlayNow && !waterMaybeInView && earlyGrSafe && !mSnapMatte;
-                    const bool canMergeEarly = mMbNow && mBlendGbufNow && depthRoHeld && !waterMaybeInView
-                                            && (!refract_copy || rrEarlyOk) && earlyGrSafe && !mSnapMatte
+                    const bool canMergeEarly = mbEarlyOk && !waterMaybeInView
+                                            && (!refract_copy || rrEarlyOk) && earlyGrSafe
                                             && !(mTaaNow && !mReactMaskNow);
-                    if (canMergeEarly)
+                    if (mbEarlyOk)
                     {
-                        recordMbMomentsAndCutoff(true, true);
+                        if (canMergeEarly)
+                        {
+                            recordMbMomentsAndCutoff(true, true);
+                            mbEarlyMerged = true;
+                        }
+                        else
+                        {
+                            recordMbMomentsAndCutoff(false, false);
+                            mbEarlyPreDone = true;
+                            if (mAlphaMB->hasDualSlot())
+                            {
+                                recordMbMomentsAndCutoff(true, false);
+                                mbEarlyPostDone = true;
+                            }
+                        }
                         vkCmdBindVertexBuffers(cmd, 0, 1, &mVbo.buffer, &off);
                         bindDrawSets(cmd, dsets);
                         pushMainView(cmd, mDrawLayout, drawPush);
-                        mbEarlyDone = true;
                     }
                 }
             }
@@ -52950,6 +53002,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             // then the avatar faces of the static lists sorted over them (the VS collapses every other instance: AVD_PREPASS_PUSH).
             if (!mbMerged || post)
             {
+                mAlphaMB->selectSlot((post && !mbMerged) ? 1u : 0u);
                 gpuPass(cmd, post ? "g_p2_mb_resolve_post" : "g_p2_mb_resolve", [&] { mAlphaMB->recordResolve(cmd); return true; });
                 gpuSubMark(cmd, post ? "g_p2_mb_resolve_post" : "g_p2_mb_resolve");
             }
@@ -53295,6 +53348,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
     auto mbSide = [&](bool post, bool merged = false)
     {
         if (!mMbNow) return;
+        mAlphaMB->selectSlot((post && !merged) ? 1u : 0u);
         VkBuffer buf = post ? mAlphaPost[0].buffer : mCmd[BUCKET_ALPHA].buffer;
         const uint32_t ctr = post ? 6u : (uint32_t)BUCKET_ALPHA;
         // (#1678) the rigged list of this side (avatar alpha), in MBOIT when mMbRigNow
@@ -53317,8 +53371,9 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         };
         const bool rigDoPre  = merged && rigPrePossible;
         const bool rigDoSide = post ? rigPostPossible : rigPrePossible;
-        // PASS 1 + PASS 2: moments + active-tile cutoff (already completed in g_gi_fork when mbEarlyDone).
-        if (!(post && merged && mbEarlyDone))
+        // PASS 1 + PASS 2: moments + active-tile cutoff (already completed in g_gi_fork when overlapped).
+        const bool earlyHit = merged ? (post && mbEarlyMerged) : (post ? mbEarlyPostDone : mbEarlyPreDone);
+        if (!earlyHit)
             recordMbMomentsAndCutoff(post, merged);
         // PASS 3: shade behind the cutoff (the split lighting's visibility word and the near-opaque skip in pad0,
         // as the sorted static FS has them).

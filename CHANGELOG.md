@@ -1,5 +1,23 @@
 # Mochi Viewer Changelog
 
+## Unreleased
+
+### Performance Optimizations (Waves 18-19)
+- **Wave 18A - Slim `g_term_tri` vertex shaders (`clean_draw.vert`, `clean_draw_rigged.vert`, `regen_world_spv.py`, `llcleanrenderervk.cpp`):** Added dedicated `-DCLEAN_VS_TERM_TRI` static (`kWorldVertTermTriSpv`, -40% SPIR-V) and rigged (`kWorldRiggedVertTermTriSpv`, -43% SPIR-V) vertex shader pipelines that drop unused UVs, tangents, material IDs, and previous-frame motion attributes without altering G-buffer VGPR/occupancy or VRS.
+- **Wave 18B - Dual-slot MBOIT async overlap (`llcleanalphamboitvk.h`, `llcleanalphamboitvk.cpp`, `llcleanrenderervk.cpp`):** Split per-side MBOIT moments/cutoff targets into two slots (`mSide[0..1]`, with `SoftAllocScope` single-slot fallback on OOM) so both pre-water and post-water MBOIT moments and active-tile cutoff overlap inside the `g_gi_fork` async deferred lighting wait even when water is in view.
+- **Wave 19A - GPU compute and fragment shaders:**
+  - `clean_rt_common.glsl`: Removed `coherent` from the host-coherent `RtGuard` SSBO (atomics remain coherent) so `rtdGate()` and `rtGuardTexCount()` stay L1-cached and hoistable across RT ray/walk/candidate loops.
+  - `clean_dn_common.glsl`, `clean_dn_atrous.comp`: Added `dnTapSurf()` to cut dead 16 B/tap `uDnGeom` loads on neighbor taps, hoisted sky early-out before 8+ global loads, deferred `dnAges()` behind weight cutoffs, gated `dnSrc` fetches on geometric weight thresholds, and hoisted duplicate `uDnMot.w` reads.
+  - `clean_dn_temporal.comp`: Eliminated duplicate `dnGeom()` calls in `dnFetchHistory` (up to 28 fewer `imageLoad`s/px) and reused the 10x10 shared tile `s_dnTileNZ` in `dnSunTemporal` (24 fewer `imageLoad`s/px) and at the centre pixel with early sky exit.
+  - `clean_draw.frag`: Added fast paths for untinted legacy albedo (`tint == 1`) and zero/unit specular (`spec_in == 0 / 1`) to skip 12-18 SFU `pow()` ops/fragment, gated `textureQueryLod` on the mask bucket under `CLEAN_EARLY_Z`, and computed `normalize(v_world_normal)` once.
+  - `clean_preskin.comp`, `clean_cluster_preskin.comp`: Guarded zero-weight joint fetches on current and previous poses, hoisted workgroup-uniform `bind_shape`, `bs_n`, and `QvHeader` into `shared`, replaced per-lane shared bounds atomics with `subgroupMin`/`subgroupMax` + `subgroupElect()`, and skipped unused world normal/tangent packing when `to_local && u_prev <= 1`.
+  - `clean_deferred_light.comp`: Removed the duplicate 32 B `giResPick()` reload in `GI_STAGE_REUSE` (reuses `yr`), read `uDnSurf` in `giViewZ`/`giGrad` when `dncGi()` is active, deduplicated `giCacheRead()` in `giReuseFinish`, and replaced 3x `pow(cn, 8.0)` with multiply chains (`kWorldDeferAuxBaseSpv` down to 151k words).
+- **Wave 19B - Main-thread CPU crowd and Vulkan submission:**
+  - `llvoavatar.cpp`, `lldrawable.h`, `lldrawable.cpp`: Skipped per-frame `updateMoveDampedAsync` / `mMovedList` churn on settled rigged-only attachments without CPU world-matrix consumers, and skipped `LLFace::updateCenterAgent()` loops on worn attachments in `moveUpdatePipeline()`.
+  - `llcleanrenderervk.h`, `llcleanrenderervk.cpp`: Maintained incremental `mRiggedInstIds` / `mRiggedInstPos` in `updateInstDynAuxCounts()`, replacing the 65k-131k full `Instance` table scan in `buildRiggedFrame()`.
+  - `llcleanrtvk.h`, `llcleanrtvk.cpp`: Keyed `updateSets()` on monotonic `GpuBuffer::serial` and `mTlasSerial` (keeping `guardPrepare(s)` unconditional) to avoid 46 redundant descriptor writes per frame; gated ClusterLOD `mRigClHead`/`mClCov` scans on `clsw_n > 0`; folded `mAvRtBand` accounting and `RigBuild::as` into the single group pass; skipped redundant `texOpaqueUpdate()` host copies.
+  - `llcleanskinstore.cpp`, `llhudnametag.h`, `llhudnametag.cpp`, `llcleananimstore.h`, `llcleananimstore.cpp`: Lock-free atomic fast path in `headSet()` with empty-slot skip and relaxed resolved skin revalidation; dirty-cached `LLHUDNameTag::updateSize()` eliminating double per-frame layout passes; 7-word `want_active` bitmask and duplicate-joint fast path in `LLCleanAnimStore::buildFrame()`.
+
 ## v1.7.1 (2026-12-09)
 
 ### UI, Theme & Usability Fixes

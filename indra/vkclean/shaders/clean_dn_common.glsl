@@ -602,8 +602,29 @@ DnGeom dnGeomC(ivec2 q, uint l, bool grad)
 }
 DnGeom dnGeom(ivec2 q, uint l) { return dnGeomC(q, l, false); }
 #define dnGeomCentre(q, l) dnGeomC(q, l, true)
+// Lightweight tap guide: reads only uDnSurf (8 B) without dead uDnGeom (16 B) or eager uDnAge loads.
+void dnTapSurf(ivec2 q, uint l, out float z, out vec3 n, out float rough)
+{
+    const uvec2 s = imageLoad(uDnSurf, ivec3(dnGuidePx(q, l), DN_L(int(l)))).xy;
+    z = uintBitsToFloat(s.x);
+    if (!(z > 0.0) || isinf(z)) z = -1.0;
+    n = pdnUnpackN(s.y);
+#ifdef DN_AGE_NARROW
+    rough = 1.0;
+#else
+    rough = pdnUnpackR(s.y);
+#endif
+}
 #else
 #define dnGeomCentre(q, l) dnGeom(q, l)
+void dnTapSurf(ivec2 q, uint l, out float z, out vec3 n, out float rough)
+{
+    const uvec4 g = imageLoad(uDnGeom, ivec3(q, DN_L(int(l))));
+    z = uintBitsToFloat(g.x);
+    if (!(z > 0.0) || isinf(z)) z = -1.0;
+    n = pdnUnpackN(g.y);
+    rough = pdnUnpackR(g.y);
+}
 DnGeom dnGeom(ivec2 q, uint l)
 {
     const uvec4 g = imageLoad(uDnGeom, ivec3(q, DN_L(int(l))));

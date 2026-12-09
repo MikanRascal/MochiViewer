@@ -401,9 +401,13 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         base *= texel;
         g_base_texel_a = texel.a;
         // #648 maskTestAlpha: only a material with a cutoff reads the level (the alpha-blend
-        // faces, most of the forward FS's work, never do). The material is flat per primitive,
-        // so the quad stays uniform for the implicit derivatives.
+        // faces, most of the forward FS's work, never do). The material and v_flags are flat per
+        // primitive, so the quad stays uniform for the implicit derivatives.
+#ifdef CLEAN_EARLY_Z
+        if ((v_flags & 4u) != 0u && m.alpha_cutoff >= 0.0)
+#else
         if (m.alpha_cutoff >= 0.0)
+#endif
             a_lod = textureQueryLod(uTextures[nonuniformEXT(tex)], v_uv).y + lb;
     }
 
@@ -498,7 +502,8 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // lean away from the camera near silhouettes (wrinkles, curved surfaces at
     // grazing angles), turning them away from the light: dark patches that swim with
     // the camera. (The GL clean pipeline had and fixed the same bug.)
-    const vec3 Ng = gl_FrontFacing ? normalize(v_world_normal) : -normalize(v_world_normal);
+    const vec3 vn = normalize(v_world_normal);
+    const vec3 Ng = gl_FrontFacing ? vn : -vn;
     s.Ng = Ng;
     s.N  = Ng;
 
@@ -506,9 +511,10 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // (lightSurface applies sky_hdr_scale). Haze still applies (surfacePost).
     if ((v_flags & 4096u) != 0u && V_NOT_TERRAIN)
     {
-        vec3 c = srgbEncode(texel.rgb) * m.base_color_factor.rgb * v_tint.rgb;
+        const vec3 tint = m.base_color_factor.rgb * v_tint.rgb;
         s.model  = SURF_FULLBRIGHT;
-        s.albedo = atmosSrgbToLinear(c);
+        s.albedo = all(equal(tint, vec3(1.0))) ? clamp(texel.rgb, 0.0, 1.0)
+                 : atmosSrgbToLinear(srgbEncode(texel.rgb) * tint);
         // FULLBRIGHT + SHINY: opaque legacy faces only (blend 2u / mask 4u buckets
         // never take this pass in LL).
         s.env = ((m.flags & 16u) != 0u && (v_flags & 6u) == 0u) ? m.emissive_factor.a : 0.0;
@@ -530,7 +536,7 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         else if ((m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))   // normal map
         {
             vec3 tn = cleanNormalTex(texture(uTextures[nonuniformEXT(m.normal_handle.x)], mapUV(MAP_NORMAL), dataLodBias(v_flags)).xyz);
-            N = applyNormalMap(normalize(v_world_normal), v_world_tangent, v_world_pos, v_uv, tn, gl_FrontFacing);
+            N = applyNormalMap(vn, v_world_tangent, v_world_pos, v_uv, tn, gl_FrontFacing);
         }
         float rough = tpbr ? t_orm.g : m.roughness_factor;
         float metal = tpbr ? t_orm.b : m.metallic_factor;
@@ -561,9 +567,18 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
 
     // ---- legacy / Blinn-Phong: cleanSoftenF legacy branch ----
     // LL's legacy diffuse is the sRGB texel times the (sRGB) face colour, linearized.
+    // Fast-path untinted faces (tint == 1) to skip 6 SFU sRGB pow() round-trip calls.
     s.model  = SURF_LEGACY;
-    s.albedo = terrain ? base.rgb
-             : atmosSrgbToLinear(srgbEncode(texel.rgb) * m.base_color_factor.rgb * v_tint.rgb);
+    if (terrain)
+    {
+        s.albedo = base.rgb;
+    }
+    else
+    {
+        const vec3 tint = m.base_color_factor.rgb * v_tint.rgb;
+        s.albedo = all(equal(tint, vec3(1.0))) ? clamp(texel.rgb, 0.0, 1.0)
+                 : atmosSrgbToLinear(srgbEncode(texel.rgb) * tint);
+    }
     // Legacy material normal map (LL materialF: same TBN as PBR). Terrain reuses the
     // normal slot for a detail texture, so it is excluded.
     // Normal-map alpha scales glossiness (materialF getNormal: glossiness *= vNt.a).
@@ -574,14 +589,14 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         // Legacy bump preset (#19; LL deferred bumpF): the preset's normal through the
         // same TBN. Glossiness stays the shininess (bumpF writes vertex_color.a).
         if (!litDbg(LDBG_NO_MAPS) && legacyBumpTN(m, v_uv, dataLodBias(v_flags), bump_tn))
-            s.N = applyNormalMap(normalize(v_world_normal), v_world_tangent, v_world_pos, v_uv, bump_tn, gl_FrontFacing);
+            s.N = applyNormalMap(vn, v_world_tangent, v_world_pos, v_uv, bump_tn, gl_FrontFacing);
     }
     else if (!terrain && (m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))
     {
         vec4 nt = texture(uTextures[nonuniformEXT(m.normal_handle.x)], mapUV(MAP_NORMAL), dataLodBias(v_flags));
         nmap_a = nt.a;
         vec3 tn = normalize(cleanNormalTex(nt.xyz));
-        s.N = applyNormalMap(normalize(v_world_normal), v_world_tangent, v_world_pos, v_uv, tn, gl_FrontFacing);
+        s.N = applyNormalMap(vn, v_world_tangent, v_world_pos, v_uv, tn, gl_FrontFacing);
     }
     // materialF getSpecular: spec = specular map texel (raw, as stored) * specular
     // colour; no map -> (specular colour, 1). softenLightF linearizes spec.rgb.
@@ -590,7 +605,10 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     if (!terrain && (m.flags & 4u) != 0u && !litDbg(LDBG_NO_MAPS))
         spec_tex = texture(uTextures[nonuniformEXT(m.mr_handle.x)], mapUV(MAP_MR), dataLodBias(v_flags));
     s.gloss = m.spec_color_gloss.a * nmap_a;
-    s.spec  = atmosSrgbToLinear(spec_tex.rgb * m.spec_color_gloss.rgb);
+    const vec3 spec_in = spec_tex.rgb * m.spec_color_gloss.rgb;
+    s.spec  = (dot(spec_in, vec3(1.0)) <= 0.0) ? vec3(0.0)
+            : all(equal(spec_in, vec3(1.0)))   ? vec3(1.0)
+            : atmosSrgbToLinear(spec_in);
     // Legacy materials carry env intensity in emissive_factor.a (LLCleanMaterialStore).
     s.env = ((m.flags & 16u) != 0u) ? m.emissive_factor.a * spec_tex.a : 0.0;
     if (litDbg(LDBG_NO_LEGACY_ENV)) s.env = 0.0;

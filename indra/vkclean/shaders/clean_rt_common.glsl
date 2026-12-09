@@ -295,8 +295,9 @@ layout(std430, set = RT_SET, binding = 12) readonly buffer RtClCut  { uvec4 rt_c
 // cluster rows); (#1009) [1..3] a cluster-traced static's legacy row (rtGeomEmRow; clean_rt_instances.comp).
 #define RT_GEOM_VC_WORDS 8u
 layout(std430, set = RT_SET, binding = 16) readonly buffer RtGeomVc { uint rt_geom_vc[]; };
-// (binding 15 is declared by every includer: the RT CANDIDATE DIAGNOSTIC below records there too)
-layout(std430, set = RT_SET, binding = 15) coherent buffer RtGuard { uint rt_guard[]; };
+// (binding 15 is declared by every includer: the RT CANDIDATE DIAGNOSTIC below records there too;
+//  non-coherent allows L1 caching and CSE/hoisting of read-only control words while atomics stay coherent)
+layout(std430, set = RT_SET, binding = 15) buffer RtGuard { uint rt_guard[]; };
 void rtDiagRay(vec3 d, uint site);    // (the RT CANDIDATE DIAGNOSTIC, defined above rtCandidateAlphaCol)
 void rtDiagSite(vec3 d, uint site);   // (... a walk / job event by site, no ray of its own)
 // (the guard buffer's diagnostic words and the call sites: RT CANDIDATE DIAGNOSTIC, above rtCandidateAlphaCol)

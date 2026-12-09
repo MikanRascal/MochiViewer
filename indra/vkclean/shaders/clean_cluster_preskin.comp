@@ -2,6 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #include "clean_av_slots.glsl"
 // vkclean -- CLUSTER LOD PRE-SKIN (#747, OWNER: 2a). Host side: vkgfx/llcleanclusterskinvk.cpp.
 //
@@ -213,6 +216,9 @@ void weldWrite(uint en, uint instance, uint row, bool cached, WeldCand c)
 
 shared uint s_out;
 shared uint s_box[6];   // SKINNED BOUNDS: clOrderEnc min xyz (atomicMin), max xyz (atomicMax)
+shared mat4 s_bind_shape;
+shared mat3 s_bs_n;
+shared QvHeader s_qh;
 shared uint s_wn;       // weld candidates of this workgroup (shared counter: each lane's offset)
 shared uint s_wbase;    // their block in the entry list (one global atomicAdd per workgroup)
 shared float s_char[12];  // CHARACTER SPACE (step 2): this instance's row -- M^-1 (9), t (3)
@@ -320,6 +326,17 @@ void main()
             s_char[k] = cok ? uintBitsToFloat(cl_skin_out[cb + 24u + k]) : ((k % 4u) == 0u ? 1.0 : 0.0);
         for (uint k = 0u; k < 3u; ++k)
             s_char[9u + k] = cok ? uintBitsToFloat(cl_skin_out[cb + 9u + k]) : 0.0;
+        if (s != CL_NONE && reuse == 0u)
+        {
+            const uint sl0 = clRefSlot(cs.cluster_ref);
+            const ClRecord r0 = clLoadRecord(sl0, clRefIndex(cs.cluster_ref));
+            const uint f0 = clFirstVertex(sl0, r0);
+            const mat4 bs0 = skins[skin_id].bind_shape;
+            const mat3 bm0 = mat3(bs0);
+            s_bind_shape = bs0;
+            s_bs_n = mat3(cross(bm0[1], bm0[2]), cross(bm0[2], bm0[0]), cross(bm0[0], bm0[1]));
+            s_qh = QV_LOAD_HEADER(cl_pool, max(f0, QV_HEADER_VERTS));
+        }
     }
     barrier();
     const uint s = s_out;
@@ -349,15 +366,14 @@ void main()
     WeldCand wc;
     bool wcand = false;
     uint wl = 0u;
+    vec3 w_pos_box = vec3(0.0);
+    bool w_has_pos = false;
     if (lid < vc)
     {
-        mat4 bind_shape = skins[skin_id].bind_shape;
-        mat3 _bsm = mat3(bind_shape);
-        mat3 bs_n = mat3(cross(_bsm[1], _bsm[2]),
-                         cross(_bsm[2], _bsm[0]),
-                         cross(_bsm[0], _bsm[1]));
-
-        const QvHeader qh = QV_LOAD_HEADER(cl_pool, max(first, QV_HEADER_VERTS));
+        const mat4 bind_shape = s_bind_shape;
+        const mat3 _bsm = mat3(bind_shape);
+        const mat3 bs_n = s_bs_n;
+        const QvHeader qh = s_qh;
         const uint sb = (first + lid) * QV_WORDS;
         const uint q0 = cl_pool[sb], q1 = cl_pool[sb + 1u], q3 = cl_pool[sb + 3u], q4 = cl_pool[sb + 4u];
         vec3 pos = qvPos(qh, q0, q1);
@@ -366,6 +382,7 @@ void main()
 
         vec3 bind_pos = (bind_shape * vec4(pos, 1.0)).xyz;
         vec3 bind_nrm = bs_n * nrm;
+        const vec3 bind_tan = _bsm * tan.xyz;
 
         vec4 weights = vec4(0.0);
         vec4 index   = vec4(0.0);
@@ -375,19 +392,19 @@ void main()
         if (ws > 0.0) weights *= (1.0 / ws);
         else          weights = vec4(1.0, 0.0, 0.0, 0.0);
 
-        mat3 r1, r2, r3, r4;
-        vec3 t1, t2, t3, t4;
-        fetchJoint(skin_id, int(index.x), r1, t1);
-        fetchJoint(skin_id, int(index.y), r2, t2);
-        fetchJoint(skin_id, int(index.z), r3, t3);
-        fetchJoint(skin_id, int(index.w), r4, t4);
-
-        mat3 rot   = r1*weights.x + r2*weights.y + r3*weights.z + r4*weights.w;
-        vec3 trans = t1*weights.x + t2*weights.y + t3*weights.z + t4*weights.w;
+        // Skip zero-weight influences (most avatar vertices carry 1-2 active bones).
+        mat3 rj;
+        vec3 tj;
+        fetchJoint(skin_id, int(index.x), rj, tj);
+        mat3 rot   = rj * weights.x;
+        vec3 trans = tj * weights.x;
+        if (weights.y > 0.0) { fetchJoint(skin_id, int(index.y), rj, tj); rot += rj * weights.y; trans += tj * weights.y; }
+        if (weights.z > 0.0) { fetchJoint(skin_id, int(index.z), rj, tj); rot += rj * weights.z; trans += tj * weights.z; }
+        if (weights.w > 0.0) { fetchJoint(skin_id, int(index.w), rj, tj); rot += rj * weights.w; trans += tj * weights.w; }
 
         vec3 world_pos = rot * bind_pos + trans;
         vec3 world_nrm = rot * bind_nrm;
-        vec3 world_tan = rot * (mat3(bind_shape) * tan.xyz);
+        vec3 world_tan = rot * bind_tan;
 
         if (any(isnan(world_pos)) || any(isinf(world_pos)))
             world_pos = (any(isnan(trans)) || any(isinf(trans))) ? vec3(0.0) : trans;
@@ -401,17 +418,15 @@ void main()
             if (pc.prev_mode == 1u && skin_id < pc.prev_cap)
             {
                 PrevPaletteRef pp = PrevPaletteRef(pc.prev_pal);
-                mat3 prot = mat3(0.0);
-                vec3 ptr = vec3(0.0);
-                for (uint k = 0u; k < 4u; ++k)
-                {
-                    const mat3x4 m = pp.b[skin_id].matrices[clamp(int(index[k]), 0, MAX_JOINTS - 1)];
-                    prot += mat3(m) * weights[k];
-                    ptr  += vec3(m[0].w, m[1].w, m[2].w) * weights[k];
-                }
+                const mat3x4 m0 = pp.b[skin_id].matrices[clamp(int(index.x), 0, MAX_JOINTS - 1)];
+                mat3 prot = mat3(m0) * weights.x;
+                vec3 ptr  = vec3(m0[0].w, m0[1].w, m0[2].w) * weights.x;
+                if (weights.y > 0.0) { const mat3x4 m1 = pp.b[skin_id].matrices[clamp(int(index.y), 0, MAX_JOINTS - 1)]; prot += mat3(m1) * weights.y; ptr += vec3(m1[0].w, m1[1].w, m1[2].w) * weights.y; }
+                if (weights.z > 0.0) { const mat3x4 m2 = pp.b[skin_id].matrices[clamp(int(index.z), 0, MAX_JOINTS - 1)]; prot += mat3(m2) * weights.z; ptr += vec3(m2[0].w, m2[1].w, m2[2].w) * weights.z; }
+                if (weights.w > 0.0) { const mat3x4 m3 = pp.b[skin_id].matrices[clamp(int(index.w), 0, MAX_JOINTS - 1)]; prot += mat3(m3) * weights.w; ptr += vec3(m3[0].w, m3[1].w, m3[2].w) * weights.w; }
                 prev_pos = prot * bind_pos + ptr;
                 prev_nrm = prot * bind_nrm;
-                prev_tan = prot * (mat3(bind_shape) * tan.xyz);
+                prev_tan = prot * bind_tan;
                 if (any(isnan(prev_pos)) || any(isinf(prev_pos))) prev_pos = world_pos;
             }
             const uint pb = clSkinPrevBase() + dst * 5u;
@@ -442,19 +457,29 @@ void main()
         cl_skin_out[db+3u] = svPackNormal(world_nrm);
         cl_skin_out[db+4u] = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
 
-        // SKINNED BOUNDS (finite by the guard above)
-        atomicMin(s_box[0], clOrderEnc(world_pos.x));
-        atomicMin(s_box[1], clOrderEnc(world_pos.y));
-        atomicMin(s_box[2], clOrderEnc(world_pos.z));
-        atomicMax(s_box[3], clOrderEnc(world_pos.x));
-        atomicMax(s_box[4], clOrderEnc(world_pos.y));
-        atomicMax(s_box[5], clOrderEnc(world_pos.z));
+        w_pos_box = world_pos;
+        w_has_pos = true;
 
         // (an instance without an avatar row -- an unresolved skin, identity frame -- is not welded:
         // its weld key, the skin meta's avatar slot, could pair it with another space's vertices)
         wcand = (inst.flags & CLI1B_AVATAR) != 0u
              && weldCandidate(wbase, lid, skin_id, dst, bind_pos, index, weights, s_wcached != 0u, wc);
         if (wcand) wl = atomicAdd(s_wn, 1u);   // (shared: this lane's offset in the block)
+    }
+    // SKINNED BOUNDS: subgroup-reduced before one atomic per subgroup (32x fewer shared atomics).
+    if (subgroupAny(w_has_pos))
+    {
+        const vec3 sg_lo = subgroupMin(w_has_pos ? w_pos_box : vec3(3.4e38));
+        const vec3 sg_hi = subgroupMax(w_has_pos ? w_pos_box : vec3(-3.4e38));
+        if (subgroupElect())
+        {
+            atomicMin(s_box[0], clOrderEnc(sg_lo.x));
+            atomicMin(s_box[1], clOrderEnc(sg_lo.y));
+            atomicMin(s_box[2], clOrderEnc(sg_lo.z));
+            atomicMax(s_box[3], clOrderEnc(sg_hi.x));
+            atomicMax(s_box[4], clOrderEnc(sg_hi.y));
+            atomicMax(s_box[5], clOrderEnc(sg_hi.z));
+        }
     }
     barrier();
     if (lid == 0u)

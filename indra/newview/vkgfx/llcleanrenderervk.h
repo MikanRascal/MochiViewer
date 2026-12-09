@@ -2427,6 +2427,8 @@ private:
     bool      hasFlexiCasters() const;
     std::vector<uint16_t> mInstAttachSlot;               // 0 none, 1..kAvatarSlotCap = slot+1, kAvatarSlotCap+1 = unknown
     std::vector<uint8_t>  mInstFlexiFlag;                // 1 = live flexi caster row ((flags & 1) && (flags & 524288))
+    std::vector<uint32_t> mRiggedInstIds;                // compact list of live rigged rows ((flags & 1) && skin_id != ~0u)
+    std::vector<uint32_t> mRiggedInstPos;                // per-row index in mRiggedInstIds, or 0xFFFFFFFFu
     uint32_t  mAvAttachCount[kAvatarSlotCap + 1] = {};   // per-slot live rigid attachments (+ unknown bucket at end)
     uint32_t  mClassAttachCount = 0;
     uint32_t  mClassAttachRing[kClassRing] = {};

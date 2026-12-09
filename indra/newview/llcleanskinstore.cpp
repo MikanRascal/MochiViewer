@@ -19,6 +19,7 @@
 #include "llviewerobjectlist.h"
 #include "v3math.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 
@@ -35,9 +36,10 @@ LLHeadlessBody::HeadSet LLCleanSkinStore::headSet(LLVOAvatar* avatar)
     // skeleton is complete (mHead, and the attachment points that follow the bones and volumes).
     static std::mutex s_m;
     static LLHeadlessBody::HeadSet s_set;
-    static bool s_done = false;
+    static std::atomic<bool> s_done{false};
+    if (s_done.load(std::memory_order_acquire)) return s_set;
     std::lock_guard<std::mutex> lk(s_m);
-    if (s_done || !avatar || avatar->isDead() || avatar->mAttachmentPoints.empty()) return s_set;
+    if (s_done.load(std::memory_order_relaxed) || !avatar || avatar->isDead() || avatar->mAttachmentPoints.empty()) return s_set;
     LLJoint* head = avatar->getJoint(std::string_view("mHead"));
     if (!head || head->getJointNum() < 0) return s_set;
     S32 parent[LLHeadlessBody::kMaxJoints];
@@ -48,9 +50,9 @@ LLHeadlessBody::HeadSet LLCleanSkinStore::headSet(LLVOAvatar* avatar)
         parent[j] = up ? up->getJointNum() : -1;
     }
     s_set = LLHeadlessBody::buildHeadSet(parent, LLHeadlessBody::kMaxJoints, head->getJointNum());
-    s_done = s_set.valid();
-    if (s_done)
+    if (s_set.valid())
     {
+        s_done.store(true, std::memory_order_release);
         U32 n = 0;
         for (U32 w : s_set.bits)
             for (U32 b = w; b != 0u; b &= b - 1u) ++n;
@@ -692,18 +694,25 @@ void LLCleanSkinStore::refreshAllVK()
         mAvatarDirty.resize(MAX_AVATARS, 0);
     }
 
-    // Revalidate skin metadata (idempotent; retries partial async skin info). Entries
-    // still UNRESOLVED (joint_count 0: avatar not in the object list yet, or LL still
-    // streaming the skin) retry every frame; resolved ones only change if LL refills the
-    // skin asset or the avatar is re-created, so they re-verify on a rotating 1/32
-    // slice -- each populateSkinMeta is an object-list lookup + a bounded packed-payload check, which
-    // across a crowd's thousands of skins was a steady per-frame cost for no change.
+    // Revalidate skin metadata (idempotent; retries partial async skin info). Skip empty/flexi
+    // slots (!e.skin). Unresolved skins with populated joints resolve immediately; empty skins
+    // retry 1/8 frames. Resolved skins re-verify immediately if mJointNumsInitialized cleared,
+    // else on a rotating 1/256 slice.
     static U32 s_reval = 0;
     ++s_reval;
     for (U32 i = 0; i < mLiveCount; ++i)
     {
-        if (mSkinMetaCPU[i].joint_count == 0u || ((i + s_reval) & 31u) == 0u)
+        const Entry& e = mEntries[i];
+        if (!e.skin) continue;
+        if (mSkinMetaCPU[i].joint_count == 0u)
+        {
+            if (!e.skin->mJointNames.empty() || ((i + s_reval) & 7u) == 0u)
+                populateSkinMeta(i);
+        }
+        else if (!e.skin->mJointNumsInitialized || ((i + s_reval) & 255u) == 0u)
+        {
             populateSkinMeta(i);
+        }
     }
 
     // Refresh joint world matrices per unique alive avatar (once per avatar).

@@ -91,9 +91,6 @@ void main()
     const bool last = k + 1u >= dp.ctl.z;
     const uint dbg = dnDebug();
     const uint par = dnParity();
-    const DnGeom g = dnGeomCentre(m, par);
-    const uint specularOwner = dnSpecularOwner(m, par);
-    const vec4 cD = dnSrc(m, 0), cS = dnSrc(m, 1);
 
 #if defined(DN_COMBINED) && !defined(DN_AGE_NARROW)
 #define DN_SPLIT_CUR(q) dnCSplitLoad(q, par, PDN_C_HIST)
@@ -108,18 +105,26 @@ void main()
     const int spL = splitActive ? dnSplitLayer() : 0;
     const bool sunActive = dnSunOn();
 
-    if (g.z <= 0.0)
+    // Early sky exit before dnSurfGrad (4 loads), uDnGeom, uDnAge, dnSrc(0/1), and dnSpecularOwner.
     {
-        if (splitActive)
+        float cz; vec3 cn; float cr;
+        dnTapSurf(m, par, cz, cn, cr);
+        if (cz <= 0.0)
         {
-            dnDst(m, spL, dnExactSpecular() ? vec4(0.0) : vec4(1.0));
-            if (last) DN_SPLIT_FINAL(uvec4(0u));
+            if (splitActive)
+            {
+                dnDst(m, spL, dnExactSpecular() ? vec4(0.0) : vec4(1.0));
+                if (last) DN_SPLIT_FINAL(uvec4(0u));
+            }
+            dnDst(m, 0, vec4(0.0));   // (a = 0: no depth for the consumer's upsample)
+            dnDst(m, 1, vec4(0.0));
+            if (sunActive) dnDst(m, 2, vec4(1.0, 1.0, 1.0, last ? -1.0 : 0.0));
+            return;
         }
-        dnDst(m, 0, vec4(0.0));   // (a = 0: no depth for the consumer's upsample)
-        dnDst(m, 1, vec4(0.0));
-        if (sunActive) dnDst(m, 2, vec4(1.0, 1.0, 1.0, last ? -1.0 : 0.0));
-        return;
     }
+    const DnGeom g = dnGeomCentre(m, par);
+    const uint specularOwner = dnSpecularOwner(m, par);
+    const vec4 cD = dnSrc(m, 0), cS = dnSrc(m, 1);
 
     const int stepK = 1 << int(min(k, 7u));
     const bool rawV = dnRawView();
@@ -201,10 +206,11 @@ void main()
                     const ivec2 q = clamp(m + o, ivec2(0), D - 1);
                     if (o != ivec2(0))
                     {
-                        const DnGeom gq = dnGeom(q, par);
+                        float qz; vec3 qn; float qr;
+                        dnTapSurf(q, par, qz, qn, qr);
                         const float zp = dnSurfaceDepthAt(g, m, q);
                         if (dnShadowPlane() && !(zp > 0.0)) continue;
-                        if (gq.z <= 0.0 || abs(gq.z - zp) > max(0.04 * g.z, 0.02)) continue;
+                        if (qz <= 0.0 || abs(qz - zp) > max(0.04 * g.z, 0.02)) continue;
                         if (dnSunHistImg()) rpen = max(rpen, pdnUnpackSunHist(imageLoad(uDnSunHist, ivec3(q, DN_L(int(par))))).r);
                     }
                     const float l = dnLum3((o == ivec2(0)) ? sunC.rgb : dnSrc(q, 2).rgb);
@@ -252,7 +258,8 @@ void main()
         if (runMainLoop)
         {
             lcD = g.lenD; lcS = g.lenS;
-            exactC = dnExactMot(imageLoad(uDnMot, DN_MOT(m)).w);
+            const uint motW = imageLoad(uDnMot, DN_MOT(m)).w;
+            exactC = dnExactMot(motW);
             moverC = dnRadiance() && dnRecCd(g.rec) > 0u;
             baseD = max(dp.prm0.x, 1.0);
             baseS = max(mix(dp.prm1.w, dp.prm0.y, smoothstep(0.05, 0.6, g.rough)), 1.0);
@@ -271,7 +278,7 @@ void main()
                 if (!dnSpecularLobeGuard()) pS = mix(pS, min(pS, 8.0), yS);
                 if (k > 0u && max(yD, yS) >= 0.5) kStep = k + 1u;
             }
-            exC = dnMoverExact() && (imageLoad(uDnMot, DN_MOT(m)).w & PDN_MOT_EXACT_SET) != 0u;
+            exC = dnMoverExact() && (motW & PDN_MOT_EXACT_SET) != 0u;
         }
     }
 
@@ -319,13 +326,14 @@ void main()
                     }
                     continue;
                 }
-                const DnGeom gq = dnGeom(q, par);
-                if (gq.z <= 0.0) continue;
+                float qz; vec3 qn; float qrough;
+                dnTapSurf(q, par, qz, qn, qrough);
+                if (qz <= 0.0) continue;
                 const float predicted = dnSurfaceDepthAt(g, m, q);
                 if (dnShadowPlane() && !(predicted > 0.0)) continue;
                 const float dz = dnShadowPlane() ? predicted - g.z : dot(g.grad, vec2(off));
-                const float wz = exp(-abs(gq.z - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
-                const float nn = max(dot(g.n, gq.n), 0.0);
+                const float wz = exp(-abs(qz - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
+                const float nn = max(dot(g.n, qn), 0.0);
                 const float powBase = (runSplitLoop || (fuseMain && sameNormPow)) ? pow(nn, dp.prm1.y) : 0.0;
 
                 if (runSplitLoop)
@@ -353,15 +361,18 @@ void main()
                     const float nn2 = nn * nn;
                     const float nn4 = nn2 * nn2;
                     float wSun = h * wz * (nn4 * nn4);
-                    const vec4 vSun = dnSrc(q, 2);
-                    wSun *= exp(-abs(dnLum3(vSun.rgb) - sunLc) / sunSl);
-                    if (sunYoung && !sunMyoung)
-                        wSun *= clamp((dnAges(q, par).z / HT_REF_MS) / sunLenc, 1.0, 8.0);
-                    if (wSun > 1e-6)
+                    if (wSun > (sunYoung && !sunMyoung ? 1.25e-7 : 1e-6))
                     {
-                        sunSum += wSun * vSun.rgb;
-                        sunVsum += wSun * wSun * vSun.a;
-                        sunWsum += wSun;
+                        const vec4 vSun = dnSrc(q, 2);
+                        wSun *= exp(-abs(dnLum3(vSun.rgb) - sunLc) / sunSl);
+                        if (sunYoung && !sunMyoung)
+                            wSun *= clamp((dnAges(q, par).z / HT_REF_MS) / sunLenc, 1.0, 8.0);
+                        if (wSun > 1e-6)
+                        {
+                            sunSum += wSun * vSun.rgb;
+                            sunVsum += wSun * wSun * vSun.a;
+                            sunWsum += wSun;
+                        }
                     }
                 }
 
@@ -374,21 +385,31 @@ void main()
                         if (exC && (mq & PDN_MOT_EXACT_SET) == 0u) mainOk = false;
                         if (exactC && !dnExactMot(mq)) mainOk = false;
                     }
-                    if (mainOk)
+                    if (mainOk && h * wz > 1e-7)
                     {
-                        const float wnD = h * wz * (sameNormPow ? powBase : pow(nn, pD));
-                        const vec4 qD = diffOn ? dnSrc(q, 0) : vec4(0.0);
-                        float w0 = diffOn ? wnD * dnConf(gq.lenD)
-                                            * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD) : 0.0;
-                        w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(gq.lenD / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(gq.lenD);
-                        if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(gq.lenD) >= 1.0) nbD += w0; }
-                        if (specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner) && (!dnSpecularLobeGuard() || length(vec2(off)) <= pdnSpecRadius(g.rough, 0.0, g.z)))
+                        const float wnD = diffOn ? h * wz * (sameNormPow ? powBase : pow(nn, pD)) : 0.0;
+                        const bool doD = diffOn && wnD > (1e-6 / DN_HFIX_MAXW);
+                        const bool specGate = specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner)
+                                           && (!dnSpecularLobeGuard() || length(vec2(off)) <= pdnSpecRadius(g.rough, 0.0, g.z));
+                        const float wnS = specGate ? h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - qrough)) : 0.0;
+                        const bool doS = specGate && wnS > (1e-6 / DN_HFIX_MAXW);
+                        if (doD || doS)
                         {
-                            const vec4 qS = dnSrc(q, 1);
-                            float w1 = h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - gq.rough)) * dnConf(gq.lenS)
-                                     * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
-                            w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(gq.lenS / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(gq.lenS);
-                            if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                            const vec2 qAge = dnAges(q, par).xy / HT_REF_MS;
+                            if (doD)
+                            {
+                                const vec4 qD = dnSrc(q, 0);
+                                float w0 = wnD * dnConf(qAge.x) * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD);
+                                w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.x / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.x);
+                                if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(qAge.x) >= 1.0) nbD += w0; }
+                            }
+                            if (doS)
+                            {
+                                const vec4 qS = dnSrc(q, 1);
+                                float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
+                                w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.y / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.y);
+                                if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                            }
                         }
                     }
                 }
@@ -465,32 +486,52 @@ void main()
                         if (specOn) { sS += hs * cS.rgb; vS += hs * hs * cS.a; wS += hs; }
                         continue;
                     }
-                    const DnGeom gq = dnGeom(q, par);
-                    if (gq.z <= 0.0) continue;
-                    if (exC && (imageLoad(uDnMot, DN_MOT(q)).w & PDN_MOT_EXACT_SET) == 0u) continue;
-                    if (exactC && !dnExactMot(imageLoad(uDnMot, DN_MOT(q)).w)) continue;
+                    float qz; vec3 qn; float qrough;
+                    dnTapSurf(q, par, qz, qn, qrough);
+                    if (qz <= 0.0) continue;
+                    if (exC || exactC)
+                    {
+                        const uint mq = imageLoad(uDnMot, DN_MOT(q)).w;
+                        if (exC && (mq & PDN_MOT_EXACT_SET) == 0u) continue;
+                        if (exactC && !dnExactMot(mq)) continue;
+                    }
                     const float predicted = dnSurfaceDepthAt(g, m, q);
                     if (dnShadowPlane() && !(predicted > 0.0)) continue;
                     const float dz = dnShadowPlane() ? predicted - g.z : dot(g.grad, vec2(o));
-                    const float wz = exp(-abs(gq.z - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
-                    const float nn = max(dot(g.n, gq.n), 0.0);
+                    const float wz = exp(-abs(qz - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
+                    if (h * wz <= 1e-7) continue;
+                    const float nn = max(dot(g.n, qn), 0.0);
                     const float wnD = h * wz * pow(nn, pD);
-                    const vec4 qD = diffOn ? dnSrc(q, 0) : vec4(0.0);
-                    float w0 = diffOn ? wnD * dnConf(gq.lenD)
-                                        * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD) : 0.0;
-                    w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(gq.lenD / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(gq.lenD);
-                    if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(gq.lenD) >= 1.0) nbD += w0; }
-                    if (specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner) && (!dnSpecularLobeGuard() || length(vec2(o)) <= pdnSpecRadius(g.rough, 0.0, g.z)))
-                    {
-                        const vec4 qS = dnSrc(q, 1);
+                    const bool doD = diffOn && wnD > (1e-6 / DN_HFIX_MAXW);
+                    const bool specGate = specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner)
+                                       && (!dnSpecularLobeGuard() || length(vec2(o)) <= pdnSpecRadius(g.rough, 0.0, g.z));
 #ifdef DN_AGE_NARROW
-                        float w1 = wnD * dnConf(gq.lenS) * exp(-lsS * abs(qS.r - cS.r) / phiS);
+                    const float wnS = specGate ? wnD : 0.0;
 #else
-                        float w1 = h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - gq.rough)) * dnConf(gq.lenS)
-                                 * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
+                    const float wnS = specGate ? h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - qrough)) : 0.0;
 #endif
-                        w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(gq.lenS / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(gq.lenS);
-                        if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                    const bool doS = specGate && wnS > (1e-6 / DN_HFIX_MAXW);
+                    if (doD || doS)
+                    {
+                        const vec2 qAge = dnAges(q, par).xy / HT_REF_MS;
+                        if (doD)
+                        {
+                            const vec4 qD = dnSrc(q, 0);
+                            float w0 = wnD * dnConf(qAge.x) * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD);
+                            w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.x / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.x);
+                            if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(qAge.x) >= 1.0) nbD += w0; }
+                        }
+                        if (doS)
+                        {
+                            const vec4 qS = dnSrc(q, 1);
+#ifdef DN_AGE_NARROW
+                            float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(qS.r - cS.r) / phiS);
+#else
+                            float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
+#endif
+                            w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.y / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.y);
+                            if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                        }
                     }
                 }
         }

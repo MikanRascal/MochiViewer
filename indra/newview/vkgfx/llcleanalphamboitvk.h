@@ -86,7 +86,8 @@ public:
     // kNearFnFormat is the fp32 fallback.
     static constexpr VkFormat kNearFnFormat  = VK_FORMAT_R32_SFLOAT;
     static constexpr VkFormat kHalfCutFormat = VK_FORMAT_R32_SFLOAT;
-    static constexpr uint32_t kTargets = 8;   // (the cutoff depth apart)
+    static constexpr uint32_t kSlots = 2;     // slot 0: pre-water / merged; slot 1: post-water (dual-slot overlap)
+    static constexpr uint32_t kShadeTargets = 3; // [0] colour sum, [1] glow sum, [2] revealage (shared sequentially)
 
     LLCleanAlphaMBOITVK() = default;
     ~LLCleanAlphaMBOITVK() = default;   // destroy() is explicit
@@ -134,25 +135,39 @@ public:
     uint64_t targetBytes() const;
     uint32_t mode() const { return mMode; }
     bool half() const { return mHalf; }
+    bool hasDualSlot() const { return mDualSlot; }
+    void selectSlot(uint32_t slot) { mCurSlot = (slot == 1u && mDualSlot) ? 1u : 0u; }
     void freeTargets();
     void destroy(VkDevice dev);
 
 private:
+    struct SideTargets
+    {
+        GpuImage        momA;
+        GpuImage        momB;
+        GpuImage        nearImg;
+        GpuImage        nearFn;
+        GpuImage        halfCut;
+        GpuImage        depth;
+        GpuBuffer       tiles;                // 16B VkDrawIndirectCommand + packed active tile coords
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        VkDescriptorSet scanSet = VK_NULL_HANDLE;
+        bool            fresh = true;
+    };
+
     void destroyPipelines(VkDevice dev);
     void destroyStage(VkDevice dev);
+    void freeSlotTargets(SideTargets& s);
     void writeSet();
 
     VkDeviceContext*      mCtx = nullptr;
     VkDescriptorSetLayout mDsl = VK_NULL_HANDLE;   // 0-4,6-8 targets (sampled), 5 params, 9 active-tile SSBO
     VkDescPool            mPool;
-    VkDescriptorSet       mDset = VK_NULL_HANDLE;
     VkPipelineLayout      mLayout = VK_NULL_HANDLE;     // {draw0, draw1, mDsl}
     VkDescriptorSetLayout mScanDsl = VK_NULL_HANDLE;    // 0 uMbMomB (sampled), 1 active-tile SSBO/indirect
     VkDescPool            mScanPool;
-    VkDescriptorSet       mScanSet = VK_NULL_HANDLE;
     VkPipelineLayout      mScanLayout = VK_NULL_HANDLE;
     GpuBuffer             mParams;
-    GpuBuffer             mTiles;                       // 16B VkDrawIndirectCommand + packed active tile coords
 
     VkPipeline mLive[P_COUNT] = {};
     VkPipeline mStage[P_COUNT] = {};      // written by the background jobs; installed when the round is done
@@ -166,12 +181,13 @@ private:
     VkFormat   mBuiltFormats[4] = {};
     double     mRetryBuildAt = 0.0;
 
-    // [0] moments A, [1] moments B, [2] colour sum, [3] glow sum, [4] revealage, [5] the nearest layer (moment
-    // resolution), [6] precomputed near fraction Fn (render resolution, written by P_CUTOFF), [7] precomputed
-    // half-res cutoff depth (moment resolution when mHalf, 1x1 placeholder otherwise); mDepth the cutoff depth.
-    GpuImage   mTarget[kTargets];
-    GpuImage   mMomDepth;
-    GpuImage   mDepth;
+    // Shared sequential shade targets ([0] colour sum, [1] glow sum, [2] revealage) and per-frame
+    // conservative opaque depth bound (mMomDepth). Per-side moments/cutoff live in mSide[0..1].
+    GpuImage    mShade[kShadeTargets];
+    GpuImage    mMomDepth;
+    SideTargets mSide[kSlots];
+    uint32_t    mCurSlot = 0;
+    bool        mDualSlot = false;
     VkFormat   mDepthFormat = VK_FORMAT_UNDEFINED;
     VkFormat   mNearFnFormat = kNearFnFormat;
     uint32_t   mMode = 0, mW = 0, mH = 0, mMw = 0, mMh = 0, mTilesX = 0, mTilesY = 0;
@@ -179,7 +195,7 @@ private:
     VkImageLayout readLayout() const  { return mUseGeneral ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
     bool       mHalf = false;
     bool       mUseGeneral = false; // NVIDIA: stay in GENERAL to avoid per-chain ROP fast-clear reset / 4K decompress
-    bool       mFresh = true;     // new targets: unused placeholders need initial layout transition
+    bool       mShadeFresh = true;  // newly allocated mShade targets need initial layout transition
     double     mRetryAt = 0.0;
 };
 

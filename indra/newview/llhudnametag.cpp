@@ -890,12 +890,21 @@ void LLHUDNameTag::collectLines(std::vector<LLHUDTextSegment>& segments, size_t 
 
 void LLHUDNameTag::updateSize()
 {
+    const S32 max_lines = getMaxLines();
+    if (mSizeValid && mSizedTextGen == mTextGen && mSizedLOD == mLOD && mSizedMaxLines == max_lines)
+    {
+        return;
+    }
+    mSizeValid = true;
+    mSizedTextGen = mTextGen;
+    mSizedLOD = mLOD;
+    mSizedMaxLines = max_lines;
+
     // #703 (decision 20): the name lines (every one: the status, group title, name and user
     // name), then the chat lines under a 1 dp line, then the typing dots; the coverage LOD trims
     // only the chat.
     collectLines(mTextSegments, 0, mNameLines);
 
-    S32 max_lines = getMaxLines();
     size_t start_segment = 0;
     if (max_lines >= 0)
     {
@@ -953,9 +962,7 @@ void LLHUDNameTag::updateAll()
     for (text_it = sTextObjects.begin(); text_it != sTextObjects.end(); ++text_it)
     {
         LLHUDNameTag* textp = (*text_it);
-        textp->setLOD(0);
         textp->mTargetPositionOffset.clearVec();
-        textp->updateSize();
         textp->updateVisibility();
     }
 
@@ -1233,6 +1240,7 @@ void LLHUDNameTag::reshape()
         {
             segment.clearFontWidthMap();
         }
+        ++textp->mTextGen;
     }
 }
 

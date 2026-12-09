@@ -2470,7 +2470,8 @@ void deferPdnFetch(vec3 P, out vec3 d, out vec3 s)
         if (az > 0.0)
         {
             const float cn = max(dot(shadeNormal, pdnUnpackN(deferPdnGuideY(tp[k], dims, par))), 0.0);
-            nw = max(pow(cn, 8.0), 1e-3);
+            const float cn2 = cn * cn, cn4 = cn2 * cn2;
+            nw = max(cn4 * cn4, 1e-3);
         }
         nwf[k] = nw;
         inf[k] = (td[k].a < 0.0 ? 0.05 : 1.0) * nw;
@@ -2871,7 +2872,8 @@ vec3 deferPdnSunFetch(vec3 P, vec3 N, vec3 Ng)
         if (!stale && t[k].a > 0.0)
         {
             const float cn = max(dot(N, pdnUnpackN(deferPdnGuideY(tp, dims, par))), 0.0);
-            nw[k] = max(pow(cn, 8.0), 1e-3);
+            const float cn2 = cn * cn, cn4 = cn2 * cn2;
+            nw[k] = max(cn4 * cn4, 1e-3);
         }
     }
     const vec4 w = upsampleWeights4(bw, e, nw);
@@ -4675,7 +4677,8 @@ vec3 deferGiFetchLag(vec3 P, vec3 N, out bool ok, out float skyVis)
                 if (nrm && az > 0.0)
                 {
                     cn = clamp(abs(dot(N, pdnUnpackN(deferGiGuideY(q, gpar)))), 0.0, 1.0);
-                    inf[k] *= max(pow(cn, 8.0), 1e-3);
+                    const float cn2 = cn * cn, cn4 = cn2 * cn2;
+                    inf[k] *= max(cn4 * cn4, 1e-3);
                     // (GI_LAG_REVEAL) a tap facing over 60 degrees away is another surface, not a weight: the
                     // occluder's silhouette within 3 % of a revealed neck / shoulder / hair behind it (the soft
                     // weight alone normalised back to the occluder's GI when all four taps lay on it)
@@ -6815,9 +6818,16 @@ ivec2 giTexelAt(uint t, ivec2 D, out uint view)
 // push (VKRtReflPush, LLCleanRendererVK::recordGI): rtr.x the ray length (m), rtr.y the RT hit
 // options (rtrOpts: the hit's projector shadow-ray budget, the light grid), rtr.w the sampler
 // anisotropy; rtr2.xy the GI extent, z the frame index, w the GI denoiser's GEOM parity.
-float giViewZ(ivec2 q)
+float giViewZ(ivec2 q, uint par)
 {
     q = clamp(q, ivec2(0), ivec2(int(g_draw_push.width), int(g_draw_push.height)) - 1);
+#ifdef DNC_SURF_BOUND
+    if (dncGi())
+    {
+        const float x = uintBitsToFloat(dncSurf(q, par).x);
+        return x != 0.0 ? abs(x) : -1.0;
+    }
+#endif
     const float d = defTexel(uDepthG, q).r;
     if (!(d > 0.0)) return -1.0;
     const vec2 ndc = (vec2(q) + 0.5) / vec2(float(g_draw_push.width), float(g_draw_push.height)) * 2.0 - 1.0;
@@ -6828,9 +6838,9 @@ float giViewZ(ivec2 q)
     const vec4 zDen = vec4(M[0].w, M[1].w, M[2].w, M[3].w);
     return dot(pc.u_cam_time.xyz - linfo.cam_pos.xyz, F) + dot(zNum, v) / dot(zDen, v);
 }
-float giGrad(ivec2 rp, ivec2 o, float vz)
+float giGrad(ivec2 rp, ivec2 o, float vz, uint par)
 {
-    const float zp = giViewZ(rp + o), zn = giViewZ(rp - o);
+    const float zp = giViewZ(rp + o, par), zn = giViewZ(rp - o, par);
     const float a = zp > 0.0 ? zp - vz : 1e30, b = zn > 0.0 ? vz - zn : 1e30;
     const float g = abs(a) <= abs(b) ? a : b;
     return abs(g) < 1e29 ? clamp(g, -0.5 * vz, 0.5 * vz) : 0.0;
@@ -8266,6 +8276,9 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
     // RenderVKGILightChangeHistory frames), the reservoir stores at most GI_CELL_MCAP confidence (next
     // frame's fresh samples take over at once, not at 1 / Msum)
     if (cellChg) chgShare = 1.0;
+    bool cellRead = false;
+    bool cellHasE = false;
+    vec3 cellE = vec3(0.0);
     if ((gf & GI_F_RES) != 0u)
     {
         if (src != 0u && !visOk)
@@ -8319,8 +8332,12 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
             const float sumW = subgroupAdd(wTap);
             const float m2 = otherCnt > 0.0 ? (sumW - wTap) / otherCnt : mGeo;
             float lc = 0.0;
-            vec3 Ec;
-            if (slot != 0xFFFFFFFFu && !ins && giCacheRead(slot, Ec)) lc = giLum(Ec);
+            if (slot != 0xFFFFFFFFu && !ins)
+            {
+                cellRead = true;
+                cellHasE = giCacheRead(slot, cellE);
+                if (cellHasE) lc = giLum(cellE);
+            }
             // (REUSE's TAIL run, push rtr.z: its lanes are listed texels from anywhere on screen -- no local block;
             //  the cell alone, where there is one)
             bool local = cnt >= 4.0;
@@ -8505,8 +8522,8 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
         {
             if (dbg == GI_DBG_CACHE)
             {
-                vec3 E;
-                cacheDbg = giCacheRead(slot, E) ? E : vec3(1.0, 1.0, 0.0);
+                if (!cellRead) { cellRead = true; cellHasE = giCacheRead(slot, cellE); }
+                cacheDbg = cellHasE ? cellE : vec3(1.0, 1.0, 0.0);
             }
             // (the FRESH estimate, above: the prior below never feeds back into the cell)
             if (freshOk) giCacheAddWave(slot, Sf, d);
@@ -8525,11 +8542,11 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
             if (nCap > 0.0 && (gf & GI_F_RES) != 0u && (gf & GI_F_TEMPORAL) != 0u && src == 0u && Msum <= 1.0
                 && visRej == 0u && !giRcvMover(P))
             {
-                vec3 E;
-                if (giCacheRead(slot, E))
+                if (!cellRead) { cellRead = true; cellHasE = giCacheRead(slot, cellE); }
+                if (cellHasE)
                 {
                     const float n = min(uintBitsToFloat(gi_data[3u * giCacheSlots() + slot].x) / HT_REF_MS, nCap);
-                    GIR_PREC const vec3 pr = (S + n * E) / (1.0 + n);
+                    GIR_PREC const vec3 pr = (S + n * cellE) / (1.0 + n);
                     l0.rgb = pr;
                 }
             }
@@ -8542,14 +8559,14 @@ void giReuseFinish(ivec2 m, ivec2 D, int par, vec3 P, vec3 N, vec3 d, float vz, 
             else if ((gi.xcfg.x & GIX_MOTION_PRIOR) != 0u && (gf & GI_F_RES) != 0u && (gf & GI_F_TEMPORAL) != 0u
                      && (keptT == 0u || Msum < GI_MOTION_M) && !cellChg && !giRcvMover(P))
             {
-                vec3 E;
-                if (giCacheRead(slot, E))
+                if (!cellRead) { cellRead = true; cellHasE = giCacheRead(slot, cellE); }
+                if (cellHasE)
                 {
                     const float cellN = uintBitsToFloat(gi_data[3u * giCacheSlots() + slot].x) / HT_REF_MS;
                     const float fade = keptT == 0u ? 1.0 : clamp(1.0 - Msum / GI_MOTION_M, 0.0, 1.0);
                     const float n = min(cellN, gi.prm7.x) * fade;
                     const float ms = max(Msum, 1.0);
-                    if (n > 0.0) l0.rgb = (S * ms + n * E) / (ms + n);
+                    if (n > 0.0) l0.rgb = (S * ms + n * cellE) / (ms + n);
                 }
             }
         }
@@ -8903,7 +8920,7 @@ void DEFER_MAIN()
     const vec3 d = uintBitsToFloat(q0.xyz);
     // the guides' depth gradient (also the spatial taps' plane)
     const int stp = max(int(r.x + 0.5), 1);
-    const vec2 grad = vec2(giGrad(rp, ivec2(stp, 0), vz), giGrad(rp, ivec2(0, stp), vz));
+    const vec2 grad = vec2(giGrad(rp, ivec2(stp, 0), vz, uint(par)), giGrad(rp, ivec2(0, stp), vz, uint(par)));
     // ---- (GI-2 / GI-3) RESERVOIR REUSE PICK (ray-free; visibility rays queued onto VQR_GI) ----
     const uint gf = gi.cfg.x;
     bool noInfo = !traced && (gf & GI_F_RES) == 0u;   // (an untraced texel without reservoirs)
@@ -8918,6 +8935,7 @@ void DEFER_MAIN()
     bool visOk = true;
     bool visSkip = false;
     bool needVis = false;
+    GiSample yr = GiSample(P, N, vec3(0.0), 0.0, 1.0);
     if ((gf & GI_F_RES) != 0u)
     {
         const bool hit = traced && (q0.w & GI_REC_HIT) != 0u;
@@ -8930,7 +8948,7 @@ void DEFER_MAIN()
         wAll = wsum;
         if ((gf & GI_F_LIGHT_CHG) != 0u && hit && wsum > 0.0 && (giChgTagAt(m, D) & 8u) != 0u)
             wChg = wsum;
-        GiSample yr = GiSample(P, N, freshL, 0.0, 1.0);
+        yr.L = freshL;
         giReusePick(m, D, par, frame, rp, P, N, grad, wsum, Msum, wAll, wChg, keptT, keptS, reuseTried, yr, py, src, yChg,
                     yq);
         W = (py > 0.0 && wsum > 0.0) ? wsum / (py * Msum) : 0.0;
@@ -8947,7 +8965,7 @@ void DEFER_MAIN()
         const float pa = rtrPixelAngle(g_frag_xy) * r.x;
         const float lift = 0.5 * camd * pa / max(abs(dot(Ng, V)), 0.25);
         const vec3 o = rtReceiverOrigin(P, Ng, camd, lift);
-        const GiSample y = giResPick(ivec2(int(yq & 0xFFFFu), int(yq >> 16u)), D, uint(par) ^ 1u, P);
+        const GiSample y = yr;
         const vec3 v = y.xs - o;
         const float dl = length(v);
         const vec3 dv = v / max(dl, 1e-6);

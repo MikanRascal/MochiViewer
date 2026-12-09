@@ -357,6 +357,7 @@ void fetchPrevJoint(uint sid, int j, out mat3 rot, out vec3 trans)
 
 vec3 prevSkin(uint sid, vec3 bind_pos, vec4 index, vec4 weights, out mat3 previousRot)
 {
+#ifdef PRESKIN_COR
     mat3 r1, r2, r3, r4;
     vec3 t1, t2, t3, t4;
     fetchPrevJoint(sid, int(index.x), r1, t1);
@@ -365,8 +366,16 @@ vec3 prevSkin(uint sid, vec3 bind_pos, vec4 index, vec4 weights, out mat3 previo
     fetchPrevJoint(sid, int(index.w), r4, t4);
     mat3 rot   = r1*weights.x + r2*weights.y + r3*weights.z + r4*weights.w;
     vec3 trans = t1*weights.x + t2*weights.y + t3*weights.z + t4*weights.w;
-#ifdef PRESKIN_COR
     if (g_cor_v) corBlend(true, index, weights, g_cor_c, r1, r2, r3, r4, t1, t2, t3, t4, rot, trans);
+#else
+    mat3 rj;
+    vec3 tj;
+    fetchPrevJoint(sid, int(index.x), rj, tj);
+    mat3 rot   = rj * weights.x;
+    vec3 trans = tj * weights.x;
+    if (weights.y > 0.0) { fetchPrevJoint(sid, int(index.y), rj, tj); rot += rj * weights.y; trans += tj * weights.y; }
+    if (weights.z > 0.0) { fetchPrevJoint(sid, int(index.z), rj, tj); rot += rj * weights.z; trans += tj * weights.z; }
+    if (weights.w > 0.0) { fetchPrevJoint(sid, int(index.w), rj, tj); rot += rj * weights.w; trans += tj * weights.w; }
 #endif
     previousRot = rot;
     return rot * bind_pos + trans;
@@ -554,9 +563,10 @@ void main()
         if (any(isnan(world_pos)) || any(isinf(world_pos)))
             world_pos = (any(isnan(trans)) || any(isinf(trans))) ? vec3(0.0) : trans;
 
-        // Pack eye-relative world normal/tangent once; reused by hist_pos, prev_v (miss), and !to_local dst_v.
-        const uint w_nrm_u = receiverPackSkinnedNormal(world_nrm);
-        const uint w_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w);
+        // Pack eye-relative world normal/tangent only when needed (!to_local or u_prev >= 2).
+        const bool need_w_pack = !to_local || pc.u_prev >= 2u;
+        const uint w_nrm_u = need_w_pack ? receiverPackSkinnedNormal(world_nrm) : 0u;
+        const uint w_tan_u = need_w_pack ? (tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w)) : SV_NO_TANGENT;
 
         if (pc.u_prev != 0u)
         {

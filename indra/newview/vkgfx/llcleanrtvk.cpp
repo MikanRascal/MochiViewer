@@ -541,7 +541,7 @@ bool LLCleanRTVK::tlasValid() const
 {
     // Built THIS frame (recordBuild resets it on entry and ran in this frame slot) and
     // this slot's consumer set was written with it.
-    return mTlasBuilt && mSlotIdx == mR.mFrameSlot % 3u && !mSetKeyRT[mSlotIdx].empty();
+    return mTlasBuilt && mSlotIdx == mR.mFrameSlot % 3u && mSetRTValid[mSlotIdx];
 }
 
 VkDescriptorSet LLCleanRTVK::consumerSet() const
@@ -575,6 +575,7 @@ void LLCleanRTVK::shutdown()
     mIsRigInst.clear(); mRigIds.clear(); mPendInstRuns.clear(); mRigSetFull = true; mRigHealCursor = 0;
     mRigRowSig.clear(); mRigCands.clear(); mRigPlanValid = false; mRigGeomValid = false;
     if (mTlas) { rt.vkDestroyAccelerationStructureKHR(dev, mTlas, nullptr); mTlas = VK_NULL_HANDLE; }
+    for (int i = 0; i < 3; ++i) { mSetCompValid[i] = false; mSetRTValid[i] = false; mTexOpaqueSlotSerial[i] = 0; }
     if (mDummyBlas) { rt.vkDestroyAccelerationStructureKHR(dev, mDummyBlas, nullptr); mDummyBlas = VK_NULL_HANDLE; }
     mDummyMem = Alloc{}; mDummyAddr = 0; mDummyBuiltFrame = 0; mTlasHasBuild = false;
     for (Chunk& c : mChunks) if (c.buf.buffer) mCtx->destroyBuffer(c.buf);
@@ -1238,6 +1239,7 @@ void LLCleanRTVK::releaseAll()
     retireBuf(mTerrEntry); retireBuf(mTerrPos);
     for (auto& c : mCompact) c.clear();   // their serials no longer match anything
     if (mTlas) { mPend.as.push_back(mTlas); mTlas = VK_NULL_HANDLE; }
+    for (int i = 0; i < 3; ++i) { mSetCompValid[i] = false; mSetRTValid[i] = false; mTexOpaqueSlotSerial[i] = 0; }
     retireBuf(mTlasBuf);
     mTlasCap = 0; mTlasScratch = 0;
     mTlasHasBuild = false;
@@ -1425,15 +1427,21 @@ void LLCleanRTVK::texOpaqueUpdate()
             }
         }
         mTexOpaqueCount = n;
+        ++mTexOpaqueCpuVer;
     }
     GpuBuffer& b = mTexOpaque[mSlotIdx];
     mTexOpaqueOn = ensureBuf(b, (VkDeviceSize)words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) && b.mapped;
     if (mTexOpaqueOn)
     {
-        std::memcpy(b.mapped, mTexOpaqueCpu.data(), (size_t)words * 4);
-        // (ensureBuf rounds up: words past the table read as "not opaque")
-        if (b.size > (VkDeviceSize)words * 4)
-            std::memset(static_cast<uint8_t*>(b.mapped) + (size_t)words * 4, 0, (size_t)(b.size - (VkDeviceSize)words * 4));
+        if (mTexOpaqueSlotVer[mSlotIdx] != mTexOpaqueCpuVer || mTexOpaqueSlotSerial[mSlotIdx] != b.serial)
+        {
+            std::memcpy(b.mapped, mTexOpaqueCpu.data(), (size_t)words * 4);
+            // (ensureBuf rounds up: words past the table read as "not opaque")
+            if (b.size > (VkDeviceSize)words * 4)
+                std::memset(static_cast<uint8_t*>(b.mapped) + (size_t)words * 4, 0, (size_t)(b.size - (VkDeviceSize)words * 4));
+            mTexOpaqueSlotVer[mSlotIdx] = mTexOpaqueCpuVer;
+            mTexOpaqueSlotSerial[mSlotIdx] = b.serial;
+        }
     }
     else
     {
@@ -1447,33 +1455,39 @@ void LLCleanRTVK::updateSets(uint32_t s)
 {
     VkDevice dev = mCtx->device();
     auto B = [&](const GpuBuffer& b) { return b.buffer ? b.buffer : mDummy.buffer; };
+    auto S = [&](const GpuBuffer& b) { return b.buffer ? b.serial : mDummy.serial; };
     const GpuBuffer& joints = mR.jointTable();
     // ---- compute set ----
     // OMM tables (15 / 16): the 256 B zeroed dummy when micromaps are off = "none".
+    const VkBuffer clOv = (mClusterRT && mClusterRT->overrideBuffer()) ? mClusterRT->overrideBuffer() : VK_NULL_HANDLE;
+    const VkBuffer clRig = (mClusterRT && mClusterRT->tlasRigBuffer()) ? mClusterRT->tlasRigBuffer() : VK_NULL_HANDLE;
     VkBuffer cb[kCompBindings] = {B(mR.mInstanceSSBO), B(mR.mSlotSSBO), B(mR.mLodGroupSSBO), B(joints), B(mR.mAvVisSSBO),
                        B(mSlotAddr), B(mUsedBits), B(mTlasInst), B(mRtGeom), B(mRigEntry), B(mRigValid),
                        B(mR.mCand), B(mR.mCandMeta), B(mR.mSkinVbo), B(mRigPos),
                        mOmmTablesOn ? B(mOmmInst) : mDummy.buffer, mOmmTablesOn ? B(mOmmAddr) : mDummy.buffer,
                        B(mR.mVbo), B(mTerrEntry), B(mTerrPos),   // 17-19: smooth terrain morph copy
                        B(mR.mSkinMetaSSBO), B(mR.mRigCache),     // 20-21: avatar-local rigged BLAS (#632)
-                       // 22: TODO(2b) cluster RT override rows (#748; the zeroed dummy = none)
-                       (mClusterRT && mClusterRT->overrideBuffer()) ? mClusterRT->overrideBuffer() : mDummy.buffer,
-                       // 23: the cluster-switched rigged groups of pass B (#747 / #748; dummy = none)
-                       (mClusterRT && mClusterRT->tlasRigBuffer()) ? mClusterRT->tlasRigBuffer() : mDummy.buffer,
-                       // 24: per-geometry vertex counts (#874 read guard)
-                       B(mRtGeomVc),
-                       // 25 / 26: #1007 rigged pose motion (mode 5): joint snapshot, this slot's readback
-                       B(mPoseSnap), B(mPoseRb[s]),
-                       // 27 / 28: #1032 known-opaque alpha-mask: materials, alpha-less texture slots
-                       // (the zeroed dummy = no slot known opaque)
+                       clOv ? clOv : mDummy.buffer,              // 22: cluster RT override rows (#748; dummy = none)
+                       clRig ? clRig : mDummy.buffer,            // 23: cluster-switched rigged groups (#747 / #748)
+                       B(mRtGeomVc),                             // 24: per-geometry vertex counts (#874 read guard)
+                       B(mPoseSnap), B(mPoseRb[s]),              // 25 / 26: #1007 rigged pose motion
                        B(mR.mMaterialSSBO), mTexOpaqueOn ? B(mTexOpaque[s]) : mDummy.buffer};
-    // REWRITTEN EVERY FRAME (this slot's fence was waited; ~21 writes). Never skip on a
-    // "same handles" key: a destroyed + recreated buffer can come back with the SAME
-    // VkBuffer value, and a skipped rewrite then leaves the descriptor on freed memory --
-    // the rig copy read the grown pre-skin output's OLD allocation (DEVICE_LOST,
-    // READ_INVALID, mapped by the fault registry to a freed ensureRiggedBuffers buffer).
-    std::vector<uint64_t> key;
-    for (VkBuffer b : cb) key.push_back((uint64_t)(uintptr_t)b);
+    // Keyed on GpuBuffer::serial (monotonic, never reused on recreate; vk_device.h).
+    // ClusterRT raw VkBuffer bindings force an update while active since they lack a serial.
+    uint64_t key[kCompBindings] = {
+        S(mR.mInstanceSSBO), S(mR.mSlotSSBO), S(mR.mLodGroupSSBO), S(joints), S(mR.mAvVisSSBO),
+        S(mSlotAddr), S(mUsedBits), S(mTlasInst), S(mRtGeom), S(mRigEntry), S(mRigValid),
+        S(mR.mCand), S(mR.mCandMeta), S(mR.mSkinVbo), S(mRigPos),
+        mOmmTablesOn ? S(mOmmInst) : mDummy.serial, mOmmTablesOn ? S(mOmmAddr) : mDummy.serial,
+        S(mR.mVbo), S(mTerrEntry), S(mTerrPos),
+        S(mR.mSkinMetaSSBO), S(mR.mRigCache),
+        clOv ? (uint64_t)(uintptr_t)clOv : mDummy.serial,
+        clRig ? (uint64_t)(uintptr_t)clRig : mDummy.serial,
+        S(mRtGeomVc), S(mPoseSnap), S(mPoseRb[s]),
+        S(mR.mMaterialSSBO), mTexOpaqueOn ? S(mTexOpaque[s]) : mDummy.serial
+    };
+    const bool forceComp = (clOv != VK_NULL_HANDLE) || (clRig != VK_NULL_HANDLE);
+    if (forceComp || !mSetCompValid[s] || std::memcmp(mSetKeyComp[s], key, sizeof(key)) != 0)
     {
         VkDescriptorBufferInfo bi[kCompBindings];
         VkWriteDescriptorSet w[kCompBindings];
@@ -1485,123 +1499,137 @@ void LLCleanRTVK::updateSets(uint32_t s)
             w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i];
         }
         vkUpdateDescriptorSets(dev, kCompBindings, w, 0, nullptr);
-        mSetKeyComp[s] = key;
+        std::memcpy(mSetKeyComp[s], key, sizeof(key));
+        mSetCompValid[s] = true;
     }
     // ---- RT consumer set ----
     VkBuffer rb[6] = {B(mR.mInstanceSSBO), B(mR.mMaterialSSBO), B(mRtGeom), B(mR.mVbo), B(mR.mIbo), B(mRigPos)};
     VkImageView depthView = mR.mPrevDepth.view;
-    std::vector<uint64_t> rkey;
-    rkey.push_back((uint64_t)(uintptr_t)mTlas);
-    for (VkBuffer b : rb) rkey.push_back((uint64_t)(uintptr_t)b);
-    rkey.push_back((uint64_t)(uintptr_t)depthView);
-    rkey.push_back(mR.mTargetGen);   // the depth view's handle can be reused (see mTargetGen)
-    // Every frame (see the compute set). TLAS + SSBOs whenever the TLAS exists (the
-    // lit FS's projector shadow rays depend on "tlasValid() => this slot's set holds
-    // this frame's TLAS + buffers"); the raster-depth sampler (debug views only) only
-    // when it exists -- the layout is PARTIALLY_BOUND.
-    mSetKeyRT[s].clear();
     // TODO(2b) #748: a partitioned-TLAS session binds the PTLAS (by address) at binding 0; none
     // sized yet = the set is not written (tlasValid() false: the consumers fall back).
     const bool ptlas = mClusterRT && mClusterRT->ptlasLayout();
     const VkDeviceAddress ptlas_addr = ptlas ? mClusterRT->ptlasAddress() : 0;
-    if (ptlas) rkey.push_back(ptlas_addr);
     if (mTlas && (!ptlas || ptlas_addr))
     {
-        VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
-        wa.accelerationStructureCount = 1; wa.pAccelerationStructures = &mTlas;
-        VkDescriptorBufferInfo bi[15];
-        VkDescriptorImageInfo ii{mR.mDepthSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[18];
-        for (uint32_t i = 0; i < 18; ++i)
-        {
-            w[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w[i].dstSet = mSetRT[s]; w[i].descriptorCount = 1;
-        }
-        w[0].dstBinding = 0;
-        w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; w[0].pNext = &wa;
-#ifdef VK_NV_partitioned_acceleration_structure
-        VkWriteDescriptorSetPartitionedAccelerationStructureNV wp{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV};
-        if (ptlas)
-        {
-            wp.accelerationStructureCount = 1; wp.pAccelerationStructures = &ptlas_addr;
-            w[0].descriptorType = VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV; w[0].pNext = &wp;
-        }
-#endif
-        for (uint32_t i = 0; i < 6; ++i)
-        {
-            bi[i] = {rb[i], 0, VK_WHOLE_SIZE};
-            w[1 + i].dstBinding = 1 + i;
-            w[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[1 + i].pBufferInfo = &bi[i];
-        }
-        uint32_t nw = 7;
-        // Rig entries: grouped rigged hits map (custom, geometry) -> instance id.
-        bi[7] = {B(mRigEntry), 0, VK_WHOLE_SIZE};
-        w[nw].dstBinding = 9;
-        w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[7];
-        ++nw;
-        if (mDbgStats.buffer)
-        {
-            bi[6] = {mDbgStats.buffer, 0, VK_WHOLE_SIZE};
-            w[nw].dstBinding = 8;
-            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[6];
-            ++nw;
-        }
+        // #874 READ GUARD: always harvest + re-arm this slot's guard buffer after its fence wait,
+        // even when descriptor handles/serials match and vkUpdateDescriptorSets is skipped.
+        guardPrepare(s);
+        const VkBuffer clPool = (mClusterRT && mClusterRT->poolBuffer()) ? mClusterRT->poolBuffer() : VK_NULL_HANDLE;
+        const VkBuffer clHit  = (mClusterRT && mClusterRT->hitCutBuffer()) ? mClusterRT->hitCutBuffer() : VK_NULL_HANDLE;
+        const VkBuffer clR    = (mClusterRT && mClusterRT->rigBuffer()) ? mClusterRT->rigBuffer() : VK_NULL_HANDLE;
+        const VkBuffer clSk   = (mClusterRT && mClusterRT->rigSkinBuffer()) ? mClusterRT->rigSkinBuffer() : VK_NULL_HANDLE;
         const bool depth_ok = depthView && mR.mDepthSampler;
-        if (depth_ok)
+        uint64_t rkey[kRtKeyLen] = {
+            mTlasSerial,
+            ptlas ? (ptlas_addr | 1ull) : 0ull,
+            S(mR.mInstanceSSBO), S(mR.mMaterialSSBO), S(mRtGeom), S(mR.mVbo), S(mR.mIbo), S(mRigPos),
+            S(mRigEntry),
+            mDbgStats.buffer ? mDbgStats.serial : 0ull,
+            mGuard[s].buffer ? mGuard[s].serial : mDummy.serial,
+            S(mRtGeomVc),
+            depth_ok ? (uint64_t)(uintptr_t)depthView : 0ull,
+            depth_ok ? (uint64_t)(uintptr_t)mR.mDepthSampler : 0ull,
+            mR.mTargetGen,
+            (uint64_t)(uintptr_t)mR.mTermTri.view,
+            mTlasBuf.serial
+        };
+        const bool forceRt = (clPool != VK_NULL_HANDLE) || (clHit != VK_NULL_HANDLE)
+                          || (clR != VK_NULL_HANDLE) || (clSk != VK_NULL_HANDLE);
+        if (forceRt || !mSetRTValid[s] || std::memcmp(mSetKeyRT[s], rkey, sizeof(rkey)) != 0)
         {
-            w[nw].dstBinding = 7;
-            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[nw].pImageInfo = &ii;
-            ++nw;
-        }
-        // TODO(2b) #748: cluster hits read the page pool (11) and the tier-0 hit cut (12);
-        // dummies while the cluster RT is inactive (no record references a cluster BLAS then).
-        {
-            const VkBuffer pool = mClusterRT && mClusterRT->poolBuffer() ? mClusterRT->poolBuffer() : mDummy.buffer;
-            const VkBuffer hit = mClusterRT && mClusterRT->hitCutBuffer() ? mClusterRT->hitCutBuffer() : mDummy.buffer;
-            bi[8] = {pool, 0, VK_WHOLE_SIZE};
-            bi[9] = {hit, 0, VK_WHOLE_SIZE};
-            for (uint32_t k = 0; k < 2; ++k)
+            VkWriteDescriptorSetAccelerationStructureKHR wa{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            wa.accelerationStructureCount = 1; wa.pAccelerationStructures = &mTlas;
+            VkDescriptorBufferInfo bi[15];
+            VkDescriptorImageInfo ii{mR.mDepthSampler, depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w[18];
+            for (uint32_t i = 0; i < 18; ++i)
             {
-                w[nw].dstBinding = 11 + k;
-                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[8 + k];
+                w[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w[i].dstSet = mSetRT[s]; w[i].descriptorCount = 1;
+            }
+            w[0].dstBinding = 0;
+            w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; w[0].pNext = &wa;
+#ifdef VK_NV_partitioned_acceleration_structure
+            VkWriteDescriptorSetPartitionedAccelerationStructureNV wp{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV};
+            if (ptlas)
+            {
+                wp.accelerationStructureCount = 1; wp.pAccelerationStructures = &ptlas_addr;
+                w[0].descriptorType = VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV; w[0].pNext = &wp;
+            }
+#endif
+            for (uint32_t i = 0; i < 6; ++i)
+            {
+                bi[i] = {rb[i], 0, VK_WHOLE_SIZE};
+                w[1 + i].dstBinding = 1 + i;
+                w[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[1 + i].pBufferInfo = &bi[i];
+            }
+            uint32_t nw = 7;
+            // Rig entries: grouped rigged hits map (custom, geometry) -> instance id.
+            bi[7] = {B(mRigEntry), 0, VK_WHOLE_SIZE};
+            w[nw].dstBinding = 9;
+            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[7];
+            ++nw;
+            if (mDbgStats.buffer)
+            {
+                bi[6] = {mDbgStats.buffer, 0, VK_WHOLE_SIZE};
+                w[nw].dstBinding = 8;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[6];
                 ++nw;
             }
-            // #747 / #748: rigged cluster hits read the RT skinned arena (13); dummy while no
-            // record references a rigged cluster BLAS.
-            const VkBuffer rig = mClusterRT && mClusterRT->rigBuffer() ? mClusterRT->rigBuffer() : mDummy.buffer;
-            bi[10] = {rig, 0, VK_WHOLE_SIZE};
-            w[nw].dstBinding = 13;
-            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[10];
+            if (depth_ok)
+            {
+                w[nw].dstBinding = 7;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[nw].pImageInfo = &ii;
+                ++nw;
+            }
+            // Cluster hits read page pool (11), tier-0 hit cut (12), rigged cluster arena (13, 14).
+            {
+                const VkBuffer pool = clPool ? clPool : mDummy.buffer;
+                const VkBuffer hit = clHit ? clHit : mDummy.buffer;
+                bi[8] = {pool, 0, VK_WHOLE_SIZE};
+                bi[9] = {hit, 0, VK_WHOLE_SIZE};
+                for (uint32_t k = 0; k < 2; ++k)
+                {
+                    w[nw].dstBinding = 11 + k;
+                    w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[8 + k];
+                    ++nw;
+                }
+                const VkBuffer rig = clR ? clR : mDummy.buffer;
+                bi[10] = {rig, 0, VK_WHOLE_SIZE};
+                w[nw].dstBinding = 13;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[10];
+                ++nw;
+                const VkBuffer skin = clSk ? clSk : mDummy.buffer;
+                bi[11] = {skin, 0, VK_WHOLE_SIZE};
+                w[nw].dstBinding = 14;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[11];
+                ++nw;
+            }
+            bi[12] = {mGuard[s].buffer ? mGuard[s].buffer : mDummy.buffer, 0, VK_WHOLE_SIZE};
+            w[nw].dstBinding = 15;
+            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[12];
             ++nw;
-            const VkBuffer skin = mClusterRT && mClusterRT->rigSkinBuffer() ? mClusterRT->rigSkinBuffer() : mDummy.buffer;
-            bi[11] = {skin, 0, VK_WHOLE_SIZE};
-            w[nw].dstBinding = 14;
-            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[11];
+            bi[13] = {B(mRtGeomVc), 0, VK_WHOLE_SIZE};
+            w[nw].dstBinding = 16;
+            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[13];
             ++nw;
+            // #664: the terminator triangle target (PARTIALLY_BOUND when null).
+            VkDescriptorImageInfo ti{VK_NULL_HANDLE, mR.mTermTri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            if (mR.mTermTri.view)
+            {
+                w[nw].dstBinding = 10;
+                w[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w[nw].pImageInfo = &ti;
+                ++nw;
+            }
+            vkUpdateDescriptorSets(dev, nw, w, 0, nullptr);
+            mSetRTDepth[s] = depth_ok;
+            std::memcpy(mSetKeyRT[s], rkey, sizeof(rkey));
+            mSetRTValid[s] = true;
         }
-        // #874 READ GUARD: 15 this slot's guard buffer (harvested + re-armed here: the slot's
-        // fence was waited), 16 the per-geometry vertex counts (every consumer reads them).
-        guardPrepare(s);
-        bi[12] = {mGuard[s].buffer ? mGuard[s].buffer : mDummy.buffer, 0, VK_WHOLE_SIZE};
-        w[nw].dstBinding = 15;
-        w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[12];
-        ++nw;
-        bi[13] = {B(mRtGeomVc), 0, VK_WHOLE_SIZE};
-        w[nw].dstBinding = 16;
-        w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[13];
-        ++nw;
-        // #664: the terminator triangle target (only read when frame info lit_dbg.x bit 17
-        // says it is bound and written this frame -- PARTIALLY_BOUND otherwise).
-        VkDescriptorImageInfo ti{VK_NULL_HANDLE, mR.mTermTri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        if (mR.mTermTri.view)
-        {
-            w[nw].dstBinding = 10;
-            w[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w[nw].pImageInfo = &ti;
-            ++nw;
-        }
-        vkUpdateDescriptorSets(dev, nw, w, 0, nullptr);
-        mSetRTDepth[s] = depth_ok;
-        mSetKeyRT[s] = rkey;
+    }
+    else
+    {
+        mSetRTValid[s] = false;
     }
 }
 
@@ -2591,7 +2619,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
     // The group's TLAS record sits at its first member's instance id with custom index
     // 0x800000 | first entry; consumers map (custom, geometry index) back to the face's
     // instance id through the rig entries (clean_rt_common.glsl rtHitInstance).
-    struct RigBuild { uint64_t key; uint32_t e0, n; bool update; VkDeviceSize scratch; };
+    struct RigBuild { uint64_t key; uint32_t e0, n; bool update; VkDeviceSize scratch; VkAccelerationStructureKHR as; };
     using RigCand = RigPlanCand;
     static std::vector<RigBuild> s_rbuilds;
     std::vector<RigBuild>& rbuilds = s_rbuilds;
@@ -3081,7 +3109,10 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
     mRigGeomPosAddr = mRigPos.address; mRigGeomIboAddr = R.mIbo.address;
     }
     rbuilds.reserve(64);
-    std::vector<uint32_t> sig, prims;
+    static std::vector<uint32_t> s_sig, s_prims;
+    std::vector<uint32_t>& sig = s_sig;
+    std::vector<uint32_t>& prims = s_prims;
+    sig.clear(); prims.clear();
     // #1007 IMMEDIATE REFIT: on a teleport (the camera jumped since the last build) or a
     // region crossing every group copies + refits this frame (no gate skip of any kind); an
     // avatar whose distance jumped (sit, in-sim teleport: its bounds moved) refits its groups.
@@ -3130,6 +3161,30 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
             sum += h.frame[f % kPoseHist] == f ? h.d[f % kPoseHist] : recent;
         return sum;
     };
+    for (AvRtBand& b : mAvRtBand) b = AvRtBand{};
+    uint32_t band_av[kAvRtBands + 1][kAvVisSlots / 32] = {};
+    const bool track_av_band = (cands.size() == mRigEntries.size());
+    auto noteAvBand = [&](size_t g0, size_t g1, uint64_t key, const RigBlas& rb)
+    {
+        if (!track_av_band || rb.addr == 0) return;
+        const uint64_t ow = key >> 8;
+        uint32_t bi = kAvRtBands;   // exempt / no avatar row
+        if (rt_avok && ow < kAvVisSlots && !R.mRigSelfSlot[ow] && !R.mRigProtect[ow]) bi = avRtBandOf(cands[g0].dist);
+        AvRtBand& ab = mAvRtBand[bi];
+        ++ab.groups;
+        ab.blas += rb.mem.size;
+        ab.scratch += rb.updateScratch;
+        for (size_t i = g0; i < g1; ++i)
+        {
+            ab.pos += (uint64_t)mRigEntries[i].vert_count * kRigPosStride;
+            ab.tris += mRigEntries[i].index_count / 3;
+        }
+        if (ow < kAvVisSlots && !(band_av[bi][ow >> 5] & (1u << (ow & 31u))))
+        {
+            band_av[bi][ow >> 5] |= 1u << (ow & 31u);
+            ++ab.avatars;
+        }
+    };
     for (size_t g0 = 0; g0 < cands.size();)
     {
         size_t g1 = g0 + 1;
@@ -3163,7 +3218,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
             continue;
         }
         RigBlas& rb = mRig[key];
-        RigBuild b{key, (uint32_t)g0, n, false, 0};
+        RigBuild b{key, (uint32_t)g0, n, false, 0, VK_NULL_HANDLE};
         // A reused plan has the inputs of the frame that last compared or (re)built this
         // group, so an existing BLAS still matches its signature: skip the compare.
         if (!reuse_plan) buildSig();
@@ -3268,6 +3323,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
                 rb.lastSeen = mFrame;
                 mRigEntries[g0].blas_lo = (uint32_t)(rb.addr & 0xFFFFFFFFull);
                 mRigEntries[g0].blas_hi = (uint32_t)(rb.addr >> 32);
+                noteAvBand(g0, g1, key, rb);
                 g0 = g1;
                 continue;
             }
@@ -3285,6 +3341,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
             rb.lastSeen = mFrame;
             mRigEntries[g0].blas_lo = (uint32_t)(rb.addr & 0xFFFFFFFFull);
             mRigEntries[g0].blas_hi = (uint32_t)(rb.addr >> 32);
+            noteAvBand(g0, g1, key, rb);
             g0 = g1;
             continue;
         }
@@ -3391,73 +3448,37 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         // Only the group's first entry carries the BLAS: it writes the group's record.
         mRigEntries[g0].blas_lo = (uint32_t)(rb.addr & 0xFFFFFFFFull);
         mRigEntries[g0].blas_hi = (uint32_t)(rb.addr >> 32);
+        noteAvBand(g0, g1, key, rb);
+        b.as = rb.as;
         rbuilds.push_back(b);
         g0 = g1;
     }
-    // #1424 AVATAR RT ACCOUNTING: this frame's legacy groups (a BLAS address in the TLAS) by
-    // the owner's distance band -- BLAS bytes, live rig copy bytes, refit scratch need,
-    // triangles. Feeds the ladder (avatarRtBytesBeyond: is the next band worth a rung) and the
-    // VKAvatarRT memory line. Fixed cost: one pass over this frame's groups, no allocation.
+    // #1424 AVATAR RT ACCOUNTING: populated in the single group pass above.
     {
-        for (AvRtBand& b : mAvRtBand) b = AvRtBand{};
-        uint32_t band_av[kAvRtBands + 1][kAvVisSlots / 32] = {};
         uint64_t pos_live = 0;
+        for (const AvRtBand& b : mAvRtBand) pos_live += b.pos;
+        avatarRtLog(av_rt_changed ? "band changed" : nullptr, pos_live);
+    }
+    // #747 / #748: cluster-switched group head map + coverage tracking (skip scans when clsw_n == 0).
+    bool clsw_any = false;
+    mClCov[mSlotIdx].clear();
+    mClCovEntries[mSlotIdx] = (uint32_t)mRigEntries.size();
+    if (clsw_n > 0u)
+    {
+        mRigClHead.assign(mRigEntries.size(), 0u);
         for (size_t g0 = 0; g0 < cands.size() && cands.size() == mRigEntries.size();)
         {
             size_t g1 = g0 + 1;
             while (g1 < cands.size() && cands[g1].key == cands[g0].key) ++g1;
-            const RigEntryCPU& h = mRigEntries[g0];
-            const auto it = (h.blas_lo | h.blas_hi) ? mRig.find(cands[g0].key) : mRig.end();
-            if (it != mRig.end())
+            if (cands[g0].key & 1u)
             {
-                const uint64_t ow = cands[g0].key >> 8;
-                uint32_t bi = kAvRtBands;   // exempt / no avatar row
-                if (rt_avok && ow < kAvVisSlots && !R.mRigSelfSlot[ow] && !R.mRigProtect[ow]) bi = avRtBandOf(cands[g0].dist);
-                AvRtBand& b = mAvRtBand[bi];
-                ++b.groups;
-                b.blas += it->second.mem.size;
-                b.scratch += it->second.updateScratch;
-                for (size_t i = g0; i < g1; ++i)
-                {
-                    b.pos += (uint64_t)mRigEntries[i].vert_count * kRigPosStride;
-                    b.tris += mRigEntries[i].index_count / 3;
-                }
-                if (ow < kAvVisSlots && !(band_av[bi][ow >> 5] & (1u << (ow & 31u))))
-                {
-                    band_av[bi][ow >> 5] |= 1u << (ow & 31u);
-                    ++b.avatars;
-                }
+                for (size_t i = g0; i < g1; ++i) mRigClHead[i] = (uint32_t)g0 + 1u;
+                clsw_any = true;
+                const uint64_t owner = cands[g0].key >> 8;
+                if (owner < kAvVisSlots) mClCov[mSlotIdx].push_back({(uint32_t)g0, (uint32_t)owner});
             }
             g0 = g1;
         }
-        for (const AvRtBand& b : mAvRtBand) pos_live += b.pos;
-        avatarRtLog(av_rt_changed ? "band changed" : nullptr, pos_live);
-    }
-    // #747 / #748: per rig entry, its group's head + 1 when the group is cluster-switched (pass B)
-    mRigClHead.assign(mRigEntries.size(), 0u);
-    bool clsw_any = false;
-    for (size_t g0 = 0; g0 < cands.size() && cands.size() == mRigEntries.size();)
-    {
-        size_t g1 = g0 + 1;
-        while (g1 < cands.size() && cands[g1].key == cands[g0].key) ++g1;
-        if (cands[g0].key & 1u)
-        {
-            for (size_t i = g0; i < g1; ++i) mRigClHead[i] = (uint32_t)g0 + 1u;
-            clsw_any = true;
-        }
-        g0 = g1;
-    }
-    // Legacy-skin skip: this frame's switched groups by owner avatar (harvestClusterCoverage reads
-    // mode 4's flags of them when this frame slot comes round; valid once mode 4 is recorded).
-    mClCov[mSlotIdx].clear();
-    mClCovEntries[mSlotIdx] = (uint32_t)mRigEntries.size();
-    for (size_t g0 = 0; g0 < cands.size() && cands.size() == mRigEntries.size();)
-    {
-        size_t g1 = g0 + 1;
-        while (g1 < cands.size() && cands[g1].key == cands[g0].key) ++g1;
-        const uint64_t owner = cands[g0].key >> 8;
-        if ((cands[g0].key & 1u) && owner < kAvVisSlots) mClCov[mSlotIdx].push_back({(uint32_t)g0, (uint32_t)owner});
-        g0 = g1;
     }
     // ... and the avatars that MUST be among them (consistency check, harvested with them): the
     // cluster path's avatars the RT rule traces; the rest counted by reason.
@@ -3608,6 +3629,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         ci.buffer = mTlasBuf.buffer; ci.size = sz.accelerationStructureSize;
         ci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         if (rt.vkCreateAccelerationStructureKHR(dev, &ci, nullptr, &mTlas) != VK_SUCCESS) { mTlas = VK_NULL_HANDLE; abortFrame(); return; }
+        ++mTlasSerial;
         vkAddrName(mTlasBuf.buffer, "rt.tlasBuf");
         {
             VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
@@ -4247,14 +4269,13 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         infos.reserve(rbuilds.size()); ranges.reserve(rbuilds.size());
         for (RigBuild& b : rbuilds)
         {
-            auto it = mRig.find(b.key);
-            if (it == mRig.end() || !it->second.as) continue;
+            if (!b.as) continue;
             VkAccelerationStructureBuildGeometryInfoKHR gi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             gi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
             gi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
             gi.mode = b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-            gi.srcAccelerationStructure = b.update ? it->second.as : VK_NULL_HANDLE;
-            gi.dstAccelerationStructure = it->second.as;
+            gi.srcAccelerationStructure = b.update ? b.as : VK_NULL_HANDLE;
+            gi.dstAccelerationStructure = b.as;
             gi.geometryCount = b.n; gi.pGeometries = &mRigGeoms[b.e0];
             gi.scratchData.deviceAddress = takeScratch(b.scratch);
             infos.push_back(gi);
@@ -4591,7 +4612,7 @@ void LLCleanRTVK::recordDebug(VkCommandBuffer cmd, VkImageView target, uint32_t 
 {
     VkMemScope memcat(VKMEM_RT_AUX);   // #407
     if (!ensureDebugPipe(mR.uiLayerFormat())) return;
-    if (!mTlasBuilt || !mDebugPipe || !target || mSetKeyRT[mSlotIdx].empty() || !mSetRTDepth[mSlotIdx]
+    if (!mTlasBuilt || !mDebugPipe || !target || !mSetRTValid[mSlotIdx] || !mSetRTDepth[mSlotIdx]
         || !mR.mDsetDraw1) return;
     const LLCleanRendererVK::ProjFocus& focus = mR.mProjFocus;
     if (view == 18u && mDbgStats.buffer)

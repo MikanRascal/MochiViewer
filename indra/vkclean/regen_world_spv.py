@@ -876,10 +876,12 @@ SHADERS += [
     ("clean_deferred_light.comp", "comp", "kWorldDeferAuxLocalSpv", ["-DCLEAN_DEFER_PASS=19"]),
 ]
 
-# MBOIT moments-pass conservative early-Z depth prepass and slim rigged moments VS (appended LAST to preserve RT_DIAG_K).
+# MBOIT moments-pass conservative early-Z depth prepass, slim rigged moments VS, and slim term-tri VSs (appended LAST to preserve RT_DIAG_K).
 SHADERS += [
     ("clean_mb_mom_depth.frag",   "frag", "kWorldMbMomDepthFragSpv"),
     ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertMbMomentsSpv", ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_DEPTH_MASK", "-DCLEAN_VS_MB_MOMENTS"]),
+    ("clean_draw.vert",           "vert", "kWorldVertTermTriSpv",         ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VS_TERM_TRI"]),
+    ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertTermTriSpv",   ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VS_TERM_TRI"]),
 ]
 
 # AMD FidelityFX Super Resolution 3.1 upscaler (RenderVKUpscaler 1-6): the SDK's

@@ -23,7 +23,7 @@
 // verbatim); + -DCLEAN_DEPTH_NORMAL 2 world normal, 5 world position, 7 world tangent, 8 raw UV.
 // SLIM G-BUFFER VARIANT (-DCLEAN_GBUFFER_VS, RenderVKGbufSlimVS; as clean_draw.vert): what the
 // G-buffer FS reads -- no previous skinned position (10) and no pick outputs (12 13 14).
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL) || defined(CLEAN_VS_MB_MOMENTS)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL) || defined(CLEAN_VS_MB_MOMENTS) || defined(CLEAN_VS_TERM_TRI)
 #define CLEAN_VS_WORLD_POS      // 5 world position
 #endif
 #if (!defined(CLEAN_DEPTH_ONLY) && !defined(CLEAN_GBUFFER_VS)) || defined(CLEAN_DEPTH_MOTION)
@@ -32,7 +32,7 @@
 #if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_NORMAL)
 #define CLEAN_VS_NORMAL_FRAME   // 2 world normal, 7 world tangent, 8 raw UV
 #endif
-#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_VS_MB_MOMENTS)
+#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_VS_MB_MOMENTS) || defined(CLEAN_VS_TERM_TRI)
 #define CLEAN_VS_WORLD_NORMAL   // 2 world normal
 #endif
 #if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_DEPTH_MOTION)

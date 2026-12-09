@@ -168,6 +168,7 @@ public:
     void shiftPos(const LLVector4a &shift_vector);
 
     S32 getGeneration() const                   { return mGeneration; }
+    bool vkAttachmentEaseSettled() const;
 
     bool getLit() const                         { return !isState(UNLIT); }
     void setLit(bool lit)                       { lit ? clearState(UNLIT) : setState(UNLIT); }

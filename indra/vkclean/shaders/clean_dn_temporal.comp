@@ -486,14 +486,15 @@ bool dnFetchHistory(vec2 hc, uint pl, float pw, vec3 N, float ncos, float ztol, 
     // (THE MOVER RECORD) the same-surface taps first: the record's light (the heaviest tap carrying one) and state
     // (the heaviest tap), this frame's observation, the content span -> the taps THE GATE keeps
     uint keep = 0u;
+    uint recs[4], metas[4];
+    float lenDs[4], lenSs[4];
     const bool mover = gate && dnMoverRecordOn();   // (no gate: the fetch as before, no record)
     if (mover)
     {
-        uint recs[4];
         float bwL = 0.0, bwS = 0.0, lo = 1.0, hi = 0.0;
         for (int k = 0; k < 4; ++k)
         {
-            recs[k] = 0u;
+            recs[k] = 0u; metas[k] = 0u; lenDs[k] = 0.0; lenSs[k] = 0.0;
             const ivec2 o = ivec2(k & 1, k >> 1);
             const ivec2 q = ivec2(b) + o;
             if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, D))) continue;
@@ -502,7 +503,7 @@ bool dnFetchHistory(vec2 hc, uint pl, float pw, vec3 N, float ncos, float ztol, 
             DnGeom g;
             if (!dnFetchTapSurface(q, pl, hc, pw, N, ncos, ztol, planeAllowed, g)) continue;
             keep |= 1u << uint(k);
-            recs[k] = g.rec;
+            recs[k] = g.rec; metas[k] = g.meta; lenDs[k] = g.lenD; lenSs[k] = g.lenS;
             if (bw > bwS) { bwS = bw; t.mvState = dnRecState(g.rec); }
             if (dnRecLight(g.rec) != 0u && bw > bwL) { bwL = bw; t.mvLight = dnRecLight(g.rec); }
             lo = min(lo, dnRecContent(g.rec)); hi = max(hi, dnRecContent(g.rec));
@@ -527,24 +528,32 @@ bool dnFetchHistory(vec2 hc, uint pl, float pw, vec3 N, float ncos, float ztol, 
         if (mover ? (keep & (1u << uint(k))) == 0u : (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, D)))) continue;
         const float bw = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
         if (bw <= 1e-4) continue;
-        DnGeom g;
-        if (mover) g = dnGeom(q, pl);   // (passed the surface tests above)
-        else if (!dnFetchTapSurface(q, pl, hc, pw, N, ncos, ztol, planeAllowed, g)) continue;
-        if (mover) { t.mvContent += bw * dnRecContent(g.rec); t.mvEvidence += bw * dnRecEvidence(g.rec); bwRec += bw; }
+        uint qMeta, qRec;
+        float qlD, qlS;
+        if (mover)
+        {
+            qMeta = metas[k]; qRec = recs[k]; qlD = lenDs[k]; qlS = lenSs[k];
+        }
+        else
+        {
+            DnGeom g;
+            if (!dnFetchTapSurface(q, pl, hc, pw, N, ncos, ztol, planeAllowed, g)) continue;
+            qMeta = g.meta; qRec = g.rec; qlD = g.lenD; qlS = g.lenS;
+        }
+        if (mover) { t.mvContent += bw * dnRecContent(qRec); t.mvEvidence += bw * dnRecEvidence(qRec); bwRec += bw; }
         vec3 hd, hs; float vd, vs;
         pdnUnpackHist(imageLoad(uDnHist, ivec3(q, DN_L(int(pl)))), hd, hs, vd, vs);
-        const float qlD = g.lenD, qlS = g.lenS;
         const float bd = bw * dnConf(qlD);
         const float bs = (!dnExactSpecular() || dnSpecularOwner(q, pl) == g_dn_specular_owner) ? bw * dnConf(qlS) : 0.0;
         t.d += bd * hd; t.vd += bd * vd; t.ld += bd * qlD; wd += bd;
         t.s += bs * hs; t.vs += bs * vs; t.ls += bs * qlS; ws += bs;
-        t.W += bw * pdnMetaW(g.meta);
-        t.moved = max(t.moved, pdnMetaConv(g.meta) ? 1.0 : 0.0);
-        t.caster = max(t.caster, float(pdnMetaCarry(g.meta)));   // (THE MOVER CARRY: the taps' longest)
-        t.mvCd = max(t.mvCd, dnRecCd(g.rec));                     // (THE MOVER COUNTDOWN: the taps' longest)
-        const float visibility = dnCasterEvidenceOn() ? pdnMetaVisibility(g.meta) : -1.0;
+        t.W += bw * pdnMetaW(qMeta);
+        t.moved = max(t.moved, pdnMetaConv(qMeta) ? 1.0 : 0.0);
+        t.caster = max(t.caster, float(pdnMetaCarry(qMeta)));   // (THE MOVER CARRY: the taps' longest)
+        t.mvCd = max(t.mvCd, dnRecCd(qRec));                     // (THE MOVER COUNTDOWN: the taps' longest)
+        const float visibility = dnCasterEvidenceOn() ? pdnMetaVisibility(qMeta) : -1.0;
         if (visibility >= 0.0) { t.visibility += bw * visibility; visibilityWeight += bw; }
-        if (bw > bwPend) { bwPend = bw; t.pending = pdnMetaPending(g.meta); }
+        if (bw > bwPend) { bwPend = bw; t.pending = pdnMetaPending(qMeta); }
         wsum += bw;
     }
     if (wsum < 1e-3) return false;
@@ -771,6 +780,12 @@ float dnSunMoveCap(float r, float cap)
 {
     return sunHistoryMoveLimit(r, cap, htMotion(sunHistoryMotion(dp.sun0.w)));
 }
+// 10x10 shared-memory tile for the 8x8 workgroup's 3x3 neighborhood clamp (4800 B total):
+// cuts up to 9x redundant uncached imageLoads on uDnGeom, uDnIn, uDnMot, and specular owner.
+shared vec4  s_dnTileNZ[100];      // xyz = normal, w = view depth
+shared uvec4 s_dnTileIn[100];      // xy = packHalf2x16(uDnIn layer 0), zw = packHalf2x16(uDnIn layer 1)
+shared uvec4 s_dnTileExtra[100];   // x = floatBitsToUint(rough), y = meta, z = mot.w, w = specOwner
+
 void dnSunTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw)
 {
     const ivec2 D = ivec2(dp.dims.xy);
@@ -780,6 +795,8 @@ void dnSunTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw)
     bool dynNow;
     pdnSunDecA(raw4.a, rr, dynNow);
     // ---- this frame's same-surface 3x3 (the projector channels' test) ----
+    const int ltx = int(gl_LocalInvocationID.x) + 1;
+    const int lty = int(gl_LocalInvocationID.y) + 1;
     vec3 m1 = vec3(0.0), m2 = vec3(0.0);
     float nn = 0.0;
     for (int dy = -1; dy <= 1; ++dy)
@@ -790,10 +807,10 @@ void dnSunTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw)
             vec3 v = rs;
             if (o != ivec2(0))
             {
-                const DnGeom gq = dnGeom(q, par);
+                const vec4 qnz = s_dnTileNZ[(lty + dy) * 10 + (ltx + dx)];
                 const float zp = dnSurfaceDepthAt(g, m, q);
                 if (dnShadowPlane() && !(zp > 0.0)) continue;
-                if (gq.z <= 0.0 || abs(gq.z - zp) > max(0.04 * g.z, 0.02) || dot(gq.n, g.n) < 0.8) continue;
+                if (qnz.w <= 0.0 || abs(qnz.w - zp) > max(0.04 * g.z, 0.02) || dot(qnz.xyz, g.n) < 0.8) continue;
                 v = pdnSunVis(imageLoad(uDnIn, ivec3(q, DN_L(2))).rgb);
             }
             m1 += v; m2 += v * v; nn += 1.0;
@@ -1057,12 +1074,6 @@ void dnSplitTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw, bool histOk
 #undef DN_SPLIT_STORE
 }
 
-// 10x10 shared-memory tile for the 8x8 workgroup's 3x3 neighborhood clamp (4800 B total):
-// cuts up to 9x redundant uncached imageLoads on uDnGeom, uDnIn, uDnMot, and specular owner.
-shared vec4  s_dnTileNZ[100];      // xyz = normal, w = view depth
-shared uvec4 s_dnTileIn[100];      // xy = packHalf2x16(uDnIn layer 0), zw = packHalf2x16(uDnIn layer 1)
-shared uvec4 s_dnTileExtra[100];   // x = floatBitsToUint(rough), y = meta, z = mot.w, w = specOwner
-
 void main()
 {
     const ivec2 m = ivec2(gl_GlobalInvocationID.xy);
@@ -1099,9 +1110,9 @@ void main()
         barrier();
     }
     if (any(greaterThanEqual(m, D))) return;
-    const DnGeom g = dnGeomCentre(m, par);
-    g_dn_specular_owner = dnSpecularOwner(m, par);
-    if (g.z <= 0.0)
+    const int cidx = (int(gl_LocalInvocationID.y) + 1) * 10 + (int(gl_LocalInvocationID.x) + 1);
+    const vec4 cnz = s_dnTileNZ[cidx];
+    if (cnz.w <= 0.0)
     {
         if (dnSplitOn())   // (#869: no surface -- the producer wrote empty slots; the a-trous input lit)
             imageStore(uDnOut, ivec3(m, DN_L(dnSplitLayer())), dnExactSpecular() ? vec4(0.0) : vec4(1.0));
@@ -1127,8 +1138,24 @@ void main()
         }
         return;
     }
-    const vec4 rD4 = imageLoad(uDnIn, ivec3(m, DN_L(0)));
-    const vec4 rS4 = imageLoad(uDnIn, ivec3(m, DN_L(1)));
+    const uvec4 cext = s_dnTileExtra[cidx];
+    const uvec4 cin  = s_dnTileIn[cidx];
+    DnGeom g;
+    g.z = cnz.w;
+    g.n = cnz.xyz;
+    g.rough = uintBitsToFloat(cext.x);
+    g.meta = cext.y;
+    g.lenD = 0.0;
+    g.lenS = 0.0;
+    g.rec = 0u;
+#ifdef DN_COMBINED
+    g.grad = dnSurfGrad(dnGuidePx(m, par), g.z, par);
+#else
+    g.grad = unpackHalf2x16(imageLoad(uDnGeom, ivec3(m, DN_L(int(par)))).z);
+#endif
+    g_dn_specular_owner = dnExactSpecular() ? cext.w : 0u;
+    const vec4 rD4 = vec4(unpackHalf2x16(cin.x), unpackHalf2x16(cin.y));
+    const vec4 rS4 = vec4(unpackHalf2x16(cin.z), unpackHalf2x16(cin.w));
     const vec3 rD = pdnSane(rD4.rgb), rS = pdnSane(rS4.rgb);
     const float hitDist = rS4.a;
     const float W = pdnMetaW(g.meta);

@@ -389,6 +389,7 @@ void LLCleanAnimStore::unbindJoints(AvState& st)
     st.bound = false;
     st.refresh.clear();
     std::fill(st.last_want.begin(), st.last_want.end(), 0u);
+    std::memset(st.want_active, 0, sizeof(st.want_active));
 }
 
 void LLCleanAnimStore::rebuildBase(AvState& st)
@@ -1302,19 +1303,41 @@ U32 LLCleanAnimStore::buildFrame(const std::vector<std::pair<LLUUID, U32>>& slot
             }
             // ONE header per joint (#238): clean_anim.comp blends each header on its own
             // thread, read-modify-writing the joint's shared local pose, so two headers
-            // for one joint race. A second motion update in the same frame (a forced
-            // update) exports the joint again; keep the LAST export -- what the CPU's
-            // sequential re-blend ends on -- and drop the earlier ones entirely.
-            U32 last[MAX_JOINTS];
-            std::fill(std::begin(last), std::end(last), 0xFFFFFFFFu);
-            for (size_t h = 0; h + 2 < st->pend.hdr.size(); h += 3)
-                if (st->pend.hdr[h] < MAX_JOINTS) last[st->pend.hdr[h]] = (U32)h;
+            // for one joint race. Fast-path check with a 7-word bitmask avoids the 864 B
+            // last[MAX_JOINTS] fill/scan when no joint appears twice this frame.
+            U32 seen[7] = {};
+            bool has_dup = false;
             for (size_t h = 0; h + 2 < st->pend.hdr.size(); h += 3)
             {
                 const U32 ji = st->pend.hdr[h];
-                if (ji < MAX_JOINTS && last[ji] != (U32)h) continue;
-                const U32 w[4] = { ji, blend_first + st->pend.hdr[h + 1], st->pend.hdr[h + 2], 0u };
-                hdr.insert(hdr.end(), w, w + 4);
+                if (ji < MAX_JOINTS)
+                {
+                    const U32 bit = 1u << (ji & 31u);
+                    if (seen[ji >> 5] & bit) { has_dup = true; break; }
+                    seen[ji >> 5] |= bit;
+                }
+            }
+            if (!has_dup)
+            {
+                for (size_t h = 0; h + 2 < st->pend.hdr.size(); h += 3)
+                {
+                    const U32 w[4] = { st->pend.hdr[h], blend_first + st->pend.hdr[h + 1], st->pend.hdr[h + 2], 0u };
+                    hdr.insert(hdr.end(), w, w + 4);
+                }
+            }
+            else
+            {
+                U32 last[MAX_JOINTS];
+                std::fill(std::begin(last), std::end(last), 0xFFFFFFFFu);
+                for (size_t h = 0; h + 2 < st->pend.hdr.size(); h += 3)
+                    if (st->pend.hdr[h] < MAX_JOINTS) last[st->pend.hdr[h]] = (U32)h;
+                for (size_t h = 0; h + 2 < st->pend.hdr.size(); h += 3)
+                {
+                    const U32 ji = st->pend.hdr[h];
+                    if (ji < MAX_JOINTS && last[ji] != (U32)h) continue;
+                    const U32 w[4] = { ji, blend_first + st->pend.hdr[h + 1], st->pend.hdr[h + 2], 0u };
+                    hdr.insert(hdr.end(), w, w + 4);
+                }
             }
             n_blend_states += (U32)st->pend.blends.size();
             // (2026-10-22) per-avatar GPU animation data loss / restore, timestamped by the log:
@@ -1381,6 +1404,7 @@ U32 LLCleanAnimStore::buildFrame(const std::vector<std::pair<LLUUID, U32>>& slot
                     if (j >= MAX_JOINTS) continue;
                     if (st->last_want[j] == 0u) ++mStatWantAdds;
                     st->last_want[j] = mFrame;
+                    st->want_active[j >> 5] |= 1u << (j & 31u);
                 }
             }
             U8 in_set[MAX_JOINTS] = {};
@@ -1407,14 +1431,23 @@ U32 LLCleanAnimStore::buildFrame(const std::vector<std::pair<LLUUID, U32>>& slot
             else
             {
                 for (U16 j : st->base) add(j);
-                for (U32 j = 0; j < MAX_JOINTS; ++j)
+                for (U32 w = 0; w < 7u; ++w)
                 {
-                    const U32 lw = st->last_want[j];
-                    if (lw == 0u) continue;
-                    if (mFrame - lw < kWantFrames) { add(j); continue; }
-                    st->last_want[j] = 0u;   // expired: fall back to LL's chain until read again
-                    ++mStatWantExpires;
-                    if (!in_set[j] && st->joints[j]) st->joints[j]->mGpuRelValid = false;
+                    U32 bits = st->want_active[w];
+                    while (bits)
+                    {
+                        const U32 b = (U32)__builtin_ctz(bits);
+                        bits &= bits - 1u;
+                        const U32 j = w * 32u + b;
+                        if (j >= MAX_JOINTS) continue;
+                        const U32 lw = st->last_want[j];
+                        if (lw == 0u) { st->want_active[w] &= ~(1u << b); continue; }
+                        if (mFrame - lw < kWantFrames) { add(j); continue; }
+                        st->last_want[j] = 0u;   // expired: fall back to LL's chain until read again
+                        st->want_active[w] &= ~(1u << b);
+                        ++mStatWantExpires;
+                        if (!in_set[j] && st->joints[j]) st->joints[j]->mGpuRelValid = false;
+                    }
                 }
             }
             const U32 cnt = (U32)reqw.size() - req_first;

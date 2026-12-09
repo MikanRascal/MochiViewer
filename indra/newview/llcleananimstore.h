@@ -200,6 +200,7 @@ private:
         bool                bound = false;          // joints bound (LLJoint::gpuBind)
         bool                cmp_armed = false;      // full readback ahead of a compare frame
         std::vector<U32>    last_want;              // [216] frame a joint was last read (0 = not wanted)
+        U32                 want_active[7] = {};    // bitmask of non-zero last_want entries (216 joints -> 7 words)
         std::vector<U16>    base;                   // always-read joints (named + occupied attach points)
         std::vector<LLJoint*> refresh;              // base as joints (refreshWorld)
         U32                 base_frame = 0;         // frame the base set was rebuilt

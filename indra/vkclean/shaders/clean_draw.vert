@@ -200,7 +200,7 @@ void main()
 //   CLEAN_VSPROBE_NO_CEL       no cel / avatar-mask word (v_cel)
 //   CLEAN_VSPROBE_NO_POSE      no attachment joint pose / GPU spin pose (M = the model matrix)
 // What each variant computes (full VS: everything).
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_DEPTH_NORMAL) || defined(CLEAN_VS_TERM_TRI)
 #define CLEAN_VS_WORLD_POS      // 5 world position
 #endif
 #if (!defined(CLEAN_DEPTH_ONLY) && !defined(CLEAN_GBUFFER_VS)) || defined(CLEAN_DEPTH_MOTION)
@@ -208,6 +208,9 @@ void main()
 #endif
 #if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_NORMAL)
 #define CLEAN_VS_NORMAL_FRAME   // 2 world normal, 7 world tangent, 8 raw UV
+#endif
+#if defined(CLEAN_VS_NORMAL_FRAME) || defined(CLEAN_VS_TERM_TRI)
+#define CLEAN_VS_WORLD_NORMAL   // 2 world normal
 #endif
 #if defined(CLEAN_VS_NORMAL_FRAME) || (defined(CLEAN_DEPTH_MOTION) && !defined(CLEAN_NO_PREV_NORMAL))
 #define CLEAN_VS_RAW_UV         // 8 raw UV (clean_receiver_normal.glsl reads v_uv_raw for attached)
@@ -327,8 +330,10 @@ layout(location = 18) flat out uint v_akdraw;
 // OBJECT ALPHA SELF-DEPTH (clean_blend_depth_rule.glsl): the PRIM key -- a hash of the instance's model
 // matrix, which every face of one prim shares (one face per instance). Read by the alpha-blend FS and
 // the object self-depth pre-pass only.
-#ifdef CLEAN_VS_NORMAL_FRAME
+#ifdef CLEAN_VS_WORLD_NORMAL
 layout(location = 2)      out vec3 v_world_normal;
+#endif
+#ifdef CLEAN_VS_NORMAL_FRAME
 layout(location = 7)      out vec4 v_world_tangent; // (6 is the particle glow slot)
 #endif
 #ifdef CLEAN_VS_RAW_UV
@@ -586,6 +591,8 @@ void main()
     const vec2 inst_uvoff = vs_inst[gl_InstanceIndex].uvoff;
     const mat4 inst_uv = mat4(vec4(inst_uvlin.xy, 0.0, 0.0), vec4(inst_uvlin.zw, 0.0, 0.0),
                               vec4(0.0, 0.0, 1.0, 0.0), vec4(inst_uvoff, 0.0, 1.0));
+#elif defined(CLEAN_VS_TERM_TRI)
+    normal = qvOctDecode(a_onrm);
 #endif
 #ifdef CLEAN_VS_NORMAL_FRAME
     tangent = ((a_qpos.w & 1) != 0) ? vec4(qvOctDecode(a_otan), (a_qpos.w & 2) != 0 ? -1.0 : 1.0) : vec4(0.0);
@@ -669,7 +676,7 @@ void main()
     }
 #endif   // !CLEAN_NO_PREV_NORMAL
 #endif   // CLEAN_VS_PREV_POS
-#ifdef CLEAN_VS_NORMAL_FRAME
+#ifdef CLEAN_VS_WORLD_NORMAL
     // Normals via the normal matrix (inverse transpose, as LL's normal_matrix): the
     // cofactor of mat3(M) scaled by sign(det) -- mat3(M) alone skewed normals on
     // non-uniformly scaled objects.

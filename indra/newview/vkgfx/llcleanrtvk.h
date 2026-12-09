@@ -755,6 +755,9 @@ private:
     std::vector<uint32_t> mTexOpaqueCpu;
     GpuBuffer mTexOpaque[3];
     uint32_t  mTexOpaqueGen = ~0u, mTexOpaqueBuilt = 0, mTexOpaqueCount = 0;
+    uint32_t  mTexOpaqueCpuVer = 0;
+    uint32_t  mTexOpaqueSlotVer[3] = {};
+    uint64_t  mTexOpaqueSlotSerial[3] = {};
     bool      mTexOpaqueOn = false;   // this frame binds mTexOpaque[slot] (else the zeroed dummy)
     void texOpaqueUpdate();
     // #1007 rigged refit cadence + pose skip (llcleanrtvk.cpp "POSE SKIP"), this frame's
@@ -866,7 +869,12 @@ private:
     bool ensureDebugPipe(VkFormat format);
     VkDescPool mPool;   // layout-sized + accounted (vk_descpool.h)
     VkDescriptorSet mSetComp[3] = {}, mSetRT[3] = {};
-    std::vector<uint64_t> mSetKeyComp[3], mSetKeyRT[3];   // handles last written per set
+    static constexpr uint32_t kRtKeyLen = 17;
+    uint64_t mSetKeyComp[3][kCompBindings] = {};          // GpuBuffer::serial last written per compute set
+    uint64_t mSetKeyRT[3][kRtKeyLen] = {};                // serial/handle key last written per RT set
+    bool mSetCompValid[3] = {false, false, false};
+    bool mSetRTValid[3] = {false, false, false};
+    uint64_t mTlasSerial = 0;                             // monotonic serial bumped on every mTlas create
     bool mSetRTDepth[3] = {false, false, false};          // RT set binding 7 (raster depth) written
 
     // ---- RT SCENE AUDIT (#874, llcleanrtaudit.cpp) ----
