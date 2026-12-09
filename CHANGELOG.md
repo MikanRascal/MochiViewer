@@ -1,5 +1,19 @@
 # Mochi Viewer Changelog
 
+## v1.7.1 (2026-12-09)
+
+### UI, Theme & Usability Fixes
+- **Mochi Dark & Mochi Light themes (`UIKitTheme`):** Added `Mochi Dark` (`UIKitTheme = 2`, default) and `Mochi Light` (`UIKitTheme = 3`) themes across all RmlUi windows and exposed a live Interface theme selector in `Preferences > Interface > Skins`.
+- **Camera controls floater (`floater_camera.xml`, `panel_camera_item.xml`, `llfloatercamera.cpp`):** Rebuilt the collapsed camera bar layout (`422x104`), replaced the three duplicate solid-white preset icons with authored `cam-front.svg`, `cam-side.svg`, and `cam-back.svg` stroke icons, fixed `LLPanelCameraItem` bottom-up icon positioning, cleared the `[X]` close button overlap, and widened the `0 deg` / `90 deg` roll buttons.
+- **Minimap avatar markers (`llworldmapview.cpp`, `llnetmap.cpp`):** Added dark contrasting outlines behind radar dots, above/below markers, and the self arrow so clustered avatars remain distinct on green terrain.
+- **People list sorting (`ssnewuipeople.cpp`, `ssnewuipeoplelist.h`):** Sorted Friends into explicit `Online` and `Offline` sections with counts while preserving alphabetical ordering within each group.
+- **Profile panel & texture preview (`ssnewuiprofile.cpp`, `ssnewuiprofiledocs.h`, `ssnewuiimagepreview.cpp`):** Replaced the circular 88dp `BOOST_ICON` profile thumbnail with a rounded-square 512dp `BOOST_PREVIEW` photo, added click-to-zoom full texture preview for profile, first-life, and pick images, stopped username truncation at scaled UI densities, and expanded the `About you` (`240dp`) and `First life` (`200dp`) bio editors.
+- **Chat panel & hover-card image quality (`ssnewuiavatar.cpp`, `ssnewuichatcards.cpp`, `ssnewuiwindowdocs.h`):** Switched avatar hover cards, person cards, and inline chat/place image previews from 32x32-downscaled `BOOST_ICON` to `BOOST_PREVIEW` (`512x512` demand with resident-icon loading fallback), made `#avatarHoverCard` opaque (`$solidRaised`), and tightened New UI Chat outer padding, rail gutter, line-height, group headers, compose bar, and Contacts row density.
+- **Avatar nametag visibility (`llhudnametag.cpp`, `llvoavatar.cpp`, `llvoavatar.h`):** Removed the permanent `mLOD >= 3` visibility death latch, fixed the `mPositionOffset` off-screen frustum latch and invalid behind-camera screen-projection clamping, kept offset damping active during fast camera movement, fixed delayed display-name fallback before UDP NV pairs arrive, passed `new_name` by reference to `idleUpdateNameTagText` for alpha sync, and guarded against stale zero drawable extents hiding nearby tags.
+
+### CI & Release Automation
+- Added `.github/workflows/ci.yml` (source regression checks and Vulkan GLSL SPIR-V compile verification on pushes and PRs) and `.github/workflows/release.yml` (automated Windows x64 and Linux x86_64 tagged builds with SHA256SUMS published to GitHub Releases).
+
 ## v1.7.0-mochi.1 (2026-12-09)
 
 Forked from Slipstream Viewer `1.7.0` (`8fbad18ce7`). Scope: 150+ files changed across the Vulkan C++ backend, GLSL compute/raster shaders, native Windows x64 build pipeline, and Mochi/ReiWorks branding.

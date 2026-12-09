@@ -30,7 +30,7 @@
 namespace
 {
 constexpr size_t kPlaces = 32;
-constexpr F32 kPictureArea = 256.f * 144.f;
+constexpr F32 kPictureArea = 512.f * 512.f;
 
 struct Place final : LLRemoteParcelInfoObserver
 {
@@ -94,7 +94,10 @@ std::string inlineAsset(const LLUUID& asset)
         ImageEntry next;
         next.asset = asset; next.used = now;
         sNextImage = now + .25;
-        next.texture = LLViewerTextureManager::getFetchedTexture(asset, FTT_DEFAULT, true, LLGLTexture::BOOST_ICON);
+        LLViewerFetchedTexture* fetched = LLViewerTextureManager::getFetchedTexture(asset, FTT_DEFAULT, true, LLGLTexture::BOOST_PREVIEW);
+        if (fetched && fetched->getBoostLevel() < LLGLTexture::BOOST_PREVIEW)
+            fetched->setBoostLevel(LLGLTexture::BOOST_PREVIEW);
+        next.texture = fetched;
         *entry = std::move(next);
     }
     entry->used = now;
@@ -105,8 +108,10 @@ std::string inlineAsset(const LLUUID& asset)
 std::string picture(const LLUUID& id)
 {
     if (id.isNull()) return {};
-    return SSRmlUiAtlas::instance().viewerImageSource(
-        LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_ICON), kPictureArea);
+    LLViewerFetchedTexture* fetched = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_PREVIEW);
+    if (fetched && fetched->getBoostLevel() < LLGLTexture::BOOST_PREVIEW)
+        fetched->setBoostLevel(LLGLTexture::BOOST_PREVIEW);
+    return SSRmlUiAtlas::instance().viewerImageSource(fetched, kPictureArea);
 }
 
 Place* place(const std::string& url)

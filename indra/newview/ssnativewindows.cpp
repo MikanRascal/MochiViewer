@@ -341,12 +341,12 @@ void markActive(Entry* active)
 
 U32 currentTheme()
 {
-    return gSavedSettings.getU32("UIKitTheme") == 1 ? 1u : 0u;
+    return SSNewUIKit::themeSetting(SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme")));
 }
 
 SSNewUIKit::Tokens tokens(U32 theme)
 {
-    return SSNewUIKit::tokens(theme == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, true);
+    return SSNewUIKit::tokens(SSNewUIKit::themeFromSetting(theme), true);
 }
 
 Rml::ElementDocument* load(Entry& e)

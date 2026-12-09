@@ -725,6 +725,7 @@ void LLHUDNameTag::updateVisibility()
     if (mSourceObject->isDead())
     {
         mVisible = false;
+        mPositionOffset.clearVec();
         return;
     }
 
@@ -736,6 +737,7 @@ void LLHUDNameTag::updateVisibility()
     if (dir_from_camera * LLViewerCamera::getInstance()->getAtAxis() <= 0.f)
     { //text is behind camera, don't render
         mVisible = false;
+        mPositionOffset.clearVec();
         return;
     }
 
@@ -750,10 +752,17 @@ void LLHUDNameTag::updateVisibility()
 
     mLastDistance = (mPositionAgent - LLViewerCamera::getInstance()->getOrigin()).magVec();
 
-    if (mLOD >= 3 || !mTextSegments.size() || (mDoFade && (mLastDistance > mFadeDistance + mFadeRange)))
+    // Coverage LOD (mLOD == 3) trims chat bubble lines via getMaxLines(), never hides the name tag itself.
+    if (!mTextSegments.size() || (mDoFade && (mLastDistance > mFadeDistance + mFadeRange)))
     {
         mVisible = false;
+        mPositionOffset.clearVec();
         return;
+    }
+
+    if (!mPositionOffset.isFinite())
+    {
+        mPositionOffset.clearVec();
     }
 
     LLVector3 x_pixel_vec;
@@ -766,11 +775,19 @@ void LLHUDNameTag::updateVisibility()
             (y_pixel_vec * mPositionOffset.mV[VY]);
 
     mOffscreen = false;
-    if (!LLViewerCamera::getInstance()->sphereInFrustum(render_position, mRadius))
+    const F32 frustum_radius = llmax(mRadius, 0.5f);
+    if (!LLViewerCamera::getInstance()->sphereInFrustum(render_position, frustum_radius))
     {
-        if (!mVisibleOffScreen || sWorldBillboards)   // (#1133 VR: no bubble pinned to an edge)
+        // A stale overlap or screen-clamp offset must not cull a tag whose anchor is in view.
+        if (LLViewerCamera::getInstance()->sphereInFrustum(mPositionAgent, frustum_radius))
+        {
+            mPositionOffset.clearVec();
+            render_position = mPositionAgent;
+        }
+        else if (!mVisibleOffScreen || sWorldBillboards)   // (#1133 VR: no bubble pinned to an edge)
         {
             mVisible = false;
+            mPositionOffset.clearVec();
             return;
         }
         else
@@ -797,10 +814,18 @@ LLVector2 LLHUDNameTag::updateScreenPos(LLVector2 &offset, const LLVector3& x_pi
     LLCoordGL screen_pos;
     LLVector2 screen_pos_vec;
     LLVector3 world_pos = mPositionAgent + (offset.mV[VX] * x_pixel_vec) + (offset.mV[VY] * y_pixel_vec);
-    if (!LLViewerCamera::getInstance()->projectPosAgentToScreen(world_pos, screen_pos, false) && mVisibleOffScreen)
+    if (!LLViewerCamera::getInstance()->projectPosAgentToScreen(world_pos, screen_pos, false))
     {
-        // bubble off-screen, so find a spot for it along screen edge
-        LLViewerCamera::getInstance()->projectPosAgentToScreenEdge(world_pos, screen_pos);
+        if (mVisibleOffScreen)
+        {
+            // bubble off-screen, so find a spot for it along screen edge
+            LLViewerCamera::getInstance()->projectPosAgentToScreenEdge(world_pos, screen_pos);
+        }
+        else
+        {
+            // Do not derive a screen-space clamp delta from a failed or behind-camera projection.
+            return LLVector2::zero;
+        }
     }
 
     screen_pos_vec.setVec((F32)screen_pos.mX, (F32)screen_pos.mY);
@@ -831,7 +856,12 @@ LLVector2 LLHUDNameTag::updateScreenPos(LLVector2 &offset, const LLVector3& x_pi
     {
         return offset;
     }
-    return offset + (screen_center - LLVector2((F32)screen_pos.mX, (F32)screen_pos.mY));
+    LLVector2 result = offset + (screen_center - LLVector2((F32)screen_pos.mX, (F32)screen_pos.mY));
+    const F32 max_dx = llmax((F32)visible_rect.getWidth(), 1.f);
+    const F32 max_dy = llmax((F32)visible_rect.getHeight(), 1.f);
+    result.mV[VX] = llclamp(result.mV[VX], -max_dx, max_dx);
+    result.mV[VY] = llclamp(result.mV[VY], -max_dy, max_dy);
+    return result;
 }
 
 // static
@@ -923,6 +953,7 @@ void LLHUDNameTag::updateAll()
     for (text_it = sTextObjects.begin(); text_it != sTextObjects.end(); ++text_it)
     {
         LLHUDNameTag* textp = (*text_it);
+        textp->setLOD(0);
         textp->mTargetPositionOffset.clearVec();
         textp->updateSize();
         textp->updateVisibility();
@@ -987,6 +1018,12 @@ void LLHUDNameTag::updateAll()
     F32 camera_vel = (F32)LLTrace::get_frame_recording().getLastRecording().getPerSec(*camera_vel_stat);
     if (camera_vel > MAX_STABLE_CAMERA_VELOCITY)
     {
+        // Skip overlap pushes while the camera moves fast, but still relax existing offsets.
+        const F32 interp = LLSmoothInterpolation::getInterpolant(POSITION_DAMPING_TC);
+        for (LLHUDNameTag* textp : sVisibleTextObjects)
+        {
+            textp->mPositionOffset = lerp(textp->mPositionOffset, textp->mTargetPositionOffset, interp);
+        }
         return;
     }
 

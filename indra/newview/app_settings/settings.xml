@@ -162,10 +162,10 @@ newui:upload</string></map>
     <key>UIKitTheme</key>
     <map>
       <key>Comment</key>
-      <string>New interface kit theme: 0 dark, 1 light. Camera mode reads it; the rest of the new interface adopts it later.</string>
+      <string>New interface kit theme: 0 Slipstream Dark, 1 Slipstream Light, 2 Mochi Dark, 3 Mochi Light.</string>
       <key>Persist</key><integer>1</integer>
       <key>Type</key><string>U32</string>
-      <key>Value</key><integer>0</integer>
+      <key>Value</key><integer>2</integer>
     </map>
     <key>UINewBarAtBottom</key>
     <map>

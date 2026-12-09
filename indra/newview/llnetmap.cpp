@@ -1042,8 +1042,16 @@ void LLNetMap::draw()
         LLUIImagePtr you = LLWorldMapView::sAvatarYouLargeImage;
         if (you)
         {
-            you->draw(ll_round(pos_map.mV[VX] - mDotRadius),
-                      ll_round(pos_map.mV[VY] - mDotRadius),
+            S32 you_x = ll_round(pos_map.mV[VX] - mDotRadius);
+            S32 you_y = ll_round(pos_map.mV[VY] - mDotRadius);
+            S32 outline = llmax(1, ll_round(mDotRadius * 0.28f));
+            you->draw(you_x - outline,
+                      you_y - outline,
+                      dot_width + outline * 2,
+                      dot_width + outline * 2,
+                      LLColor4(0.05f, 0.06f, 0.09f, 0.92f));
+            you->draw(you_x,
+                      you_y,
                       dot_width,
                       dot_width);
 

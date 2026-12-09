@@ -1342,8 +1342,27 @@ void LLWorldMapView::drawAvatar(F32 x_pixels,
         }
     }
     S32 dot_width = ll_round(dot_radius * 2.f);
-    dot_image->draw(ll_round(x_pixels - dot_radius),
-                    ll_round(y_pixels - dot_radius),
+    S32 dot_x = ll_round(x_pixels - dot_radius);
+    S32 dot_y = ll_round(y_pixels - dot_radius);
+    S32 outline = llmax(1, ll_round(dot_radius * 0.28f));
+    LLColor4 outline_color(0.05f, 0.06f, 0.09f, color.mV[VALPHA] * 0.92f);
+    if (dot_image == sAvatarLevelImage)
+    {
+        dot_image->draw(dot_x - outline,
+                        dot_y - outline,
+                        dot_width + outline * 2,
+                        dot_width + outline * 2,
+                        outline_color);
+    }
+    else
+    {
+        dot_image->draw(dot_x - outline, dot_y, dot_width, dot_width, outline_color);
+        dot_image->draw(dot_x + outline, dot_y, dot_width, dot_width, outline_color);
+        dot_image->draw(dot_x, dot_y - outline, dot_width, dot_width, outline_color);
+        dot_image->draw(dot_x, dot_y + outline, dot_width, dot_width, outline_color);
+    }
+    dot_image->draw(dot_x,
+                    dot_y,
                     dot_width,
                     dot_width,
                     color);

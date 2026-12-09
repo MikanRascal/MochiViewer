@@ -282,7 +282,7 @@ public:
     void            idleUpdateLipSync(bool voice_enabled);
     void            idleUpdateLoadingEffect();
     void            idleUpdateNameTag(const LLVector3& root_pos_last);
-    void            idleUpdateNameTagText(bool new_name);
+    void            idleUpdateNameTagText(bool& new_name);
     void            idleUpdateNameTagAlpha(bool new_name, F32 alpha);
     // #703 (decision 20): the name's colour (llnametagrules.h's precedence) and whether the
     // friend icon follows it (only while SLFriendIcon is on; off: the friend colour alone).

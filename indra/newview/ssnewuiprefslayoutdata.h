@@ -423,6 +423,7 @@ inline const ChoiceSource kChoiceSources[] = {
  {"RenderVKSelectionStyle", "Classic\nOutline\nWireframe", "0\n1\n2", false},
  {"Language", "English\nDansk (Danish) - Beta\nDeutsch (German) - Beta\nEspa\u00f1ol (Spanish) - Beta\nFran\u00e7ais (French) - Beta\nItaliano (Italian) - Beta\nPolski (Polish) - Beta\nPortugu\u00eas (Portuguese) - Beta\n\u0420\u0443\u0441\u0441\u043a\u0438\u0439 (Russian) - Beta\nT\u00fcrk\u00e7e (Turkish) - Beta\n\u65e5\u672c\u8a9e (Japanese) - Beta\n\u6b63\u9ad4\u4e2d\u6587 (Traditional Chinese) - Beta", "en\nda\nde\nes\nfr\nit\npl\npt\nru\ntr\nja\nzh", false},
  {"AvatarNameTagMode", "Off\nOn\nShow briefly", "0\n1\n2", false},
+ {"UIKitTheme", "Slipstream Dark\nSlipstream Light\nMochi Dark\nMochi Light", "0\n1\n2\n3", false},
  {"InventorySystemFolderIconStyle", "System folders: item icons\nSystem folders: colored folders", "0\n1", false},
  {"ScriptDialogLimitations", "One per Object\nOne per Channel\nOne per Channel for Attachments\nOne per Channel for HUDs\nUnconstrained for HUDs\nUnconstrained", "0\n1\n2\n3\n4\n5", false},
  {"ShowScriptErrorsLocation", "Nearby chat\nSeparate window", "0\n1", false},

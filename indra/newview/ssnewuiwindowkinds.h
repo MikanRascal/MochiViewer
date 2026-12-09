@@ -109,6 +109,7 @@ bool ssNewUIGesturePickSideButton(EMouseClickType button, MASK mask, bool down);
 // refused as the classic window would be: nothing opens); false while it is not routed (the new interface off or
 // abandoned, or the classic row's bypass): the classic window opens.
 bool ssNewUIShowImagePreview(const std::string& url, bool toggle = false);
+void ssNewUIShowTexturePreview(const LLUUID& textureId, const std::string& title = std::string());
 bool ssNewUIIsImagePreview(const SSNewUIWindow* w);
 // Its where menu's classic row: the classic window for the same link opens once, in its place.
 void ssNewUIOpenClassicImagePreview(SSNewUIWindow* w);

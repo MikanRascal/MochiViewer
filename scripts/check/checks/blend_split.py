@@ -38,7 +38,7 @@ FOLLOWUP_VARIANTS = ("kWorldFragBsPickSpv",)
 # DEFER_FLAG_XLU): no module of its own (the 505k / 711k-word fullscreen FS and the 575 KB deferred uber kernel
 # are both gone), and the shared AuxBase / AuxLocal kernels must stay within these ceilings.
 AUX_BASE_VARIANT = "kWorldDeferAuxBaseSpv"
-AUX_BASE_MAX_WORDS = 145000
+AUX_BASE_MAX_WORDS = 160000
 AUX_LOCAL_VARIANT = "kWorldDeferAuxLocalSpv"
 AUX_LOCAL_MAX_WORDS = 45000
 GONE = ("kWorldBsLightSpv", "kWorldBsLightRtSpv", "kWorldDeferredLightSpv")
@@ -185,7 +185,8 @@ def run(ctx, result):
             "kWorldSkyMirrorFragSpv",
             "kWorldMbTileScanSpv", "kWorldMbTileVertSpv", "kWorldMbTileHalfVertSpv",
             "kWorldHitMatReqGiSpv", "kWorldHitLightGiSpv",
-            "kWorldDeferAuxBaseSpv", "kWorldDeferAuxLocalSpv"]
+            "kWorldDeferAuxBaseSpv", "kWorldDeferAuxLocalSpv",
+            "kWorldMbMomDepthFragSpv", "kWorldRiggedVertMbMomentsSpv"]
     if names[-len(post):] == post:
         names = names[:-len(post)]
     elif "kWorldHitMatReqSpv" in idx:

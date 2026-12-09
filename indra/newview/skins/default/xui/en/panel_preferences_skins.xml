@@ -322,10 +322,49 @@ Jan 1, 2001
    left="30"
    name="font_restart_note"
    text_color="LabelDisabledColor"
-   top_pad="12"
+   top_pad="10"
    width="460">
     Font changes apply immediately. If some text looks off, reopen its window.
   </text>
+  <text
+   type="string"
+   length="1"
+   follows="left|top"
+   height="16"
+   layout="topleft"
+   left="30"
+   name="ui_kit_theme_label"
+   top_pad="8"
+   width="120">
+    Interface theme:
+  </text>
+  <combo_box
+   control_name="UIKitTheme"
+   follows="left|top"
+   height="22"
+   layout="topleft"
+   left="150"
+   name="ui_kit_theme_combo"
+   tool_tip="Color theme for the new interface panels, bars, and overlays. Applies immediately."
+   top_delta="-3"
+   width="220">
+    <combo_box.item
+     label="Slipstream Dark"
+     name="ui_theme_slipstream_dark"
+     value="0" />
+    <combo_box.item
+     label="Slipstream Light"
+     name="ui_theme_slipstream_light"
+     value="1" />
+    <combo_box.item
+     label="Mochi Dark"
+     name="ui_theme_mochi_dark"
+     value="2" />
+    <combo_box.item
+     label="Mochi Light"
+     name="ui_theme_mochi_light"
+     value="3" />
+  </combo_box>
   <check_box
    control_name="UsePieMenu"
    follows="left|top"

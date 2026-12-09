@@ -38492,6 +38492,69 @@
     },
     {
       "file": "panel_preferences_skins.xml",
+      "name": "ui_kit_theme_combo",
+      "kind": "combo_box",
+      "label": "Interface theme",
+      "label_source": "preceding text (association candidate)",
+      "path": "Skins",
+      "binding": "UIKitTheme",
+      "scope": "global",
+      "restart_hint": false,
+      "options": [
+        "Slipstream Dark",
+        "Slipstream Light",
+        "Mochi Dark",
+        "Mochi Light"
+      ],
+      "area": "Interface",
+      "group": "Skins",
+      "ancestors": [
+        "pref core",
+        "skins"
+      ],
+      "instance_name": "ui_kit_theme_combo",
+      "occurrence": 0,
+      "tooltip": "Color theme for the new interface panels, bars, and overlays: Slipstream Dark, Slipstream Light, Mochi Dark, or Mochi Light. Applies immediately.",
+      "restart": "",
+      "minimum": "",
+      "maximum": "",
+      "increment": "",
+      "password": false,
+      "xui_hidden": false,
+      "choices": [
+        {
+          "label": "Slipstream Dark",
+          "value": "0",
+          "enabled": true
+        },
+        {
+          "label": "Slipstream Light",
+          "value": "1",
+          "enabled": true
+        },
+        {
+          "label": "Mochi Dark",
+          "value": "2",
+          "enabled": true
+        },
+        {
+          "label": "Mochi Light",
+          "value": "3",
+          "enabled": true
+        }
+      ],
+      "owner": "preferences",
+      "feature": "",
+      "action_owner": "",
+      "numeric": false,
+      "tab": "Skins and fonts",
+      "tip_low": "",
+      "tip_high": "",
+      "tip_cost": "",
+      "tip_own": true
+    },
+    {
+      "file": "panel_preferences_skins.xml",
       "name": "skin_list",
       "kind": "scroll_list",
       "label": "Select a skin",
@@ -54230,7 +54293,7 @@
       "file": "floater_sl_telemetry.xml",
       "name": "endpoint",
       "kind": "text",
-      "label": "POST https://slipstreamviewer.org/api/telemetry/v1 Content-Type: application/json; X-Slipstream-Version; X-Slipstream-Timestamp; X-Slipstream-Signature",
+      "label": "Usage statistics endpoint disabled in this build. Content-Type: application/json; X-Slipstream-Version; X-Slipstream-Timestamp; X-Slipstream-Signature",
       "binding": "",
       "scope": "action",
       "area": "Report a problem",
@@ -54627,7 +54690,7 @@
       ],
       "instance_name": "discord_icon",
       "occurrence": 0,
-      "tooltip": "Join the [APP_NAME] Discord server",
+      "tooltip": "",
       "restart": "",
       "minimum": "",
       "maximum": "",
@@ -54849,7 +54912,7 @@
       "file": "floater_about.xml",
       "name": "tpv_intro",
       "kind": "text",
-      "label": "Slipstream includes code from other open source viewers, used under the LGPL 2.1:",
+      "label": "Mochi includes code from Slipstream and other open source viewers, used under the LGPL 2.1:",
       "binding": "",
       "scope": "action",
       "area": "About Slipstream",
@@ -57286,7 +57349,7 @@
     }
   ],
   "meta_placements": 340,
-  "source_placements": 964,
+  "source_placements": 965,
   "supplemental_placements": 4,
   "baseline_placements": 955,
   "baseline_keys": 653

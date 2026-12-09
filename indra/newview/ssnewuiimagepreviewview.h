@@ -21,7 +21,7 @@ struct View
     bool        loading = true, failed = false, ready = false;
     std::string reason;       // a failure's reason (never empty when failed)
     std::string info;         // "640 × 400 PNG · 52.3 KB", or a passing note ("Link copied")
-    bool        canSave = false;
+    bool        canSave = false, web = true;
     // the words (strings.xml NewUIImage*; English here for the lab)
     std::string wOpen = "Open in browser", wSave = "Save to disk", wLoading = "Loading image…", wFailed = "Couldn't load this image";
 };
@@ -38,6 +38,7 @@ inline bool bind(Rml::DataModelConstructor& m, View& v, const ssparts::Dispatch&
     ok &= bool(m.Bind("reason", &v.reason));
     ok &= bool(m.Bind("info", &v.info));
     ok &= bool(m.Bind("canSave", &v.canSave));
+    ok &= bool(m.Bind("web", &v.web));
     ok &= bool(m.Bind("wOpen", &v.wOpen));
     ok &= bool(m.Bind("wSave", &v.wSave));
     ok &= bool(m.Bind("wLoading", &v.wLoading));

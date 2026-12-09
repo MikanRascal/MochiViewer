@@ -482,8 +482,11 @@ private:
             e.folded = fold(e.group || !e.resident ? e.name : ssnewui::newuiAvatarSearch(e.id));
             e.sortName = e.group || !e.resident ? e.name : ssnewui::newuiAvatarSortName(e.id);
         }
-        std::stable_sort(out.begin(),out.end(),[](const Entry& a,const Entry& b)
-            { return LLStringUtil::compareDict(a.sortName,b.sortName)<0; });
+        std::stable_sort(out.begin(), out.end(), [view = mV.view](const Entry& a, const Entry& b) {
+            if (view == Friends && a.online != b.online)
+                return a.online;
+            return LLStringUtil::compareDict(a.sortName, b.sortName) < 0;
+        });
         if (mV.view == Nearby)
         {
             // Decision 19: the place groups (first fit), then nearest (people at one
@@ -526,6 +529,14 @@ private:
             for (const size_t i : mShown)
                 items.push_back(item(mAll[i], false));
             mLines = sspeople::lines(items, mChatRange);
+        }
+        else if (mV.view == Friends)
+        {
+            std::vector<bool> online;
+            online.reserve(mShown.size());
+            for (const size_t i : mShown)
+                online.push_back(mAll[i].online);
+            mLines = sspeople::friendLines(online);
         }
         else
             mLines = sspeople::plainLines(mShown.size());
@@ -677,7 +688,7 @@ private:
             if (line.header)
             {
                 r.header = true;
-                r.name   = sspeople::groupLabel(line.group);
+                r.name   = mV.view == Friends ? sspeople::friendGroupLabel(line.group) : sspeople::groupLabel(line.group);
                 r.sub    = std::to_string(line.count);
                 continue;
             }

@@ -9,7 +9,7 @@
  can_minimize="false"
  can_collapse="false"
  can_close="true"
- height="86"
+ height="104"
  layout="topleft"
  name="camera_floater"
  help_topic="camera_floater"
@@ -17,7 +17,7 @@
  single_instance="true"
  chrome="true"
  save_rect="true"
- width="370">
+ width="422">
     <floater.string
      name="rotate_tooltip">
         Rotate Camera Around Focus
@@ -45,14 +45,14 @@
     bottom="-1" />
     <panel
      border="false"
-     height="84"
+     height="102"
      layout="topleft"
      left_pad="0"
      top="1"
      name="buttons"
-     width="23">
+     width="24">
         <button
-         height="28"
+         height="34"
          label=""
          layout="topleft"
          left="0"
@@ -62,9 +62,9 @@
          tab_stop="false"
          tool_tip="Collapse / Expand"
          top="0"
-         width="23" />
+         width="24" />
         <button
-         height="28"
+         height="34"
          label=""
          layout="topleft"
          left_delta="0"
@@ -73,12 +73,12 @@
          tab_stop="false"
          tool_tip="Save current camera position and focus"
          top_pad="0"
-         width="23">
+         width="24">
          <button.commit_callback
            function="Camera.SavePosition"/>
         </button>
         <button
-         height="28"
+         height="34"
          label=""
          layout="topleft"
          top_pad="0"
@@ -87,54 +87,54 @@
          name="restore_cam_pos_btn"
          tab_stop="false"
          tool_tip="Restore saved camera position and focus"
-         width="23">
+         width="24">
          <button.commit_callback
            function="Camera.RestorePosition"/>
         </button>
     </panel>
     <panel
      border="false"
-     height="86"
+     height="104"
      layout="topleft"
-     left_pad="1"
+     left_pad="2"
      top="0"
      mouse_opaque="false"
      name="controls"
-     width="180">
+     width="194">
          <!--TODO: replace + - images -->
          <panel
             border="false"
             class="camera_zoom_panel"
-            height="84"
+            height="104"
             layout="topleft"
             left="0"
             mouse_opaque="false"
             name="zoom"
             top="0"
-            width="179"
+            width="194"
             visible="true">
            <joystick_rotate
               follows="top|left"
-              height="78"
+              height="70"
               layout="topleft"
-              left="0"
+              left="9"
               name="cam_rotate_stick"
               quadrant="left"
               sound_flags="3"
               visible="true"
               tool_tip="Orbit camera around focus"
-              top="3"
-              width="78" /> 
+              top="5"
+              width="70" />
            <button
               follows="top|left"
               height="18"
               image_selected="VirtualTrackball_Rotate_Left_Active"
               image_unselected="VirtualTrackball_Rotate_Left"
               layout="topleft"
-              left_delta="0"
+              left="0"
               name="roll_left"
-              width="18"
-              top="66">
+              width="16"
+              top="80">
              <commit_callback
                 function="Camera.roll_left" />
              <mouse_held_callback
@@ -143,29 +143,29 @@
            <!-- roll reset / 90 degree portrait (ported from GunMetal-DX, v0.3.0 cf5f1f4) -->
            <button
               follows="top|left"
-              height="14"
+              height="18"
               layout="topleft"
-              left="19"
+              left="17"
               name="roll_reset"
               label="0°"
               font="SansSerifSmall"
               tool_tip="Reset camera roll to 0°"
-              width="19"
-              top="68">
+              width="24"
+              top="80">
              <commit_callback
                 function="Camera.roll_reset" />
            </button>
            <button
               follows="top|left"
-              height="14"
+              height="18"
               layout="topleft"
-              left_pad="1"
+              left="42"
               name="roll_portrait"
               label="90°"
               font="SansSerifSmall"
               tool_tip="Toggle camera roll to 90° (portrait)"
-              width="20"
-              top="68">
+              width="30"
+              top="80">
              <commit_callback
                 function="Camera.roll_portrait" />
            </button>
@@ -175,15 +175,15 @@
               image_selected="VirtualTrackball_Rotate_Right_Active"
               image_unselected="VirtualTrackball_Rotate_Right"
               layout="topleft"
-              left="60"
+              left="73"
               name="roll_right"
-              width="18"
-              top="66">
+              width="16"
+              top="80">
              <commit_callback
                 function="Camera.roll_right" />
              <mouse_held_callback
                 function="Camera.roll_right" />
-           </button>                     
+           </button>
            <button
               follows="top|left"
               height="18"
@@ -191,24 +191,25 @@
               image_selected="AddItem_Press"
               image_unselected="AddItem_Off"
               layout="topleft"
-              left_pad="1"
+              left="94"
               name="zoom_plus_btn"
               width="18"
-              top="3">
+              top="6">
              <commit_callback
                 function="Zoom.plus" />
              <mouse_held_callback
                 function="Zoom.plus" />
            </button>
            <slider_bar
-              height="42"
+              height="52"
               layout="topleft"
+              left="94"
               name="zoom_slider"
               orientation="vertical"
               tool_tip="Zoom camera toward focus"
-              top_pad="0"
+              top="26"
               min_val="0"
-              max_val="1" 
+              max_val="1"
               width="18">
              <commit_callback function="Slider.value_changed"/>
            </slider_bar>
@@ -219,8 +220,9 @@
               image_selected="MinusItem_Press"
               image_unselected="MinusItem_Off"
               layout="topleft"
+              left="94"
               name="zoom_minus_btn"
-              top_pad="0"
+              top="80"
               width="18">
              <commit_callback
                 function="Zoom.minus" />
@@ -229,33 +231,38 @@
            </button>
          <joystick_track
          follows="top|left"
-         height="78"
+         height="76"
          image_selected="Cam_Tracking_In"
          image_unselected="Cam_Tracking_Out"
          layout="topleft"
-         left_pad="1"
+         left="116"
          name="cam_track_stick"
          quadrant="left"
          scale_image="false"
          sound_flags="3"
          tool_tip="Move camera up and down, left and right"
-         top="3"
-         width="78"/>
+         top="14"
+         width="76"/>
         </panel>
     </panel>
     <panel
      follows="all"
-     height="86"
+     height="104"
      layout="topleft"
      left_pad="2"
      name="buttons_panel"
      mouse_opaque="false"
      top="0"
-     width="155">
+     width="192">
     <panel_camera_item
+      follows="top|left"
+      layout="topleft"
       name="front_view"
       tool_tip="Front View"
-      width="23">
+      left="2"
+      top="8"
+      height="26"
+      width="26">
       <panel_camera_item.mousedown_callback
         function="CameraPresets.ChangeView"
         parameter="Front View" />
@@ -265,9 +272,13 @@
         image_name="Cam_Preset_Front_On" />
     </panel_camera_item>
     <panel_camera_item
+      follows="top|left"
+      layout="topleft"
       name="group_view"
       tool_tip="Side View"
-      width="23"
+      top="8"
+      height="26"
+      width="26"
       left_pad="3">
       <panel_camera_item.mousedown_callback
         function="CameraPresets.ChangeView"
@@ -278,9 +289,13 @@
         image_name="Cam_Preset_Side_On" />
     </panel_camera_item>
     <panel_camera_item
+      follows="top|left"
+      layout="topleft"
       name="rear_view"
       tool_tip="Rear View"
-      width="23"
+      top="8"
+      height="26"
+      width="26"
       left_pad="3">
       <panel_camera_item.mousedown_callback
         function="CameraPresets.ChangeView"
@@ -292,9 +307,13 @@
         image_name="Cam_Preset_Back_On" />
     </panel_camera_item>
     <panel_camera_item
+        follows="top|left"
+        layout="topleft"
         name="object_view"
         tool_tip="Object View"
-        width="23"
+        top="8"
+        height="26"
+        width="26"
         left_pad="3">
         <panel_camera_item.mousedown_callback
           function="CameraPresets.ChangeView"
@@ -305,9 +324,13 @@
           image_name="Object_View_On" />
       </panel_camera_item>
       <panel_camera_item
+        follows="top|left"
+        layout="topleft"
         name="mouselook_view"
         tool_tip="Mouselook View"
-        width="23"
+        top="8"
+        height="26"
+        width="26"
         left_pad="3">
         <panel_camera_item.mousedown_callback
           function="CameraPresets.ChangeView"
@@ -319,9 +342,13 @@
       </panel_camera_item>
       <!-- orthographic view (ported from GunMetal-DX, v0.3.0 cf5f1f4; Firestorm FSCameraOrtho) -->
       <panel_camera_item
+        follows="top|left"
+        layout="topleft"
         name="ortho_view"
         tool_tip="Orthographic View (Blender style: back to perspective when the camera moves)"
-        width="23"
+        top="8"
+        height="26"
+        width="26"
         left_pad="3">
         <panel_camera_item.mousedown_callback
           function="CameraPresets.ChangeView"
@@ -334,12 +361,12 @@
       <combo_box
         follows="top|left"
         layout="topleft"
-        height="23"
-        left="0"
+        height="24"
+        left="2"
         mouse_opaque="true"
         name="preset_combo"
-        top_pad="5"
-        width="131">
+        top="41"
+        width="144">
         <combo_list
         mouse_wheel_opaque="true"/>
         <combo_box.item
@@ -348,39 +375,41 @@
          value="default" />
       </combo_box>
       <button
-        height="18"
-        width="18"  
+        follows="top|left"
+        height="22"
+        width="22"
         layout="topleft"
         mouse_opaque="true"
         name="gear_btn"
         tool_tip="My Camera Presets"
-        top_delta="2"
-        left_pad="5" 
+        top="42"
+        left="151"
         image_overlay="Icon_Gear">
         <button.commit_callback
         function="CameraPresets.ShowPresetsList"/>
       </button>
       <button
         follows="top|left"
-        height="23"
+        height="24"
         label="Save as preset..."
         layout="topleft"
-        left="0"
+        left="2"
         name="save_preset_btn"
-        top_pad="5"
-        width="131">
+        top="72"
+        width="144">
         <button.commit_callback
           function="CameraPresets.Save"/>
       </button>
       <button
-        height="18"
-        width="18"  
+        follows="top|left"
+        height="22"
+        width="22"
         layout="topleft"
         mouse_opaque="true"
         name="precise_controls_btn"
         tool_tip="Use precise controls"
-        top_delta="2"
-        left_pad="5" 
+        top="73"
+        left="151"
         image_overlay="PanOrbit_Off">
         <button.commit_callback
         function="Floater.Toggle"

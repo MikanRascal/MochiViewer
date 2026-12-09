@@ -1847,8 +1847,9 @@ void showTip()
 Rml::ElementDocument* loadDocument(Rml::Context* context)
 {
     View& v = gView;
-    v.theme = gSavedSettings.getU32("UIKitTheme") == 1 ? 1u : 0u;
-    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(v.theme == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, false);
+    const SSNewUIKit::Theme t = SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme"));
+    v.theme = SSNewUIKit::themeSetting(t);
+    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(t, false);
     return context->LoadDocumentFromMemory(SSNewUIKit::themed(slpsdoc::rml().c_str(), tokens), "slphotostudio.rml");
 }
 
@@ -2103,7 +2104,7 @@ bool SLPhotoStudioView::sync(float density)
     }
     // a theme switch: the document again, its state kept
     static LLCachedControl<U32> s_theme(gSavedSettings, "UIKitTheme", 0);
-    if ((s_theme == 1 ? 1u : 0u) != v.theme)
+    if (SSNewUIKit::themeSetting(SSNewUIKit::themeFromSetting(s_theme())) != v.theme)
     {
         if (Rml::ElementDocument* fresh = loadDocument(v.context))
         {

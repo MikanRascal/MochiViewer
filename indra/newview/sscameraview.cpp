@@ -2570,9 +2570,10 @@ bool toRml(S32 x, S32 y, MASK mask)
 Rml::ElementDocument* loadDocument(Rml::Context* context)
 {
     View& v = gView;
-    v.theme = gSavedSettings.getU32("UIKitTheme") == 1 ? 1u : 0u;
+    const SSNewUIKit::Theme t = SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme"));
+    v.theme = SSNewUIKit::themeSetting(t);
     // Every text of this document sits on a surface (>= 0.92 alpha): no outline (the kit's rule).
-    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(v.theme == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, true);
+    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(t, true);
     // (the chat line's markup and rules put in: ssnewuichatfeeddocs.h, the stream over the world's too)
     static const std::string rml = SSNewUIChatFeedDocs::withLines(kCameraRml);
     Rml::ElementDocument* doc = context->LoadDocumentFromMemory(SSNewUIKit::themed(rml.c_str(), tokens), "sscamera.rml");
@@ -3659,7 +3660,7 @@ bool SSCameraView::sync(float density)
         markChanged();
     }
     static LLCachedControl<U32> s_theme(gSavedSettings, "UIKitTheme", 0);
-    if ((s_theme == 1 ? 1u : 0u) != v.theme)
+    if (SSNewUIKit::themeSetting(SSNewUIKit::themeFromSetting(s_theme())) != v.theme)
         retheme();
     if (LLView* root = LLUI::getInstance()->getRootView())
     {

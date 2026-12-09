@@ -32,8 +32,8 @@ inline constexpr const char* kImagePreviewRml = R"rml(<rml><head><title>image</t
 <div class="wfoot">
   <span class="info">{{info}}</span>
   <div class="spacer"></div>
-  <div id="ipsave" class="nbtn" data-class-off="!canSave" data-event-click="ipev('save')">{{wSave}}</div>
-  <div id="ipopen" class="nbtn accent" data-event-click="ipev('open')">{{wOpen}}</div>
+  <div id="ipsave" class="nbtn" data-if="web" data-class-off="!canSave" data-event-click="ipev('save')">{{wSave}}</div>
+  <div id="ipopen" class="nbtn accent" data-if="web" data-event-click="ipev('open')">{{wOpen}}</div>
 </div>
 <wgrip/>
 </div></body></rml>)rml";

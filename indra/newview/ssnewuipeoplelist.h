@@ -170,6 +170,11 @@ inline const char* groupLabel(int group)
     return group >= 0 && group < kPlaces ? labels[group] : "";
 }
 
+inline const char* friendGroupLabel(int group)
+{
+    return group == 0 ? "Online" : group == 1 ? "Offline" : "";
+}
+
 // One line of the list: a group's header (with how many people it holds) or a person (an index into the
 // items, in display order).
 struct Line
@@ -212,6 +217,33 @@ inline std::vector<Line> plainLines(size_t n)
     std::vector<Line> out(n);
     for (size_t i = 0; i < n; ++i)
         out[i].item = i;
+    return out;
+}
+
+// Friends view lines: Online header with count, then Offline header with count (input already online-first).
+inline std::vector<Line> friendLines(const std::vector<bool>& online)
+{
+    std::vector<Line> out;
+    int               last = -1;
+    for (size_t i = 0; i < online.size(); ++i)
+    {
+        const int g = online[i] ? 0 : 1;
+        if (g != last)
+        {
+            int n = 0;
+            for (size_t j = i; j < online.size() && (online[j] ? 0 : 1) == g; ++j)
+                ++n;
+            Line h;
+            h.header = true;
+            h.group  = g;
+            h.count  = n;
+            out.push_back(h);
+            last = g;
+        }
+        Line l;
+        l.item = i;
+        out.push_back(l);
+    }
     return out;
 }
 

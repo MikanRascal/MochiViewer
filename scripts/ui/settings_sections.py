@@ -207,7 +207,7 @@ _put('Interface', 'Colours', 'Name tags', 'SLClassicNameColors', '@user_nametag_
 _put('Interface', 'Colours', 'Minimap', '@user_minimap_color', '@agent_minimap_color', '@friends_minimap_color', '@linden_minimap_color',
      '@muted_minimap_color')
 _put('Interface', 'Colours', 'Windows', 'ActiveFloaterTransparency', 'InactiveFloaterTransparency')
-_put('Interface', 'Skins and fonts', 'Skins', '@skin_list', '@apply_skin', '@add_skin', '@remove_skin', '@add_skin_folder', '@import_fs_skin', '@skin_import_layout')
+_put('Interface', 'Skins and fonts', 'Skins', 'UIKitTheme', '@skin_list', '@apply_skin', '@add_skin', '@remove_skin', '@add_skin_folder', '@import_fs_skin', '@skin_import_layout')
 _put('Interface', 'Skins and fonts', 'Fonts', 'FSFontSettingsFile', '@add_font_btn', 'FSFontSizeAdjustment')
 _put('Interface', 'Skins and fonts', 'Pie menu', 'UsePieMenu', 'PieMenuPopupFontEffect', 'PieMenuOuterRingShade', 'OverridePieColors', 'PieMenuOpacity',
      'PieMenuFade', '@pie_bg_color', '@pie_selected_color')
@@ -457,7 +457,7 @@ LABELS.update({
     '@sit_binary_action_selector': 'Sitting button action', '@cursor_analog_action_selector': 'Cursor stick action',
     '@cursor_binary_action_selector': 'Cursor button action', '@flycam_analog_action_selector': 'Flycam stick action',
     '@flycam_binary_action_selector': 'Flycam button action', '@tune_dead_zone': 'Dead zone', '@tune_outer': 'Full at',
-    'UIRenderer': 'Interface renderer', 'InventorySystemFolderIconStyle': 'System folder icons', 'AudioStreamingMusic': 'Streaming music',
+    'UIRenderer': 'Interface renderer', 'UIKitTheme': 'Interface theme', 'InventorySystemFolderIconStyle': 'System folder icons', 'AudioStreamingMusic': 'Streaming music',
     'UINewShowUsernames': 'Append (username) to display names',   # the same words as its menu and command rows
 })
 

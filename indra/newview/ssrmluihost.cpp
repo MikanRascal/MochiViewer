@@ -547,7 +547,7 @@ img { width: 64dp; height: 64dp; margin: 12dp 0dp; }
             if (!newShown)
                 SSNewUIKit::loadFonts(); // (the new interface loads them itself)
             const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(
-                gSavedSettings.getU32("UIKitTheme") == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, true);
+                SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme")), true);
             Rml::Context* ctx = context;
             loginShown = SSNewUILoginCard::instance().start(ctx, [ctx, tokens](const char* rml, const char* name)
                                                             { return ctx->LoadDocumentFromMemory(SSNewUIKit::themed(rml, tokens), name); });

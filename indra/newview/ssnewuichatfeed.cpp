@@ -24,18 +24,18 @@ namespace
 // A message to you has an id of its own, apart from the log's revisions.
 constexpr std::uint64_t kImIds = std::uint64_t(1) << 62;
 
-bool lightTheme()
+SSNewUIKit::Theme currentKitTheme()
 {
     static LLCachedControl<U32> theme(gSavedSettings, "UIKitTheme", 0u);
-    return U32(theme) == 1;
+    return SSNewUIKit::themeFromSetting(U32(theme));
 }
 
-const std::string& kitToken(bool light, const char* token)
+const std::string& kitToken(SSNewUIKit::Theme theme, const char* token)
 {
-    static std::map<std::string, std::string> cache[2];
-    std::string& c = cache[light ? 1 : 0][token];
+    static std::map<std::string, std::string> cache[4];
+    std::string& c = cache[SSNewUIKit::themeSetting(theme) & 3u][token];
     if (c.empty())
-        for (const auto& [name, value] : SSNewUIKit::tokens(light ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, false))
+        for (const auto& [name, value] : SSNewUIKit::tokens(theme, false))
             if (name == token)
                 c = value;
     return c;
@@ -158,7 +158,7 @@ void SSNewUIChatFeed::presentIM(Entry& e) const
     r.text  = plainText(emote ? l.text.substr(3) : l.text);
     r.sep   = emote && !r.text.empty() && r.text[0] == '\'' ? std::string() : std::string(" ");
     r.who   = emote ? who : who + ":";
-    r.color = kitToken(lightTheme(), "text");
+    r.color = kitToken(currentKitTheme(), "text");
     e.copy  = r.who + r.sep + r.text;
 }
 
@@ -233,11 +233,10 @@ void SSNewUIChatFeed::present(Entry& e) const
     LLViewerChat::getChatColor(chat, color, alpha);
     LLColor4 value = color.get();
     value.mV[3] *= alpha;
-    const bool light = lightTheme();
-    r.color = SSNewUIKit::chatColor({ value.mV[0], value.mV[1], value.mV[2], value.mV[3] },
-                                    light ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark);
+    const SSNewUIKit::Theme theme = currentKitTheme();
+    r.color = SSNewUIKit::chatColor({ value.mV[0], value.mV[1], value.mV[2], value.mV[3] }, theme);
     if (emote && src == CHAT_SOURCE_AGENT)
-        r.color = kitToken(light, "chatEmote"); // decision 6.7: an emote has no classic colour setting
+        r.color = kitToken(theme, "chatEmote"); // decision 6.7: an emote has no classic colour setting
     e.copy = (r.who.empty() ? std::string() : r.who + r.sep) + r.text;
 }
 

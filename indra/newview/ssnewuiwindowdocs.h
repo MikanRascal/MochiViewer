@@ -18,15 +18,16 @@ namespace SSNewUIWindowDocs
 // log are selected by dragging over them and copied with Ctrl+C or the right-click menu. Data model
 // "chat" (ssnewuichat.cpp; the rules in ssnewuichatpanel.h).
 inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><style>
-#cbody { padding: 8dp 10dp 10dp 10dp; gap: 0; }
+.whead { padding: 6dp 8dp 0 8dp; }
+#cbody { padding: 4dp 6dp 6dp 6dp; gap: 0; }
 #chatLayout { position: relative; display: flex; flex-direction: row; flex: 1 1 0; min-height: 0; }
-#col { position: relative; flex: 0 0 auto; box-sizing: border-box; padding-right: 14dp; margin-right: 10dp; border-right: 1dp $border;
+#col { position: relative; flex: 0 0 auto; box-sizing: border-box; padding-right: 8dp; margin-right: 6dp; border-right: 1dp $border;
        display: flex; flex-direction: column; min-height: 0; }
 #colrows { display: flex; flex-direction: column; gap: 2dp; flex: 1 1 0; min-height: 0; }
 #colrows scrollbarvertical { width: 0; }
 /* collapsed: the space right of the pictures is the rows' own, so a count over a picture's edge is not cut off */
-#col.narrow { padding-right: 4dp; }
-#col.narrow #colrows { padding-right: 10dp; }
+#col.narrow { padding-right: 2dp; }
+#col.narrow #colrows { padding-right: 8dp; }
 .crow { position: relative; display: flex; flex-direction: row; align-items: center; gap: 8dp; flex: 0 0 auto; box-sizing: border-box; height: 28dp;
         padding: 0 4dp; border-radius: $radius; white-space: nowrap; cursor: pointer; }
 #col.narrow .crow { width: 32dp; height: 32dp; padding: 0; justify-content: center; }
@@ -110,10 +111,10 @@ inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><sty
 .crow .ty { flex: 0 0 auto; font-size: $fontCaption; font-weight: normal; color: $accentText; }
 #col.narrow .crow .ty { display: none; }
 /* the handle on the column's edge (7a, 7b): a click expands or collapses, a drag sets the width */
-#colHandle { position: absolute; right: -7dp; top: 50%; margin-top: -22dp; width: 12dp; height: 44dp; box-sizing: border-box; z-index: 3;
+#colHandle { position: absolute; right: -5dp; top: 50%; margin-top: -18dp; width: 8dp; height: 36dp; box-sizing: border-box; z-index: 3;
              border: 1dp $borderStrong; border-radius: $radius; background-color: $solidRaised; cursor: ew-resize;
-             display: flex; flex-direction: row; justify-content: center; align-items: center; gap: 2dp; }
-#colHandle div { width: 2dp; height: 20dp; border-radius: 1dp; background-color: $muted; }
+             display: flex; flex-direction: row; justify-content: center; align-items: center; gap: 1.5dp; }
+#colHandle div { width: 1.5dp; height: 16dp; border-radius: 1dp; background-color: $muted; }
 #colHandle:hover div { background-color: $text; }
 /* a row's tooltip beside the column: the name (a friend's in the friend colour; the friend icon too while SLFriendIcon is on) and its mark */
 #coltip { position: absolute; z-index: 30; padding: 4dp 8dp; background-color: $solidRaised; border: 1dp $border; border-radius: $radius;
@@ -121,22 +122,22 @@ inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><sty
 #coltip .tn { display: flex; flex-direction: row; align-items: center; }
 #coltip .tn.fr { color: $friend; }
 .fic { width: 13dp; height: 13dp; flex: 0 0 13dp; margin-left: 4dp; decorator: llimage(NewUI_Friend_Icon solid); image-color: $friend; }
-#chatPane { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 6dp; }
-/* the log: 13 / 18 dp lines 4 dp apart, the chat colour settings' colours, names semibold, links the accent */
+#chatPane { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; gap: 4dp; }
+/* the log: compact vertical spacing with chat colour settings, names semibold, links the accent */
 #history { padding: 0; }
-/* the chat font size (ChatFontSize, as the classic log): small 11 on 16, medium 13 on 18 (the default), big 15 on 20 */
-#history.fsmall .msg { font-size: $fontCaption; line-height: 16dp; }
-#history.fbig .msg { font-size: $fontTitle; line-height: 20dp; }
+/* the chat font size (ChatFontSize, as the classic log): small 11 on 14, medium 13 on 16 (default), big 15 on 18 */
+#history.fsmall .msg { font-size: $fontCaption; line-height: 14dp; }
+#history.fbig .msg { font-size: $fontTitle; line-height: 18dp; }
 /* scrolled back: what came in meanwhile and from whom, a click goes back to the newest (the classic log's note) */
-#newer { position: absolute; bottom: 6dp; left: 50%; width: 260dp; margin-left: -130dp; z-index: 2; text-align: center;
+#newer { position: absolute; bottom: 4dp; left: 50%; width: 260dp; margin-left: -130dp; z-index: 2; text-align: center;
          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 22dp; line-height: 20dp; padding: 0 10dp;
          box-sizing: border-box; border: 1dp $border; border-radius: 11dp; background-color: $raised; color: $text;
          font-size: $fontCaption; cursor: pointer; }
 #newer:hover { background-color: $hover; }
-#msgs { position: absolute; left: 0; right: 8dp; bottom: 0; }
-#historyBar { width: 8dp; cursor: pointer; }
+#msgs { position: absolute; left: 0; right: 6dp; bottom: 0; }
+#historyBar { width: 6dp; cursor: pointer; }
 #historyThumb { width: 4dp; right: 0; }
-.msg { position: relative; z-index: 0; padding: 2dp 0; line-height: 18dp; border-radius: $radius; }
+.msg { position: relative; z-index: 0; padding: 1dp 0; line-height: 16dp; border-radius: $radius; }
 .msg .selr { position: absolute; z-index: -1; background-color: $textSelection; border-radius: 2dp; }
 /* the find bar's matches (Ctrl+F): boxes behind the characters, as the selection's (the text itself is not
    touched, so selecting and copying stay as they are); a soft accent tint, the current one stronger with the
@@ -171,24 +172,24 @@ inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><sty
 .request-actions .nbtn { white-space: nowrap; cursor: pointer; tab-index: none; }
 .request-actions .nbtn:disabled { opacity: 0.45; cursor: default; }
 .request-status { display: block; color: $muted; margin: 4dp 0; }
-.chatcard { display: flex; flex-direction: row; gap: 10dp; padding: 8dp; margin: 6dp 0; box-sizing: border-box; width: 100%; max-width: 420dp; background-color: $raised; border: 1dp $border; border-radius: $radiusPanel; cursor: pointer; color: $text; }
+.chatcard { display: flex; flex-direction: row; gap: 8dp; padding: 6dp; margin: 4dp 0; box-sizing: border-box; width: 100%; max-width: 420dp; background-color: $raised; border: 1dp $border; border-radius: $radiusPanel; cursor: pointer; color: $text; }
 .chatcard:hover { background-color: $hover; }
 .chatcard .photo { flex: 0 0 88dp; width: 88dp; height: 72dp; }
 .chatcard .summary { flex: 1 1 0; min-width: 0; overflow: hidden; }
 .chatcard .caption { display: block; max-height: 64dp; overflow: hidden; }
 .chatcard.embed { display: block; }
 .chatcard.embed .photo { width: 100%; height: 180dp; }
-.more { text-align: center; padding: 2dp 0 6dp 0; }
-.grouphead { display: flex; flex-direction: row; align-items: center; width: 100%; box-sizing: border-box; gap: 6dp; margin: 8dp 0 2dp 0; }
+.more { text-align: center; padding: 1dp 0 4dp 0; }
+.grouphead { display: flex; flex-direction: row; align-items: center; width: 100%; box-sizing: border-box; gap: 5dp; margin: 4dp 0 1dp 0; }
 .grouphead .from { flex: 1 1 0; }
 .grouphead .avatar { width: 20dp; height: 20dp; flex: 0 0 20dp; border-radius: 10dp; }
 .avatar-picture, .avatar-placeholder, .avatar-object { width: 100%; height: 100%; }
 .avatar-placeholder { border-radius: 10dp; background-color: $chip; }
 .avatar-object { decorator: llimage(NewUI_Object_Icon solid); image-color: $muted; }
-#avatarHoverCard { position: absolute; margin: 0; width: 300dp; max-width: 90%; z-index: 20; pointer-events: none; }
-#suggest { left: 0; bottom: 40dp; min-width: 200dp; }
-/* the field: 32 dp, the placeholder muted (the kit's), the emoji button at its right end */
-#lineBox { display: flex; flex-direction: row; align-items: center; flex: 0 0 32dp; height: 32dp; line-height: 30dp; padding: 0 4dp 0 10dp; }
+#avatarHoverCard { position: absolute; margin: 0; width: 300dp; max-width: 90%; z-index: 20; pointer-events: none; background-color: $solidRaised; }
+#suggest { left: 0; bottom: 34dp; min-width: 200dp; }
+/* the field: 28 dp, the placeholder muted (the kit's), the emoji button at its right end */
+#lineBox { display: flex; flex-direction: row; align-items: center; flex: 0 0 28dp; height: 28dp; line-height: 26dp; padding: 0 4dp 0 8dp; }
 #lineWrap { position: relative; flex: 1 1 0; min-width: 0; height: 100%; }
 #lineWrap input { width: 100%; }
 /* spell check: the line again, transparent, word by word over the field, a misspelled word underlined in
@@ -209,7 +210,7 @@ inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><sty
 #emojiBtn .mo { left: 7.5dp; top: 11dp; width: 7dp; height: 4dp; box-sizing: border-box; border-bottom: 1.5dp $muted; border-bottom-left-radius: 3.5dp; border-bottom-right-radius: 3.5dp; }
 #emojiBtn:hover .ring, #emojiBtn.on .ring, #emojiBtn:hover .mo, #emojiBtn.on .mo { border-color: $text; }
 #emojiBtn:hover .e1, #emojiBtn:hover .e2, #emojiBtn.on .e1, #emojiBtn.on .e2 { background-color: $text; }
-#emojiPicker { right: 0; bottom: 38dp; width: 264dp; height: 228dp; box-sizing: border-box; display: flex; flex-direction: column; gap: 6dp; z-index: 25; }
+#emojiPicker { right: 0; bottom: 34dp; width: 264dp; height: 228dp; box-sizing: border-box; display: flex; flex-direction: column; gap: 6dp; z-index: 25; }
 #emojiGrid { flex: 1 1 0; min-height: 0; overflow: hidden auto; }
 #emojiGrid scrollbarvertical { width: 4dp; background-color: transparent; }
 #emojiGrid scrollbarvertical slidertrack { width: 4dp; }
@@ -218,13 +219,13 @@ inline constexpr const char* kChatRml = R"rml(<rml><head><title>chat</title><sty
 #suggest .sg { margin-right: 8dp; }
 .emo:hover { background-color: $hover; }
 /* Contacts (7c): the filter, sections of dense 22 dp rows, "Search all residents…" at the foot */
-#contactsView { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; gap: 8dp; }
+#contactsView { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; gap: 4dp; }
 .sico { width: 12dp; height: 12dp; flex: 0 0 12dp; image-color: $muted; decorator: llimage(NewUI_Search_Icon solid); }
 #contactList { flex: 1 1 0; min-height: 0; overflow: hidden auto; }
 #contactList scrollbarvertical { width: 4dp; background-color: transparent; }
 #contactList scrollbarvertical slidertrack { width: 4dp; }
 #contactList scrollbarvertical sliderbar { width: 4dp; margin: 0; border-radius: 2dp; background-color: $borderStrong; }
-.krow { display: flex; flex-direction: row; align-items: center; gap: 8dp; height: 22dp; padding: 0 8dp; border-radius: $radius; white-space: nowrap; cursor: pointer; }
+.krow { display: flex; flex-direction: row; align-items: center; gap: 6dp; height: 20dp; padding: 0 6dp; border-radius: $radius; white-space: nowrap; cursor: pointer; }
 .krow:hover { background-color: $hover; gap: 6dp; padding-right: 3dp; }
 .krow.ksel { background-color: $selected; } /* the filter's Up / Down choice (Enter opens it) */
 .krow .nm { display: flex; flex-direction: row; align-items: center; flex: 1 1 0; min-width: 0; overflow: hidden; font-weight: $weightStrong; }

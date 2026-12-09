@@ -1283,6 +1283,38 @@ SSNewUIKit::Tokens SSNewUIKit::tokens(Theme theme, bool glass)
               // The line is the bar with 10 % violet laid in (solid, as the bar is); its name and tag
               // 7.0:1 on it (5.8:1 on its tag), the text 13.6:1
               { "imLine", "#e8e5f5eb" }, { "imEdge", "#c9c0ec" }, { "imTag", "#5b3cc41f" }, { "imText", "#4f32b3" } };
+    else if (theme == Theme::MochiLight)
+        // Mochi Light: warm rice-paper surfaces (#faf6f2 / #fffdfa), roasted-ink text (#262024), sakura-berry accent (#b84b6e).
+        t = { { "surface", "#faf6f2eb" }, { "raised", "#fffdfaf0" }, { "bar", "#faf6f2eb" }, { "border", "#e3dad4" },
+              { "borderStrong", "#cdc1ba" }, { "text", "#262024" }, { "muted", "#63585f" },
+              { "accent", "#b84b6e" }, { "accentText", "#a63d60" },
+              { "onAccent", "#ffffff" }, { "hover", "#2620240d" }, { "pressed", "#26202418" }, { "selected", "#b84b6e1f" }, { "selectedSoft", "#b84b6e12" },
+              { "field", "#ffffff" }, { "chip", "#2620240d" }, { "scrim", "#1c151826" },
+              { "disc", "#fffdfa" },
+              { "switchOff", "#afa4aa" }, { "knob", "#ffffff" },
+              { "solid", "#faf6f2ff" }, { "base", "#faf6f2" }, { "solidRaised", "#fffdfaff" },
+              { "good", "#246b42" }, { "warn", "#8a5400" }, { "bad", "#b02a2a" }, { "ok", "#2a8a52" },
+              { "friend", "#2e548a" },
+              { "best", "#1d61b8" },
+              { "object", "#8f5100" },
+              { "dockFill", "#b84b6e2e" },
+              { "chatEmote", "#267346" }, { "onDisc", "#ffffff" },
+              { "imLine", "#f5e8edeb" }, { "imEdge", "#dfc2cd" }, { "imTag", "#b84b6e1c" }, { "imText", "#8c3050" } };
+    else if (theme == Theme::MochiDark)
+        // Mochi Dark: warm charcoal surfaces (#181519 / #211d23), cream text (#f2ecee), sakura-mochi accent (#e08aa4).
+        t = { { "surface", "#181519eb" }, { "raised", "#211d23f0" }, { "bar", "#181519eb" }, { "border", "#342e38" },
+              { "borderStrong", "#4a4250" }, { "text", "#f2ecee" }, { "muted", "#b5aab2" }, { "accent", "#e08aa4" }, { "accentText", "#e89cb3" },
+              { "onAccent", "#181519" }, { "hover", "#ffffff0f" }, { "pressed", "#ffffff1a" }, { "selected", "#e08aa42e" }, { "selectedSoft", "#e08aa41a" },
+              { "field", "#0e0c1066" }, { "chip", "#ffffff12" }, { "scrim", "#00000059" },
+              { "disc", "#211d23" }, { "solid", "#181519ff" }, { "base", "#181519" }, { "solidRaised", "#211d23ff" },
+              { "switchOff", "#615866" }, { "knob", "#f2ecee" },
+              { "good", "#7ed49b" }, { "warn", "#f2c66d" }, { "bad", "#f08080" }, { "ok", "#7ed49b" },
+              { "friend", "#a8c5f0" },
+              { "best", "#7cb9f5" },
+              { "object", "#eab574" },
+              { "dockFill", "#e08aa44d" },
+              { "chatEmote", "#8cd9a4" }, { "onDisc", "#ffffff" },
+              { "imLine", "#2d222ceb" }, { "imEdge", "#5a4056" }, { "imTag", "#e89cb326" }, { "imText", "#f0b8ca" } };
     else
         // Slipstream's colours (decision 18): the surfaces are the logo's ink (#10151e), the accent its purple
         // (ink on it 5.5:1), a selection the accent at 18 %. Accent text (links) is the purple a step lighter:
@@ -1303,15 +1335,20 @@ SSNewUIKit::Tokens SSNewUIKit::tokens(Theme theme, bool glass)
               { "chatEmote", "#7dd98f" }, { "onDisc", "#ffffff" },
               // 16 % violet in the bar; the name 8.0:1 on it (5.9:1 on its tag), the text 12.2:1
               { "imLine", "#28263feb" }, { "imEdge", "#4a4170" }, { "imTag", "#b9a6ff26" }, { "imText", "#c4b5ff" } };
+    const bool light = isLightTheme(theme);
+    const char* selColor = theme == Theme::MochiLight ? "#b84b6e42"
+                         : theme == Theme::MochiDark  ? "#e08aa478"
+                         : theme == Theme::Light      ? "#6e48a84d"
+                                                      : "#a579d680";
     // Selected text in a field (the place field opens with the name selected; task 22, board 1c's .selt).
-    t.push_back({ "textSelection", theme == Theme::Light ? "#6e48a84d" : "#a579d680" });
+    t.push_back({ "textSelection", selColor });
     // The blur behind a glass surface (.glass documents only); none where the target does not run it.
     t.push_back({ "blur", glass ? "blur(" + std::to_string(sskit::kBlurDp) + "dp)" : std::string("none") });
     t.push_back({ "textEffect", "none" });
     t.push_back({ "textOutline", "outline(1px #000000a0)" });
     // An error is the theme's bad colour: #ff8a80 on a light card is 2.3:1 as text (the camera chat line's error) and, as a fill
     // under $onAccent's white (Video Studio's record button), the same; the light theme's own red (board 13) is 7:1 both ways.
-    t.push_back({ "error", theme == Theme::Light ? "#a4231b" : "#ff8a80" });
+    t.push_back({ "error", theme == Theme::MochiLight ? "#b02a2a" : theme == Theme::MochiDark ? "#f08080" : light ? "#a4231b" : "#ff8a80" });
     // The viewfinder draws on the world, in white whatever the theme.
     t.push_back({ "finderMask", "#00000080" });
     t.push_back({ "finderLine", "#ffffff59" });
@@ -1323,7 +1360,7 @@ SSNewUIKit::Tokens SSNewUIKit::tokens(Theme theme, bool glass)
     t.push_back({ "finderEdge", "#00000059" });
     t.push_back({ "flash", "#ffffff" });
     // The review card's histogram well: a dark tint on a dark card, a light one on a white card (board 13: the muted bars keep 6:1).
-    t.push_back({ "histogram", theme == Theme::Light ? "#00000014" : "#00000040" });
+    t.push_back({ "histogram", light ? "#00000014" : "#00000040" });
     // Radii, heights and type (ssnewuikitvalues.h).
     const auto dp = [](int v) { return std::to_string(v) + "dp"; };
     t.push_back({ "radius", dp(sskit::kRadiusControl) });
@@ -1354,9 +1391,10 @@ SSNewUIKit::Tokens SSNewUIKit::tokens(Theme theme, bool glass)
 
 std::string SSNewUIKit::chatColor(std::array<float, 4> rgba, Theme theme)
 {
+    const bool light = isLightTheme(theme);
     for (size_t channel = 0; channel < rgba.size(); ++channel)
         rgba[channel] = std::isfinite(rgba[channel]) ? std::clamp(rgba[channel], 0.f, 1.f) :
-            channel == 3 ? 1.f : theme == Theme::Light ? .1f : .9f;
+            channel == 3 ? 1.f : light ? .1f : .9f;
     const auto luminance = [](const std::array<float, 4>& c)
     {
         const auto linear = [](float value)
@@ -1366,7 +1404,7 @@ std::string SSNewUIKit::chatColor(std::array<float, 4> rgba, Theme theme)
     // 4.5:1 on the kit's 92 % surface over a dark world (the light surface over black: ~0.75; the dark one: ~0.006).
     // Light theme: too bright a colour is darkened to 0.125, its hue kept. Dark theme: too dark a colour (a custom chat
     // colour) is lightened toward white to 0.25 (4.5:1 up to a mid-grey world behind the surface).
-    if (theme == Theme::Light && luminance(rgba) > .125f)
+    if (light && luminance(rgba) > .125f)
     {
         float lower = 0.f, upper = 1.f;
         for (int step = 0; step < 12; ++step)
@@ -1377,7 +1415,7 @@ std::string SSNewUIKit::chatColor(std::array<float, 4> rgba, Theme theme)
         }
         for (size_t channel = 0; channel < 3; ++channel) rgba[channel] *= lower;
     }
-    else if (theme == Theme::Dark && luminance(rgba) < .25f)
+    else if (!light && luminance(rgba) < .25f)
     {
         const auto toward = [&](float t)
         {

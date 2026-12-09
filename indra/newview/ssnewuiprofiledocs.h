@@ -16,9 +16,12 @@ inline constexpr const char* kProfileRml = R"rml(<rml><head><title>profile</titl
 .nbtn .eyeic { display: inline-block; margin-right: 6dp; vertical-align: -2dp; image-color: $text; }
 /* the top: the card grown up */
 .prh { display: flex; flex-direction: row; align-items: center; gap: 14dp; flex: 0 0 auto; }
-.ppic { position: relative; width: 88dp; height: 88dp; flex: 0 0 88dp; border-radius: 44dp; background-color: $selected;
-        text-align: center; line-height: 88dp; font-size: $fontDisplay; font-weight: $weightStrong; color: $text; }
-.ppic .img { position: absolute; left: 0; top: 0; width: 88dp; height: 88dp; }
+.ppic { position: relative; width: 88dp; height: 88dp; flex: 0 0 88dp; box-sizing: border-box; border-radius: $radiusControl;
+        border: 1dp $border; background-color: $chip; text-align: center; line-height: 86dp; font-size: $fontDisplay;
+        font-weight: $weightStrong; color: $text; }
+.ppic.zoom { cursor: pointer; }
+.ppic.zoom:hover { border-color: $borderStrong; }
+.ppic .img { position: absolute; left: 1dp; top: 1dp; width: 84dp; height: 84dp; }
 .sdot { position: absolute; right: 2dp; bottom: 2dp; width: 14dp; height: 14dp; border-radius: 7dp; background-color: $solidRaised; }
 .sdot .in { position: absolute; left: 2dp; top: 2dp; width: 10dp; height: 10dp; border-radius: 5dp; background-color: $muted; }
 .sdot .in .core { position: absolute; left: 2dp; top: 2dp; width: 6dp; height: 6dp; border-radius: 3dp; background-color: $solidRaised; }
@@ -31,7 +34,8 @@ inline constexpr const char* kProfileRml = R"rml(<rml><head><title>profile</titl
 .pcn.fr { color: $friend; }
 .pfi { width: 17dp; height: 17dp; flex: 0 0 17dp; margin-left: 6dp; decorator: llimage(NewUI_Friend_Icon solid); image-color: $friend; }
 .pcap { display: block; line-height: 14dp; font-size: $fontCaption; color: $muted; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.uline { display: flex; flex-direction: row; align-items: center; gap: 8dp; height: 18dp; }
+.uline { display: flex; flex-direction: row; align-items: center; gap: 8dp; height: 18dp; min-width: 0; }
+.uline .utext { display: block; flex: 1 1 0; min-width: 0; line-height: 16dp; font-size: $fontCaption; color: $muted; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cpb { display: flex; flex-direction: row; align-items: center; gap: 3dp; flex: 0 0 auto; height: 18dp; box-sizing: border-box; padding: 0 6dp;
        border: 1dp $borderStrong; border-radius: $radiusControl; background-color: $chip; color: $text; font-size: $fontCaption;
        line-height: 16dp; cursor: pointer; }
@@ -90,19 +94,21 @@ inline constexpr const char* kProfileRml = R"rml(<rml><head><title>profile</titl
 .pback:hover { color: $text; }
 .pback .bic { width: 12dp; height: 12dp; flex: 0 0 12dp; decorator: llimage(NewUI_ChevronLeft_Icon solid); image-color: $muted; }
 .pbig { display: block; width: 100%; height: 180dp; flex: 0 0 180dp; border-radius: 10dp; border: 1dp $border; background-color: $chip; }
+.pbig.zoom { cursor: pointer; }
+.pbig.zoom:hover { border-color: $borderStrong; }
 .pbig .img { width: 100%; height: 100%; }
 .flrow { display: flex; flex-direction: row; align-items: flex-start; gap: 12dp; flex: 0 0 auto; }
 .flside { display: flex; flex-direction: column; gap: 6dp; flex: 0 0 140dp; width: 140dp; }
 .pbig.fl { width: 140dp; height: 140dp; flex: 0 0 140dp; }
 .flmain { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; }
 .flmain .flabel { margin-top: 0; }
-.flmain .field.area { height: 118dp; }
+.flmain .field.area { height: 200dp; }
 .ptitle { display: block; font-size: $fontTitle; font-weight: $weightStrong; line-height: 20dp; }
 .prow { display: flex; flex-direction: row; gap: 4dp; flex: 0 0 22dp; }
 .empty { display: block; padding: 8dp 0; }
 /* your page: every field visible, its name above it */
 .flabel { display: block; flex: 0 0 auto; line-height: 14dp; font-size: $fontCaption; color: $muted; margin-top: 4dp; }
-.field.area { flex: 0 0 auto; height: 64dp; line-height: 20dp; padding: 6dp 8dp; }
+.field.area { flex: 0 0 auto; height: 240dp; line-height: 20dp; padding: 6dp 8dp; }
 .field.area.short { height: 22dp; padding: 0 8dp; line-height: 22dp; }
 input.bare:placeholder-shown, textarea.bare:placeholder-shown { color: $muted; } /* an empty field never looks filled (rule 4.10) */
 .field.notes { flex: 1 1 0; min-height: 96dp; height: auto; }
@@ -124,10 +130,10 @@ input.bare:placeholder-shown, textarea.bare:placeholder-shown { color: $muted; }
 <div id="prbody" class="wbody" data-event-mousedown="pev('body')">
   <div class="pvb" data-if="page == 2"><div class="eyeic"></div><span class="t">How others see your profile</span><div class="nbtn accent" data-event-click="pev('back')">Back to editing</div></div>
   <div class="prh">
-    <div class="ppic"><span data-if="!picOn">{{initials}}</span><div class="img" data-if="picOn" data-style-decorator="pic"></div><div class="sdot" data-if="dot > 0" data-class-on="dot == 1"><div class="in"><div class="core"></div></div></div></div>
+    <div class="ppic" data-class-zoom="picOn" data-event-click="pev('zoomPic')"><span data-if="!picOn">{{initials}}</span><div class="img" data-if="picOn" data-style-decorator="pic"></div><div class="sdot" data-if="dot > 0" data-class-on="dot == 1"><div class="in"><div class="core"></div></div></div></div>
     <div class="prn">
       <div class="pcn" data-class-fr="friendMark"><span class="t">{{name}}</span><div class="pfi fi" data-if="friendMark" data-attr-title="friendTip"></div></div>
-      <div class="uline"><span class="pcap">{{user}}</span><div id="pcopy" class="cpb wmenukeep" data-class-on="wmenuOn &amp;&amp; menuKind == 1" data-event-mousedown="pev('copy')"><span>Copy</span><div class="cchev"></div></div></div>
+      <div class="uline"><span class="utext" data-attr-title="user">{{user}}</span><div id="pcopy" class="cpb wmenukeep" data-class-on="wmenuOn &amp;&amp; menuKind == 1" data-event-mousedown="pev('copy')"><span>Copy</span><div class="cchev"></div></div></div>
       <div class="pcap" data-if="born != ''">{{born}}</div>
       <div class="pcap" data-if="partner != ''">Partner <span id="partnerName" class="who" data-class-fr="partnerFriend" data-attr-chat-url="partnerUrl" data-event-mousedown="pev('partner')">{{partner}}</span></div>
     </div>
@@ -164,7 +170,7 @@ input.bare:placeholder-shown, textarea.bare:placeholder-shown { color: $muted; }
     </div>
     <div class="pcap empty" data-if="tab == 1 &amp;&amp; !pickOn &amp;&amp; picks.size == 0 &amp;&amp; !loading">No picks.</div>
     <div class="pback" data-if="tab == 1 &amp;&amp; pickOn" data-event-click="pev('pickBack')"><div class="bic"></div><span>Picks</span></div>
-    <div class="pbig" data-if="tab == 1 &amp;&amp; pickOn"><div class="img" data-if="pickPicOn" data-style-decorator="pickPic"></div></div>
+    <div class="pbig" data-if="tab == 1 &amp;&amp; pickOn" data-class-zoom="pickPicOn" data-event-click="pev('zoomPickPic')"><div class="img" data-if="pickPicOn" data-style-decorator="pickPic"></div></div>
     <span class="ptitle" data-if="tab == 1 &amp;&amp; pickOn">{{pickName}}</span>
     <span class="pcap" data-if="tab == 1 &amp;&amp; pickOn">{{pickWhere}}</span>
     <div class="biow" data-if="tab == 1 &amp;&amp; pickOn &amp;&amp; pickText != ''"><div class="sell"><div class="selr" data-for="r : selBoxes" data-style-left="r.x + 'dp'" data-style-top="r.y + 'dp'" data-style-width="r.w + 'dp'" data-style-height="r.h + 'dp'"></div></div><div class="bio" data-rml="pickText" data-event-mousedown="pev('bio')"></div></div>
@@ -176,7 +182,7 @@ input.bare:placeholder-shown, textarea.bare:placeholder-shown { color: $muted; }
     <!-- First life: the picture a square beside the words (classic's layout), never a wide frame round a tall picture -->
     <div class="flrow" data-if="tab == 3">
       <div class="flside" data-if="flPicOn || page == 1">
-        <div class="pbig fl"><div class="img" data-if="flPicOn" data-style-decorator="flPic"></div></div>
+        <div class="pbig fl" data-class-zoom="flPicOn" data-event-click="pev('zoomFlPic')"><div class="img" data-if="flPicOn" data-style-decorator="flPic"></div></div>
         <div id="pflpic" class="nbtn" data-if="page == 1" data-event-mousedown="pev('flPicture')">Change picture</div>
       </div>
       <div class="flmain">

@@ -115,12 +115,12 @@ constexpr F64    kRefresh     = 0.25;
 
 
 // The kit's emote green ($chatEmote, ssnewuikitstyle.cpp) for a theme, looked up once.
-const std::string& emoteColor(bool light)
+const std::string& emoteColor(SSNewUIKit::Theme theme)
 {
-    static std::string colors[2];
-    std::string& c = colors[light ? 1 : 0];
+    static std::string colors[4];
+    std::string& c = colors[SSNewUIKit::themeSetting(theme) & 3u];
     if (c.empty())
-        for (const auto& [name, value] : SSNewUIKit::tokens(light ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, false))
+        for (const auto& [name, value] : SSNewUIKit::tokens(theme, false))
             if (name == "chatEmote") c = value;
     return c;
 }
@@ -718,7 +718,7 @@ public:
         const auto linkValue = LLUIColorTable::instance().getColor("HTMLLinkColor").get();
         static LLCachedControl<U32> linkTheme(gSavedSettings, "UIKitTheme", 0u);
         const auto linkColor = SSNewUIKit::chatColor({linkValue.mV[0], linkValue.mV[1], linkValue.mV[2], linkValue.mV[3]},
-            U32(linkTheme) == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark);
+            SSNewUIKit::themeFromSetting(U32(linkTheme)));
         if (mLinkColor != linkColor) { mLinkColor = linkColor; mRevision = ~uint64_t(0); }
         mForce = false;
         static LLCachedControl<U32> layout(gSavedSettings, "UINewChatLayout", 0u);
@@ -1954,11 +1954,11 @@ private:
         LLViewerChat::getChatColor(chat, color, alpha);
         LLColor4 value = color.get(); value.mV[3] *= alpha;
         static LLCachedControl<U32> theme(gSavedSettings, "UIKitTheme", 0u);
-        line.color = SSNewUIKit::chatColor({value.mV[0], value.mV[1], value.mV[2], value.mV[3]},
-            U32(theme) == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark);
+        const SSNewUIKit::Theme kitTheme = SSNewUIKit::themeFromSetting(U32(theme));
+        line.color = SSNewUIKit::chatColor({value.mV[0], value.mV[1], value.mV[2], value.mV[3]}, kitTheme);
         // decision 6.7: an emote has no classic colour setting: the kit's green (a person's emote; an object's keeps its colour)
         if (line.emote && line.source == CHAT_SOURCE_AGENT)
-            line.color = emoteColor(U32(theme) == 1);
+            line.color = emoteColor(kitTheme);
         const auto state = ssnewui::avatarNameState(line.senderID);
         line.friendFlag = line.source == CHAT_SOURCE_AGENT && state.friendFlag;
         line.offline = line.source == CHAT_SOURCE_AGENT && state.offline;

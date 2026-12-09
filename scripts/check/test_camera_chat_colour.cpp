@@ -14,9 +14,12 @@ class SSNewUIKit
 public:
     enum class Theme
     {
-        Dark,
-        Light
+        Dark = 0,
+        Light = 1,
+        MochiDark = 2,
+        MochiLight = 3
     };
+    static bool isLightTheme(Theme theme) { return theme == Theme::Light || theme == Theme::MochiLight; }
     static std::string chatColor(std::array<float, 4> rgba, Theme theme);
 };
 

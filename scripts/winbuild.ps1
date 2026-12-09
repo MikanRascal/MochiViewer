@@ -84,6 +84,8 @@ try {
     $llvmBin = Join-Path $vsPath "VC\Tools\Llvm\x64\bin"
     if (Test-Path (Join-Path $llvmBin "clang-cl.exe")) {
         $extraPaths += $llvmBin
+    } elseif (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe") {
+        $extraPaths += "C:\Program Files\LLVM\bin"
     }
     $ninjaBin = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
     if (Test-Path (Join-Path $ninjaBin "ninja.exe")) {

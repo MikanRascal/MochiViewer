@@ -21,9 +21,23 @@ class SSNewUIKit
 public:
     enum class Theme
     {
-        Dark,
-        Light
+        Dark = 0,
+        Light = 1,
+        MochiDark = 2,
+        MochiLight = 3
     };
+    static Theme themeFromSetting(unsigned value)
+    {
+        switch (value)
+        {
+            case 1: return Theme::Light;
+            case 2: return Theme::MochiDark;
+            case 3: return Theme::MochiLight;
+            default: return Theme::Dark;
+        }
+    }
+    static unsigned themeSetting(Theme theme) { return static_cast<unsigned>(theme); }
+    static bool isLightTheme(Theme theme) { return theme == Theme::Light || theme == Theme::MochiLight; }
     // Token name -> RCSS value ("surface" -> "#16181dff").
     using Tokens = std::vector<std::pair<std::string, std::string>>;
     // `glass`: the target runs the blur ($blur is the 12 dp blur, else none); the surfaces are the

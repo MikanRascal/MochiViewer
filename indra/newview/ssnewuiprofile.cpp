@@ -970,9 +970,9 @@ private:
         if (!ssprofile::tabShown(ssprofile::clampTab(mV.tab), mSelf, buddy != nullptr))
             setTab(ssprofile::Tab::About);
         // pictures
-        const std::string pic = source(mImage, ssprofile::kPictureDp, mPicKeep, LLGLTexture::BOOST_ICON);
+        const std::string pic = source(mImage, 512.f, mPicKeep, LLGLTexture::BOOST_PREVIEW);
         set(mV.picOn, !pic.empty(), "picOn");
-        set(mV.pic, decorator("llavatar", pic), "pic");
+        set(mV.pic, decorator("llphoto", pic), "pic");
         const std::string fl = mV.tab == 3 ? source(mFlImage, 440.f, mFlKeep, LLGLTexture::BOOST_PREVIEW) : mFlKeep;
         set(mV.flPicOn, !fl.empty(), "flPicOn");
         set(mV.flPic, decorator("llphoto", fl), "flPic");
@@ -1445,6 +1445,27 @@ private:
         });
         mEvents.on("teleport", [this](Rml::Event&, const ssparts::EvArgs&) { toOpenPick(true); });
         mEvents.on("pickMap", [this](Rml::Event&, const ssparts::EvArgs&) { toOpenPick(false); });
+        mEvents.on("zoomPic", [this](Rml::Event& e, const ssparts::EvArgs&)
+        {
+            if (buttonOf(e) == 0 && mImage.notNull())
+                ssNewUIShowTexturePreview(mImage, mV.name);
+        });
+        mEvents.on("zoomFlPic", [this](Rml::Event& e, const ssparts::EvArgs&)
+        {
+            if (buttonOf(e) == 0 && mFlImage.notNull())
+                ssNewUIShowTexturePreview(mFlImage, mV.name);
+        });
+        mEvents.on("zoomPickPic", [this](Rml::Event& e, const ssparts::EvArgs&)
+        {
+            if (buttonOf(e) != 0)
+                return;
+            for (const PickEntry& p : mPicks)
+                if (p.id == mOpenPick && p.snapshot.notNull())
+                {
+                    ssNewUIShowTexturePreview(p.snapshot, p.name);
+                    break;
+                }
+        });
         mEvents.on("flPicture", [this](Rml::Event& e, const ssparts::EvArgs&)
         {
             const int button = buttonOf(e);

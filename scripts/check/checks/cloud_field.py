@@ -100,7 +100,7 @@ def run(ctx, result):
         lod_body=re.search(r'float vcWeatherLod\([^)]*\)\s*\{(.*?)\}',shader,re.S).group(1)
         lod_return=re.search(r'return (.*?);',lod_body).group(1)
         lod_return=lod_return.replace('float(textureQueryLevels(uVcWeather) - 1)','9.0')
-        lod=eval(lod_return,{'__builtins__':{}},dict(scope,log2=math.log2,max=max,texels=300.0*512/tile))
+        lod=eval(lod_return,{'__builtins__':{}},dict(scope,log2=math.log2,max=max,texels=300.0*512/tile,g_vcWmaxLod=9.0))
         assert lod>4.0
         # A controlled 32m weather stripe under a 300m footprint: its box-filter
         # response, rather than one point sample whose phase changes every frame.

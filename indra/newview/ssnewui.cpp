@@ -1097,11 +1097,12 @@ std::string themed(const char* rml, const SSNewUIKit::Tokens& tokens)
     return SSNewUIKit::themed(rml, tokens);
 }
 
-// The kit's theme (UIKitTheme: 0 dark, 1 light), with the blur's token: .glass decides whether it runs.
+// The kit's theme (UIKitTheme: 0 Slipstream Dark, 1 Slipstream Light, 2 Mochi Dark, 3 Mochi Light).
 SSNewUIKit::Tokens currentTokens(U32& theme)
 {
-    theme = gSavedSettings.getU32("UIKitTheme") == 1 ? 1u : 0u;
-    return SSNewUIKit::tokens(theme == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, true);
+    const SSNewUIKit::Theme t = SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme"));
+    theme = SSNewUIKit::themeSetting(t);
+    return SSNewUIKit::tokens(t, true);
 }
 
 // The new interface's own documents (the windows set .glass on theirs, ssnewuiwindow.cpp); camera
@@ -2209,7 +2210,7 @@ bool SSNewUI::sync(float density, bool glass)
 
     // A theme switch (UIKitTheme): the documents again under the new tokens; models and state stay.
     static LLCachedControl<U32> theme(gSavedSettings, "UIKitTheme", 0);
-    if ((theme() == 1 ? 1u : 0u) != s->theme)
+    if (SSNewUIKit::themeSetting(SSNewUIKit::themeFromSetting(theme())) != s->theme)
         retheme(s);
 
     // Mark friends with an icon (SLFriendIcon; off: friends are the friend colour alone): the kit's one

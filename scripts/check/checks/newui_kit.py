@@ -182,14 +182,13 @@ def field_button_problems(name, rml, kit_sheet=""):
 
 
 def theme_tokens(kit):
-    """Token names of the light and the dark table (the common push_backs belong to both)."""
+    """Token names across all theme tables (the common push_backs belong to every theme)."""
     m = re.search(r"SSNewUIKit::Tokens SSNewUIKit::tokens\(.*?\n\}", kit, flags=re.S)
     body = m.group(0) if m else ""
-    light = re.search(r"if \(theme == Theme::Light\)(.*?)else", body, flags=re.S)
-    dark = re.search(r"\belse\b(.*?);\s*\n\s*t\.push_back", body, flags=re.S)
     common = set(re.findall(r'push_back\(\{\s*"(\w+)"', body))
-    names = lambda block: set(re.findall(r'\{\s*"(\w+)",', block.group(1))) if block else set()
-    return names(light) | common, names(dark) | common
+    tables = [set(re.findall(r'\{\s*"(\w+)",', blk)) | common
+              for blk in re.findall(r"t\s*=\s*\{(.*?)\};", body, flags=re.S)]
+    return tables
 
 
 def token_problems(where, text, tokens):
@@ -362,13 +361,14 @@ def run(ctx, result):
         result.fail("no kKit stylesheet in %s" % KIT)
         return
     icons = set(re.findall(r'\{\s*"(\w+)",\s*\{', kit))
-    light, dark = theme_tokens(kit)
-    if not light or not dark:
+    tables = theme_tokens(kit)
+    if len(tables) < 2 or not all(tables):
         result.fail("could not read the theme token tables in %s" % KIT)
         return
-    for extra in sorted(light ^ dark):
-        problems.append("token %r is in one theme only" % extra)
-    tokens = light & dark
+    tokens = set.intersection(*tables)
+    all_tokens = set.union(*tables)
+    for extra in sorted(all_tokens - tokens):
+        problems.append("token %r is missing from at least one theme" % extra)
     problems += token_problems("kit", strip_comments(sheet.group(1)), tokens)
 
     docs = re.findall(r'(k\w+Rml) = R"rml\((.*?)\)rml"', docs_src, flags=re.S)

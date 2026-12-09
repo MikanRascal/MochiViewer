@@ -782,6 +782,7 @@ TIPS = {
  'ShowScriptErrors': T('Shows script error messages, in nearby chat or a window of their own as chosen below.'),
  'ShowScriptErrorsLocation': T('Where script errors appear: in nearby chat or in a window of their own.'),
  'UIRenderer': T('Classic draws the interface as before. Classic on RmlUi draws the same windows through the new GPU interface renderer; New is the redesign.'),
+ 'UIKitTheme': T('Color theme for the new interface panels, bars, and overlays: Slipstream Dark, Slipstream Light, Mochi Dark, or Mochi Light. Applies immediately.'),
  'SLIgnoreFullbright': T('Lights fullbright surfaces like everything else, so they go dark at night. Glow, emissive materials, HUDs and the interface are unchanged.'),
  'RenderVKRigWeld': T('Closes seams and hairline gaps where the mesh parts of one avatar meet, such as body, head and hands.', cost='Uses about 9 MB of video memory.'),
  'SLMotionBlurPreset': T('Blurs things moving on screen; turning the camera never blurs. Realistic is like a camera; Cinematic streaks more.', cost='Uses about 130 MB of video memory at 4K.'),

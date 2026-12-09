@@ -120,11 +120,33 @@ public:
 
 Profiles sProfiles;
 
-std::string picture(const LLUUID& id, F32 area)
+std::string picture(const LLUUID& id, F32 area, LLGLTexture::EBoostLevel boost)
 {
     if (!ssnewui::avatarPresentationAllowed(id)) return {};
     if (const auto* image = LLAvatarIconIDCache::getInstance()->get(id); image && image->notNull())
     {
+        if (boost == LLGLTexture::BOOST_PREVIEW)
+        {
+            const F32 demand = std::max(area, 512.f * 512.f);
+            LLViewerFetchedTexture* texture = LLViewerTextureManager::getFetchedTexture(*image, FTT_DEFAULT, true, LLGLTexture::BOOST_PREVIEW);
+            if (texture && texture->isMissingAsset())
+            {
+                LLAvatarIconIDCache::getInstance()->remove(id);
+                return {};
+            }
+            if (texture)
+            {
+                if (texture->getBoostLevel() < LLGLTexture::BOOST_PREVIEW)
+                    texture->setBoostLevel(LLGLTexture::BOOST_PREVIEW);
+                std::string source = SSRmlUiAtlas::instance().viewerImageSource(texture, demand);
+                if (!source.empty()) return source;
+            }
+            // Fall back to an already-resident icon only while the full-resolution preview uploads.
+            LLViewerFetchedTexture* icon = LLViewerTextureManager::getFetchedTexture(*image, FTT_DEFAULT, true, LLGLTexture::BOOST_ICON);
+            if (icon && !icon->isMissingAsset())
+                return SSRmlUiAtlas::instance().viewerImageSource(icon, area);
+            return {};
+        }
         LLViewerFetchedTexture* texture = LLViewerTextureManager::getFetchedTexture(*image, FTT_DEFAULT, true, LLGLTexture::BOOST_ICON);
         if (texture && texture->isMissingAsset())
         {
@@ -145,7 +167,9 @@ std::string ssnewui::avatarPictureSource(const LLUUID& id, F32 area, bool allowR
     try
     {
         if (allowRequest && !LLAvatarIconIDCache::getInstance()->get(id)) sProfiles.find(id, false);
-        return picture(id, area);
+        // BOOST_ICON downscales decoded raw images to 32x32; use BOOST_PREVIEW for larger card avatars.
+        const auto boost = area > 32.f * 32.f ? LLGLTexture::BOOST_PREVIEW : LLGLTexture::BOOST_ICON;
+        return picture(id, area, boost);
     }
     catch (const std::bad_alloc&) { return {}; }
 }
@@ -158,7 +182,7 @@ ssnewui::AvatarProfile ssnewui::avatarProfile(const LLUUID& id, F32 area)
         AvatarProfile result;
         if (auto* entry = sProfiles.find(id, true))
         { result.caption = entry->caption; result.bio = entry->bio; result.ready = entry->received; }
-        result.pictureSource = picture(id, area);
+        result.pictureSource = picture(id, area, LLGLTexture::BOOST_PREVIEW);
         return result;
     }
     catch (const std::bad_alloc&) { return {}; }

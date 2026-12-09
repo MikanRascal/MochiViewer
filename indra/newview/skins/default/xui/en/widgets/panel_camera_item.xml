@@ -1,68 +1,64 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <panel_camera_item
  background_visible="false"
- height="30"
+ height="26"
  layout="topleft"
- width="212">
+ width="26">
   <panel_camera_item.icon_over
    follows="top|left"
-     height="30"
+     height="26"
      image_name="ListItem_Over"
      left="0"
      mouse_opaque="false"
-     layout="topleft"
      name="hovered_icon"
-     top="30"
+     bottom="0"
      scale_image="true"
      visible="false"
-     width="30" />
+     width="26" />
   <panel_camera_item.icon_selected
    follows="top|left"
-     height="30"
+     height="26"
      image_name="ListItem_Select"
-     layout="topleft"
      left="0"
      mouse_opaque="false"
      name="selected_icon"
-     top="30"
+     bottom="0"
      scale_image="true"
      visible="false"
-     width="30" />
+     width="26" />
   <panel_camera_item.picture
      follows="top|left"
-     height="30"
+     height="22"
      image_name="Icon_For_Sale"
-     layout="topleft"
-     left="0"
+     left="2"
      mouse_opaque="false"
      name="picture"
+     scale_image="true"
      tab_stop="false"
-     top="30"
-     top_pad="10"
-     width="30" />
+     bottom="2"
+     width="22" />
   <panel_camera_item.selected_picture
      follows="top|left"
-     height="30"
+     height="22"
      image_name="Cam_Rotate_In"
-     layout="topleft"
-     left="0"
+     left="2"
      mouse_opaque="false"
      name="selected_picture"
+     scale_image="true"
      tab_stop="false"
-     top="30"
-     top_pad="8"
-     visible="false" 
-     width="30" />
+     bottom="2"
+     visible="false"
+     width="22" />
   <panel_camera_item.text
    follows="top|left|right"
      font="SansSerifMedium"
      height="15"
-     layout="topleft"
-     left ="38"
+     left="30"
      name="picture_name"
      text_color="white"
-     top="21"
+     bottom="4"
      use_ellipses="true"
+     visible="false"
      width="170"
      word_wrap="false" >
    Text

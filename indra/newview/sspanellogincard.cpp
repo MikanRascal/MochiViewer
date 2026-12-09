@@ -156,11 +156,13 @@ bool cardBase(float out[4], bool& light)
     static int   theme = -1;
     static bool  ok    = false;
     static float base[4] = { 0.f, 0.f, 0.f, 1.f };
-    light = gSavedSettings.getU32("UIKitTheme") == 1;
-    if (theme != int(light))
+    const SSNewUIKit::Theme kitTheme = SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme"));
+    const int themeId = int(SSNewUIKit::themeSetting(kitTheme));
+    light = SSNewUIKit::isLightTheme(kitTheme);
+    if (theme != themeId)
     {
-        theme = int(light);
-        ok    = sslogin::tokenColour(SSNewUIKit::tokens(light ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, false), "solid", base);
+        theme = themeId;
+        ok    = sslogin::tokenColour(SSNewUIKit::tokens(kitTheme, false), "solid", base);
     }
     std::copy(base, base + 4, out);
     return ok;
@@ -1023,7 +1025,8 @@ SSNewUILoginCard::Fields SSPanelLoginCard::fields()
     f.chooser = sslogin::chooserShows(gSavedSettings.getBOOL("SLLoginInterfaceChosen"), gSavedSettings.getBOOL("FirstLoginThisInstall"),
                                       !f.accounts.empty(), rendererSet);
     // The title's mark (the logo's three strokes): the dark theme's, or the light one's (ink for the white stroke).
-    const std::string mark = gDirUtilp->findSkinnedFilename(LLDir::TEXTURES, gSavedSettings.getU32("UIKitTheme") == 1
+    const bool isLight = SSNewUIKit::isLightTheme(SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme")));
+    const std::string mark = gDirUtilp->findSkinnedFilename(LLDir::TEXTURES, isLight
                                                                                  ? "slipstream/login_mark_light.png"
                                                                                  : "slipstream/login_mark.png");
     f.mark = mark.empty() ? std::string() : imageSource(mark);

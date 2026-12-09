@@ -1,0 +1,317 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish GitHub Release (default false for manual dry runs)'
+        type: boolean
+        default: false
+      tag:
+        description: 'Release tag override for manual runs (e.g. v1.7.1)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.ver.outputs.VERSION }}
+      build: ${{ steps.ver.outputs.BUILD }}
+      full_version: ${{ steps.ver.outputs.FULL_VERSION }}
+      channel: ${{ steps.ver.outputs.CHANNEL }}
+      kind: ${{ steps.ver.outputs.KIND }}
+      prerelease: ${{ steps.ver.outputs.PRERELEASE }}
+      label: ${{ steps.ver.outputs.LABEL }}
+      artifact_base: ${{ steps.ver.outputs.ARTIFACT_BASE }}
+      tag: ${{ steps.ver.outputs.TAG }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          TAG_ARG="${{ inputs.tag }}"
+          if [ -z "$TAG_ARG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_ARG="${GITHUB_REF_NAME}"
+          fi
+          bash scripts/ci/version.sh "$TAG_ARG" | tee -a "$GITHUB_OUTPUT"
+          if [ -n "$TAG_ARG" ]; then
+            echo "TAG=$TAG_ARG" >> "$GITHUB_OUTPUT"
+          else
+            SHORT=$(git rev-parse --short=10 HEAD)
+            echo "TAG=ci-$SHORT" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install source-check tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libboost-dev python3 python3-pip glslc glslang-tools
+          python3 -m pip install --break-system-packages -r scripts/requirements.txt
+
+      - name: Run Mochi source regression checks
+        run: |
+          python3 -I scripts/check/run.py \
+            --only xui \
+            --only win-macros \
+            --only newui-kit \
+            --only newui-kit-values \
+            --only newui-chatpanel \
+            --only newui-cards \
+            --only newui-people \
+            --only newui-profile \
+            --only newui-imagepreview \
+            --only newui-nametags \
+            --only camera-chat \
+            --only blend-split \
+            --only cloud-field
+          python3 scripts/ui/prefs_catalog.py --check
+          python3 scripts/ui/settings_tips.py --check
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Vulkan SDK
+        id: cache-vk
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\ci
+          key: windows-vulkansdk-v1
+
+      - name: Install Vulkan SDK
+        if: steps.cache-vk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:RUNNER_TEMP "vulkan-sdk.exe"
+          Write-Host "Downloading latest Windows Vulkan SDK..."
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile $installer -UseBasicParsing
+          Write-Host "Installing Vulkan SDK into C:\VulkanSDK\ci..."
+          $p = Start-Process -FilePath $installer -ArgumentList "--root", "C:\VulkanSDK\ci", "--accept-licenses", "--default-answer", "--confirm-command", "install" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($p.ExitCode)" }
+          Remove-Item -Force $installer
+
+      - name: Configure Vulkan SDK environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vk = "C:\VulkanSDK\ci"
+          foreach ($f in @("Bin\glslc.exe", "Bin\glslangValidator.exe", "Lib\vulkan-1.lib")) {
+            if (-not (Test-Path (Join-Path $vk $f))) { throw "Missing Vulkan SDK file: $f" }
+          }
+          "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$vk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache 3p downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\mochi-3p-cache
+          key: windows-3p-${{ hashFiles('indra/cmake/3p_manifest.json') }}
+          restore-keys: |
+            windows-3p-
+
+      - name: Refresh baseline CRLSet
+        shell: pwsh
+        run: |
+          python -X utf8 scripts/revocation/fetch_crlset.py --cohort full --out indra/newview/app_settings/revocation/crl-set
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "CRLSet fetch failed; using committed baseline."
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Build and stage Windows x64 viewer
+        shell: pwsh
+        env:
+          SL_3P_CACHE: ${{ runner.temp }}\mochi-3p-cache
+        run: |
+          pwsh -NoProfile -File scripts/winbuild.ps1 `
+            -Target all `
+            -Channel "${{ needs.prepare.outputs.channel }}" `
+            -BuildId ${{ needs.prepare.outputs.build }} `
+            -Package
+
+      - name: Package Windows x64 zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = "${{ needs.prepare.outputs.artifact_base }}"
+          $zipName = "${base}_win64.zip"
+          $stageRoot = Join-Path $env:RUNNER_TEMP "win-pkg"
+          $namedDir = Join-Path $stageRoot "${base}_win64"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+          Move-Item "build-windows-native\package\Mochi_win64" $namedDir
+          $outDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir $zipName
+          & 7z a -tzip -mx=5 $zipPath $namedDir
+          if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $outDir "$zipName.sha256")
+          Write-Host "$hash  $zipName"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochi-windows-x64
+          path: |
+            dist/*_win64.zip
+            dist/*_win64.zip.sha256
+          if-no-files-found: error
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux build and runtime packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git python3 python3-venv pkg-config \
+            glslc glslang-tools xz-utils libboost-dev \
+            libdecor-0-0 libdecor-0-plugin-1-cairo \
+            libpulse-dev libunwind-dev libxinerama-dev libxcursor-dev libxfixes-dev \
+            libxft-dev libpipewire-0.3-dev libdbus-1-dev libvlc-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libvulkan-dev libx11-dev libxext-dev libxrandr-dev \
+            libxi-dev libwayland-dev libxkbcommon-dev libgl-dev \
+            libfontconfig1-dev libfreetype-dev
+
+      - name: Cache 3p downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/slipstream-3p
+          key: linux-3p-${{ hashFiles('indra/cmake/3p_manifest.json') }}
+          restore-keys: |
+            linux-3p-
+
+      - name: Refresh baseline CRLSet
+        run: |
+          python3 -I scripts/revocation/fetch_crlset.py --cohort full \
+            --out indra/newview/app_settings/revocation/crl-set \
+            || echo "::warning::CRLSet fetch failed; using committed baseline"
+
+      - name: Build Linux x86_64 viewer
+        run: |
+          set -euo pipefail
+          make build \
+            VIEWER_CHANNEL="${{ needs.prepare.outputs.channel }}" \
+            BUILD_ID="${{ needs.prepare.outputs.build }}" \
+            RUN_CHECKS=0
+
+      - name: Package checks
+        run: make check-package GLIBCXX_STRICT=1
+
+      - name: Package and verify Linux tarball
+        run: |
+          set -euo pipefail
+          BASE="${{ needs.prepare.outputs.artifact_base }}"
+          NAME="${BASE}_linux_x86_64.tar.xz"
+          mkdir -p dist
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cp -a build-linux-x86_64/newview/packaged "$STAGE/${BASE}_linux_x86_64"
+          ( cd "$STAGE" && tar -cf - "${BASE}_linux_x86_64" | xz -T0 -6 > "$GITHUB_WORKSPACE/dist/$NAME" )
+          xz -t "dist/$NAME"
+          SHA=$(sha256sum "dist/$NAME" | cut -d' ' -f1)
+          echo "$SHA  $NAME" | tee "dist/$NAME.sha256"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochi-linux-x86_64
+          path: |
+            dist/*_linux_x86_64.tar.xz
+            dist/*_linux_x86_64.tar.xz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble checksums and release notes
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          python3 - "$TAG" > release_notes.md <<'PY'
+          import re, subprocess, sys
+          tag = sys.argv[1]
+          notes = ""
+          try:
+              with open("CHANGELOG.md", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(rf"^##\s+{re.escape(tag)}\b.*?(?=^##\s+|\Z)", text, re.M | re.S)
+              if m:
+                  notes = m.group(0).strip()
+          except OSError:
+              pass
+          if not notes:
+              notes = subprocess.check_output(["git", "log", "-n", "15", "--pretty=format:- %s (%h)"], text=True)
+          print(notes)
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TITLE="Mochi Viewer ${TAG} (${FULL_VERSION})"
+          FLAGS=(--title "$TITLE" --notes-file release_notes.md)
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" "${FLAGS[@]}"
+            gh release upload "$TAG" dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt "${FLAGS[@]}"
+          fi

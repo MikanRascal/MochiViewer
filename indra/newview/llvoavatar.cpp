@@ -3521,8 +3521,22 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
 
     // First Calculate Alpha
     // If alpha > 0, create mNameText if necessary, otherwise delete it
+    F32 app_angle = mAppAngle;
+    if (app_angle <= 5.f)
+    {
+        // Guard against stale or zero drawable extents hiding a nearby avatar's tag.
+        const F32 cam_dist = (root_pos_last - LLViewerCamera::getInstance()->getOrigin()).magVec();
+        if (cam_dist > 0.001f)
+        {
+            app_angle = llmax(app_angle, (F32)atan2(0.9f, cam_dist) * RAD_TO_DEG);
+        }
+        else
+        {
+            app_angle = 180.f;
+        }
+    }
     F32 alpha = 0.f;
-    if (mAppAngle > 5.f)
+    if (app_angle > 5.f)
     {
         const F32 START_FADE_TIME = NAME_SHOW_TIME - FADE_DURATION;
         if (!visible_chat && sRenderName == RENDER_NAME_FADE && time_visible > START_FADE_TIME)
@@ -3535,10 +3549,10 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
             alpha = 1.f;
         }
     }
-    else if (mAppAngle > 2.f)
+    else if (app_angle > 2.f)
     {
         // far away is faded out also
-        alpha = (mAppAngle-2.f)/3.f;
+        alpha = (app_angle-2.f)/3.f;
     }
 
     if (alpha <= 0.f)
@@ -3573,7 +3587,7 @@ void LLVOAvatar::idleUpdateNameTag(const LLVector3& root_pos_last)
     idleUpdateNameTagAlpha(new_name, alpha);
 }
 
-void LLVOAvatar::idleUpdateNameTagText(bool new_name)
+void LLVOAvatar::idleUpdateNameTagText(bool& new_name)
 {
     // #335: the NV pairs only change with an object update (setNameValueList).
     if (!mNVCacheValid || mNVCacheGen != getNVPairsGeneration())
@@ -3588,8 +3602,8 @@ void LLVOAvatar::idleUpdateNameTagText(bool new_name)
     LLNameValue* firstname = mNVFirstName;
     LLNameValue* lastname = mNVLastName;
 
-    // Avatars must have a first and last name
-    if (!firstname || !lastname) return;
+    // Legacy name mode requires FirstName/LastName NV pairs; display-name mode resolves via LLAvatarNameCache.
+    if (!LLAvatarName::useDisplayNames() && (!firstname || !lastname)) return;
 
 // [RLVa:KB] - Checked: RLVa-2.0.1
     bool fRlvShowAvName = RlvActions::canShowName(RlvActions::SNC_DEFAULT, getID());
@@ -3741,17 +3755,26 @@ void LLVOAvatar::idleUpdateNameTagText(bool new_name)
         if (LLAvatarName::useDisplayNames())
         {
             LLAvatarName av_name;
-            if (!LLAvatarNameCache::get(getID(), &av_name))
+            const bool have_cached_name = LLAvatarNameCache::get(getID(), &av_name);
+            if (!have_cached_name)
             {
-                // Force a rebuild at next idle
+                // Force a rebuild at next idle once LLAvatarNameCache responds.
                 // Note: do not connect a callback on idle().
                 clearNameTag();
+                if (firstname && lastname)
+                {
+                    std::string fallback_name = LLCacheName::buildFullName(firstname->getString(), lastname->getString());
+                    if (!fRlvShowAvName && !isSelf())
+                    {
+                        fallback_name = RlvStrings::getAnonym(fallback_name);
+                    }
+                    addNameTagLine(fallback_name, name_tag_color, LLFontGL::NORMAL, name_font, true);
+                    add_friend_icon(fallback_name);
+                    mNameIsSet = false;
+                }
             }
-
-// [RLVa:KB] - Checked: RLVa-1.2.2
-            if ( (fRlvShowAvName) || (isSelf()) )
+            else if ( (fRlvShowAvName) || (isSelf()) )
             {
-// [/RLVa:KB]
                 // Might be blank if name not available yet, that's OK
                 if (show_display_names)
                 {
@@ -3774,13 +3797,11 @@ void LLVOAvatar::idleUpdateNameTagText(bool new_name)
                         add_friend_icon(av_name.getUserName());
                     }
                 }
-// [RLVa:KB] - Checked: RLVa-1.2.2
             }
             else
             {
                 addNameTagLine(RlvStrings::getAnonym(av_name), name_tag_color, LLFontGL::NORMAL, name_font);
             }
-// [/RLVa:KB]
         }
         else
         {

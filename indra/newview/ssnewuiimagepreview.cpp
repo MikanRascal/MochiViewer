@@ -31,6 +31,7 @@
 #include "llurlaction.h"
 #include "llviewercontrol.h"
 #include "llviewertexture.h"
+#include "llviewertexturelist.h"
 #include "slkeycommands.h"
 
 #include <RmlUi/Core/DataModelHandle.h>
@@ -51,12 +52,27 @@ class ImageWindow final : public SSNewUIWindow
 public:
     explicit ImageWindow(const std::string& url) : mUrl(url), mSelf(std::make_shared<ImageWindow*>(this))
     {
-        mV.url      = url;
-        mTitle      = ssimage::title(url);
         mV.wOpen    = word("NewUIImageOpen");
         mV.wSave    = word("NewUIImageSave");
         mV.wLoading = word("NewUIImageLoading");
         mV.wFailed  = word("NewUIImageFailed");
+        if (url.compare(0, 8, "texture:") == 0)
+        {
+            const size_t sep = url.find('|', 8);
+            const std::string idStr = sep == std::string::npos ? url.substr(8) : url.substr(8, sep - 8);
+            mTextureId.set(idStr, false);
+            mIsTexture = true;
+            mV.web     = false;
+            mTitle     = (sep != std::string::npos && sep + 1 < url.size()) ? url.substr(sep + 1) : word("NewUIImageTitle");
+            mV.url     = mTitle;
+            if (mTextureId.isNull())
+                fail(std::string());
+            else
+                mTexture = LLViewerTextureManager::getFetchedTexture(mTextureId, FTT_DEFAULT, true, LLGLTexture::BOOST_PREVIEW);
+            return;
+        }
+        mV.url      = url;
+        mTitle      = ssimage::title(url);
         mV.info     = ssimage::host(url); // (the footer names the site until the image's size and type are known)
         mInfo       = mV.info;
         // Fetched again (user-initiated, as the classic window): the thumbnail cache keeps no original bytes.
@@ -102,6 +118,11 @@ public:
             SSRmlUiAtlas::instance().forgetViewerImageSource(mRetire);
             mRetire.clear();
         }
+        if (mIsTexture)
+        {
+            showTexture(now);
+            return mV.loading;
+        }
         if (mState == ssimage::State::Ready && !mImage.frames.empty())
             showFrame(now);
         // the spinner turns while it shows: the document is captured each frame meanwhile
@@ -128,6 +149,8 @@ public:
 
     std::vector<WhereRow> whereRows() override
     {
+        if (mIsTexture)
+            return {};
         std::vector<WhereRow> rows;
         for (const ssimage::Row& r : ssimage::moreRows(mState))
         {
@@ -269,6 +292,48 @@ private:
             dirty(v);
     }
 
+    void showTexture(F64 now)
+    {
+        if (mState == ssimage::State::Failed || mTexture.isNull())
+            return;
+        if (mTexture->isMissingAsset())
+        {
+            fail(std::string());
+            return;
+        }
+        if (!mRefreshNow && now < mNextTouch && mV.ready)
+            return;
+        mRefreshNow = false;
+        Rml::Vector2i dims{ 0, 0 };
+        constexpr F32 area = 1024.f * 1024.f;
+        const std::string src = SSRmlUiAtlas::instance().viewerImageSource(mTexture.get(), area, &dims);
+        if (src.empty())
+            return;
+        mNextTouch = now + kTouchPeriod;
+        const S32 w = mTexture->getFullWidth() > 0 ? mTexture->getFullWidth() : dims.x;
+        const S32 h = mTexture->getFullHeight() > 0 ? mTexture->getFullHeight() : dims.y;
+        if (w <= 0 || h <= 0)
+            return;
+        if (src == mSource && w == mW && h == mH && mV.ready)
+            return;
+        if (!mSource.empty() && mSource != src)
+            mRetire = mSource;
+        mSource = src;
+        mW      = w;
+        mH      = h;
+        mState  = ssimage::State::Ready;
+        mV.pic  = "llpicture('" + src + "' " + std::to_string(mW) + " " + std::to_string(mH) + ")";
+        dirty("pic");
+        setInfo(llformat("%d x %d", mW, mH));
+        if (!mV.ready)
+        {
+            mV.ready   = true;
+            mV.loading = false;
+            dirty("ready");
+            dirty("loading");
+        }
+    }
+
     // The frame to show now (an animation plays across consecutive frames, as the classic window's draw) as a
     // resident viewer image; its lease touched while it shows.
     void showFrame(F64 now)
@@ -327,10 +392,14 @@ private:
             LLChatImageCache::instance().addFloaterBytes(-mHeld);
         mHeld = 0;
         mImage.clear();
+        mTexture = nullptr;
         mBytes.reset();
     }
 
     std::string                         mUrl, mTitle;
+    LLUUID                              mTextureId;
+    LLPointer<LLViewerFetchedTexture>   mTexture;
+    bool                                mIsTexture = false;
     std::shared_ptr<ImageWindow*>       mSelf; // the fetch's callback finds the window through it while it lives
     ssimage::View                       mV;
     ssparts::Events                     mEvents; // its document's events (addEvents)
@@ -373,6 +442,21 @@ bool ssNewUIShowImagePreview(const std::string& url, bool toggle)
         return true; // refused as the classic one would be: nothing opens
     doOnIdleOneTime([url, toggle]() { showImageNow(url, toggle); });
     return true;
+}
+
+void ssNewUIShowTexturePreview(const LLUUID& textureId, const std::string& title)
+{
+    if (textureId.isNull())
+        return;
+    const std::string arg = "texture:" + textureId.asString() + (title.empty() ? std::string() : "|" + title);
+    doOnIdleOneTime([arg]()
+    {
+        SSNewUIWindows& windows = SSNewUIWindows::instance();
+        if (!windows.active())
+            return;
+        ImageWindow* open = ImageWindow::find(arg);
+        windows.open(kKind, arg, open == nullptr);
+    });
 }
 
 bool ssNewUIIsImagePreview(const SSNewUIWindow* w) { return w && w->kind == kKind; }

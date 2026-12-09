@@ -831,5 +831,5 @@ void LLFloaterCamera::collapse()
     BOOL collapse = gSavedSettings.getBOOL("SlipstreamCameraFloaterExpanded");
     mBtnCollapse->setImageOverlay(collapse ? "Conv_toolbar_collapse" : "Conv_toolbar_expand");
     getChild<LLPanel>("buttons_panel")->setVisible(collapse);
-    reshape(collapse ? 370 : 210, getRect().getHeight(), FALSE);
+    reshape(collapse ? 422 : 226, llmax(getRect().getHeight(), 104), FALSE);
 }

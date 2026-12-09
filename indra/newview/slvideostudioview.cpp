@@ -242,8 +242,9 @@ void followDrags()
 Rml::ElementDocument* loadDocument(Rml::Context* context)
 {
     View& v = gView;
-    v.theme = gSavedSettings.getU32("UIKitTheme") == 1 ? 1u : 0u;
-    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(v.theme == 1 ? SSNewUIKit::Theme::Light : SSNewUIKit::Theme::Dark, true);
+    const SSNewUIKit::Theme t = SSNewUIKit::themeFromSetting(gSavedSettings.getU32("UIKitTheme"));
+    v.theme = SSNewUIKit::themeSetting(t);
+    const SSNewUIKit::Tokens tokens = SSNewUIKit::tokens(t, true);
     return context->LoadDocumentFromMemory(SSNewUIKit::themed(kStudioRml, tokens), "slvideostudio.rml");
 }
 
@@ -414,7 +415,7 @@ bool SLVideoStudioView::sync(float density)
         markChanged();
     }
     static LLCachedControl<U32> s_theme(gSavedSettings, "UIKitTheme", 0);
-    if ((s_theme == 1 ? 1u : 0u) != v.theme) retheme();
+    if (SSNewUIKit::themeSetting(SSNewUIKit::themeFromSetting(s_theme())) != v.theme) retheme();
     if (LLView* root = LLUI::getInstance()->getRootView())
     {
         const LLRect& r = root->getRect();
