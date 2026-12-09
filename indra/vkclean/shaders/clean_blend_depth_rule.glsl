@@ -64,4 +64,61 @@ bool blendDepthKeeps(float base_a, float alpha_cutoff, uint flags, float thresho
     // strict subset of what the lit FS keeps: the coverage scale only raises the tested alpha)
     return alpha_cutoff < 0.0 || alphaKeeps(base_a, alpha_cutoff, 0.0, 0.0);
 }
+
+// UV-space Hashed Alpha Testing for avatar hair/eyelashes/lace (Wyman & McGuire 2017, I3D).
+// Spatially deterministic in surface UV space (scale-adaptive via fwidth(uv)) with zero per-frame
+// randomization so DLSS RR and TAA resolve subpixel coverage without guide flickering.
+const uint BLEND_HASHED_AV_BIT = 0x20000000u;
+bool avHashedAlphaLive() { return (ssr.blend_policy.z & BLEND_HASHED_AV_BIT) != 0u; }
+bool avHashedEligible(uint matFlags, float roughFactor, float specGloss, float envA, float faceA, uint flags)
+{
+    const bool isAvFace = (flags & 8u) == 0u
+        && ((((flags & 1u) != 0u) && (flags & 524288u) == 0u) || (flags & 512u) != 0u);
+    const bool isGlowing = ((matFlags >> 8u) & 0xFFu) != 0u;
+    const bool isGlare = (matFlags & 64u) == 0u
+        && (specGloss > 0.0 || ((matFlags & 16u) != 0u && envA > 0.0));
+    return (flags & 2u) != 0u && isAvFace && (flags & (2048u | 65536u | REZFX_DYING)) == 0u
+        && !avatarGlass(matFlags, roughFactor) && !isGlowing && !isGlare && faceA >= (1.0 / 255.0);
+}
+float avHash2(vec2 p)
+{
+    return fract(1.0e4 * sin(17.0 * p.x + p.y * 0.1) * (0.1 + abs(sin(p.y * 13.0 + p.x))));
+}
+float avHash3(vec3 p)
+{
+    return avHash2(vec2(avHash2(p.xy), p.z));
+}
+float avHashedThreshold(vec2 uv, float maxDeriv, uint seed)
+{
+    const float pixScale = 1.0 / max(maxDeriv, 1e-6);
+    const float pixScaleLog = log2(pixScale);
+    const vec2 pixScales = vec2(exp2(floor(pixScaleLog)), exp2(ceil(pixScaleLog)));
+    const float z = float(seed & 1023u) * 0.0009765625;
+    const vec2 alpha = vec2(avHash3(vec3(floor(pixScales.x * uv), z)),
+                            avHash3(vec3(floor(pixScales.y * uv), z)));
+    const float lerpFactor = fract(pixScaleLog);
+    const float x = (1.0 - lerpFactor) * alpha.x + lerpFactor * alpha.y;
+    const float a = min(lerpFactor, 1.0 - lerpFactor);
+    const vec3 cases = vec3(x * x / max(2.0 * a * (1.0 - a), 1e-5),
+                            (x - 0.5 * a) / max(1.0 - a, 1e-5),
+                            1.0 - ((1.0 - x) * (1.0 - x) / max(2.0 * a * (1.0 - a), 1e-5)));
+    const float t = (x < (1.0 - a)) ? ((x < a) ? cases.x : cases.y) : cases.z;
+    return clamp(t, 1.0e-4, 1.0 - 1.0e-4);
+}
+bool blendOrHashedDepthKeeps(float base_a, float alpha_cutoff, uint flags,
+                             uint matFlags, float roughFactor, float specGloss, float envA, float faceA,
+                             vec2 uv, uint matId)
+{
+    const bool hashed = avHashedAlphaLive() && avHashedEligible(matFlags, roughFactor, specGloss, envA, faceA, flags);
+    // Compute derivatives in flat-uniform control flow before per-texel alpha branching.
+    const float maxDeriv = hashed ? max(length(dFdx(uv)), length(dFdy(uv))) : 0.0;
+    if (blendDepthKeeps(base_a, alpha_cutoff, flags, kBlendDepthAlpha)) return true;
+    if (!hashed) return false;
+    if (!gl_FrontFacing && (flags & (256u | 8u)) == 0u) return false;
+    if (ssr.ao_params2.z > 0.5) return false;
+    const float faded = base_a * rezfxFadeOpacity(flags);
+    if (faded < (1.0 / 255.0)) return false;
+    if (alpha_cutoff >= 0.0 && !alphaKeeps(base_a, alpha_cutoff, 0.0, 0.0)) return false;
+    return faded >= avHashedThreshold(uv, maxDeriv, matId);
+}
 #endif

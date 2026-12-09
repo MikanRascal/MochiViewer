@@ -75,7 +75,9 @@ void main()
         precise vec4 base = m.base_color_factor * v_tint;   // same evaluation order as the lit FS
         if ((m.flags & 1u) != 0u)
             base *= texture(uTextures[nonuniformEXT(m.base_color_handle.x)], v_uv, BASE_LOD_BIAS(m.base_color_handle.x, v_uv, v_flags));   // + the lit FS's TAA mip bias
-        if (!blendDepthKeeps(base.a, m.alpha_cutoff, v_flags, kBlendDepthAlpha)) discard;
+        if (!blendOrHashedDepthKeeps(base.a, m.alpha_cutoff, v_flags, m.flags, m.roughness_factor,
+                                     m.spec_color_gloss.a, m.emissive_factor.a, m.base_color_factor.a * v_tint.a,
+                                     v_uv, v_material_id)) discard;
     }
 #endif
     // Camera-relative (#555): both matrices map (P - cam_origin).

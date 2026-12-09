@@ -470,7 +470,13 @@ void main()
     }
 #endif
 #ifndef CLEAN_SHADOW_VS
-    if ((g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && !avatarDepthFace(inst.flags))
+    const bool avHashedOn = (ssr.blend_policy.z & 0x20000000u) != 0u && (inst.aux & VSI_AV_STOCHASTIC) != 0u;
+    if ((g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && (!avatarDepthFace(inst.flags) || avHashedOn))
+    {
+        gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+        return;
+    }
+    if (avHashedOn && (g_draw_push.pad0 & 0x80000000u) != 0u)
     {
         gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
         return;
@@ -484,9 +490,9 @@ void main()
             collapse = (g_draw_push.f8 == 3u) ? !water : ((single && g_draw_push.f8 == 1u) || water);
         else if (g_draw_push.f8 == 4u)
             // BlendOpaqueGBuffer collapse: water, invisiprim (65536), REZFX_DYING (0x00400000),
-            // Highlight Transparent, or base_color_factor.a * tint.a < 0.99 never pass blendDepthKeeps.
+            // Highlight Transparent, or base_color_factor.a * tint.a < 0.99 (unless hashed-alpha avatar hair).
             collapse = water || (inst.flags & (65536u | 0x00400000u)) != 0u
-                    || (inst.aux & VSI_BLEND_OPAQUE_SKIP) != 0u || ssr.ao_params2.z > 0.5;
+                    || (!avHashedOn && (inst.aux & VSI_BLEND_OPAQUE_SKIP) != 0u) || ssr.ao_params2.z > 0.5;
         else if (g_draw_push.f8 == 5u)
             // Pure 2x Z-only static opaque prepass: keep only static non-movers.
             collapse = (inst.aux & VSI_DYNAMIC) != 0u;

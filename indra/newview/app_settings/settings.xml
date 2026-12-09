@@ -13424,6 +13424,17 @@ newui:upload</string></map>
     <key>Value</key>
     <integer>1</integer>
   </map>
+  <key>RenderVKAvatarHashedAlpha</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan (A/B): route non-glass, non-glow avatar alpha-blend meshes (hair, eyelashes, lace) through UV-space hashed alpha testing (Wyman and McGuire 2017) in the visibility buffer and G-buffer instead of pass-2 sorted or MBOIT blending. Temporally stable for DLSS RR and TAA; excludes smooth PBR glass/corneas, glowing halos, and shiny legacy glass.</string>
+    <key>Persist</key>
+    <integer>0</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
   <key>RenderVKAlphaCoverCull</key>
   <map>
     <key>Comment</key>

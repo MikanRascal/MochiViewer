@@ -440,7 +440,9 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // alpha-blend depth pre-pass -- keep exactly the texels it wrote (THE near-opaque rule at
     // margin 0 over the same `precise` alpha product), so no pixel holds a depth without a
     // surface. Everything kept is an opaque surface from here on (no alpha in the G-buffer).
-    if ((v_flags & 2u) != 0u && !blendDepthKeeps(base.a, m.alpha_cutoff, v_flags, kBlendDepthAlpha)) discard;
+    if ((v_flags & 2u) != 0u && !blendOrHashedDepthKeeps(base.a, m.alpha_cutoff, v_flags, m.flags, m.roughness_factor,
+                                                         m.spec_color_gloss.a, m.emissive_factor.a, m.base_color_factor.a * v_tint.a,
+                                                         v_uv, v_material_id)) discard;
 #endif
 
     // Alpha-blend: a fully transparent texel adds nothing to the blend -- skip all of

@@ -96,8 +96,18 @@ void main()
         if (dyn) c.aux |= VSI_DYNAMIC;
         if (sp.in_mat != uvec2(0u) && c.material_id < sp.mat_count)
         {
-            const float matA = MatRows(sp.in_mat).r[c.material_id].base_color_factor.a;
-            if (matA * c.tint.a < 0.9899) c.aux |= VSI_BLEND_OPAQUE_SKIP;
+            const MatRow mr = MatRows(sp.in_mat).r[c.material_id];
+            const float faceA = mr.base_color_factor.a * c.tint.a;
+            if (faceA < 0.9899) c.aux |= VSI_BLEND_OPAQUE_SKIP;
+            const bool isAvFace = (c.flags & 8u) == 0u
+                && ((((c.flags & 1u) != 0u) && (c.flags & 524288u) == 0u) || (c.flags & 512u) != 0u);
+            const bool isAvGlass = (mr.flags & 64u) != 0u && mr.roughness_factor < 0.2;
+            const bool isGlowing = ((mr.flags >> 8u) & 0xFFu) != 0u;
+            const bool isGlare = (mr.flags & 64u) == 0u
+                && (mr.spec_color_gloss.a > 0.0 || ((mr.flags & 16u) != 0u && mr.emissive_factor.a > 0.0));
+            if ((c.flags & 2u) != 0u && isAvFace && (c.flags & (2048u | 65536u | 0x00400000u)) == 0u
+                && !isAvGlass && !isGlowing && !isGlare && faceA >= (1.0 / 255.0))
+                c.aux |= VSI_AV_STOCHASTIC;
         }
         else if (c.tint.a < 0.9899)
         {

@@ -48253,6 +48253,14 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
                 // before shading (clean_draw.frag decodeSurface; RenderVKBlendGlowTexelDiscard, live A/B, not saved)
                 static LLCachedControl<bool> s_glowTexel(gSavedSettings, "RenderVKBlendGlowTexelDiscard", true);
                 if (s_glowTexel) si.blend_policy[2] |= 0x40000000u;
+                // bit 29: UV-space hashed alpha for non-glass, non-glow avatar blend meshes (RenderVKAvatarHashedAlpha).
+                // Requires live TAA/DLSS/FSR jitter and RenderVKBlendOpaqueGBuffer so pass 1a/G-buffer own the surface.
+                static LLCachedControl<bool> s_avHashed(gSavedSettings, "RenderVKAvatarHashedAlpha", true);
+                static LLCachedControl<bool> s_blendGbufFlag(gSavedSettings, "RenderVKBlendOpaqueGBuffer", true);
+                if (s_avHashed && s_blendGbufFlag && mTaaNow && !mOffscreen && !mLiveCapNow
+                    && !mSnapMatteSeq && !litDebugWanted() && !stereoActive()
+                    && mGbufBlendPipe[0] && mGbufBlendPipe[1])
+                    si.blend_policy[2] |= 0x20000000u;
             }
 #if defined(LL_HAS_CLEAN_PIPELINE)
             {   // (clean_medium.glsl cmTailSlabs: RenderVKMediumTailSlabs, a measuring knob; 0 = the default 8)

@@ -83,7 +83,9 @@ void main()
             const float lb = BASE_LOD_BIAS(tex, v_uv, v_flags);
             base *= texture(uTextures[nonuniformEXT(tex)], v_uv, lb);
         }
-        if (!blendDepthKeeps(base.a, m.alpha_cutoff, v_flags, kBlendDepthAlpha)) discard;
+        if (!blendOrHashedDepthKeeps(base.a, m.alpha_cutoff, v_flags, m.flags, m.roughness_factor,
+                                     m.spec_color_gloss.a, m.emissive_factor.a, m.base_color_factor.a * v_tint.a,
+                                     v_uv, v_material_id)) discard;
     }
 #endif
 

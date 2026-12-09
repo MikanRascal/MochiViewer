@@ -247,13 +247,17 @@ void main()
         return;
     }
 #else
+    const uint instAux = vs_inst[gl_InstanceIndex].aux;
+    const bool avHashedOn = (ssr.blend_policy.z & 0x20000000u) != 0u && (instAux & VSI_AV_STOCHASTIC) != 0u;
     const bool f8_collapse = (g_draw_push.f8 == 1u && (inst.flags & (256u | 8u)) == 0u)
                           || (g_draw_push.f8 == 4u && ((inst.flags & (2048u | 65536u | 0x00400000u)) != 0u
-                                                       || (vs_inst[gl_InstanceIndex].aux & VSI_BLEND_OPAQUE_SKIP) != 0u
+                                                       || (!avHashedOn && (instAux & VSI_BLEND_OPAQUE_SKIP) != 0u)
                                                        || ssr.ao_params2.z > 0.5));
     // AVATAR ALPHA DEPTH (pad0 AVD_PREPASS_PUSH, clean_draw_view.glsl): the avatar pre-pass -- a
-    // world flexi chain in the rigged lists is no avatar face.
-    const bool av_pre_drop = (g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && !avatarDepthFace(inst.flags);
+    // world flexi chain in the rigged lists is no avatar face. Hashed-alpha avatar faces also
+    // collapse out of pass 2 (BLEND_GBUF_PUSH) and avatar depth prepass (AVD_PREPASS_PUSH).
+    const bool av_pre_drop = ((g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && (!avatarDepthFace(inst.flags) || avHashedOn))
+                          || (avHashedOn && (g_draw_push.pad0 & 0x80000000u) != 0u);
     if (f8_collapse || cluster_owned || av_pre_drop
         || (pc.u_ambient_color.w > 0.5 && (inst.flags & 8192u) != 0u && (inst.flags & 8u) == 0u)
         || (pc.u_ambient_color.w > 0.2 && (inst.flags & 262144u) != 0u

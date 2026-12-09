@@ -1,5 +1,19 @@
 # Mochi Viewer Changelog
 
+## Unreleased (exp/rt-arch-perf)
+
+### Experimental RT & Rendering Architecture
+- **DLSS Ray Reconstruction denoiser/ray-budget trim and frame-cadence `#632` avatar skinning (`llcleangivk.cpp`, `llcleanprojstochvk.cpp`, `llvoavatar.cpp`, `settings.xml`):**
+  - Clamped internal GI spatial a-trous passes to `1` (`mGiAtrous = 1`) under active DLSS Ray Reconstruction (`dlssRrFrame()`) and elevated upscaled desktop DLSS RR GI tracing to 2x checkerboard (`everyLog >= 1`, keeping native DLAA `Photo Ultra` full-rate).
+  - Capped local RT shadow samples at `mPdnK <= 2` and disabled adaptive pass splitting (`mPdnAdapt = 0`) on upscaled DLSS RR radiance frames; enabled `RenderVKDenoiseCombined = 1` by default and lowered `RenderVKRTReflectionsRayBudget` from `0.25` to `0.15`.
+  - Aligned hero avatar animation thresholds (`RenderVKAvatarAnimScreenMinM = 4.5`, `RenderVKAvatarAnimFullPx = 380.0`, `NearM = 16.0`, `FarM = 36.0`) and added a UUID-phase-staggered frame-cadence floor (`2/3/4` frames) in `LLVOAvatar::vkRateSkipAnim()` so mid-range and far avatars continue entering the `#632` pelvis-local skin cache and RT BLAS `held_skip` at 30-50 FPS.
+- **64-bit Visibility Buffer + Compute Material Shading (`clean_visbuf.frag`, `clean_vis_shade.comp`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_occl2.comp`, `regen_world_spv.py`, `llcleanrenderervk.h/.cpp`, `settings.xml`):**
+  - Added `RenderVKVisBuf` (live A/B, default on) for deferred mono frames: pass 1a writes `{stream|front|idx, primId}` into `R32G32_UINT` `mVisBuf` in a single pass per static and rigged bucket (eliminating `f8=5/6` static double-draw and rigged prepass normal-map overdraw).
+  - Populated `mOccl2Cand[firstInstance]` in `clean_occl2.comp` `SPLIT` phase 2 so two-phase occlusion P1 and P2 draws resolve through stream `0`.
+  - Replaced `g_gbuf_static`, `g_gbuf_rigged`, `c_static_motion`, and `g_term_tri` with slim `g_gbuf_terrain` plus 8x8 compute `c_vis_shade` using exact analytic perspective-correct barycentrics and UV gradients (`textureGrad`), shared-memory silhouette-safe 2x2 SpecAA, fused motion vectors reusing normal-map `tn` for `receiverPreviousShadingNormal`, `mNoTemporal`, and fused Hanika `mTermTri`.
+- **UV-space Hashed Alpha for Avatar Hair (`clean_vs_inst.glsl`, `clean_vs_inst.comp`, `clean_blend_depth_rule.glsl`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_visbuf.frag`, `clean_prepass_motion.frag`, `clean_prepass_normal.frag`, `clean_draw.frag`, `llcleanrenderervk.cpp`, `settings.xml`):**
+  - Added `RenderVKAvatarHashedAlpha` (live A/B, default on) and `VSI_AV_STOCHASTIC` (`0x10000000`) to route non-glass, non-glow, non-glare avatar alpha-blend meshes (hair, eyelashes, lace) through Wyman & McGuire 2017 scale-adaptive UV-space hashed alpha in the visibility buffer / G-buffer on TAA/DLSS frames, collapsing those instances out of `g_av_alpha_depth` and pass-2 sorted / MBOIT blending while preserving smooth PBR glass/corneas, glowing halos, and shiny legacy glass on pass 2.
+
 ## v1.7.2 (2026-12-09)
 
 ### Performance Optimizations
