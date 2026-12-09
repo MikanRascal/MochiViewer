@@ -308,10 +308,13 @@ layout(location = 1)      out vec2 v_uv;
 layout(location = 1) invariant out vec2 v_uv;
 #endif
 #endif
-// (outside the block above: the opaque motion VS -- CLEAN_DEPTH_MOTION + CLEAN_NO_PREV_NORMAL -- writes it too,
-//  clean_prepass_motion.frag reads it; VUID-RuntimeSpirv-OpEntryPoint-08743)
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK) || defined(CLEAN_DEPTH_MOTION)
+// (outside the block above: the opaque motion VS -- CLEAN_DEPTH_MOTION + CLEAN_NO_PREV_NORMAL -- and the
+//  opaque VisBuf VS -- CLEAN_VISBUF -- write v_flags too; VUID-RuntimeSpirv-OpEntryPoint-08743)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK) || defined(CLEAN_DEPTH_MOTION) || defined(CLEAN_VISBUF)
 layout(location = 4) flat out uint v_flags;      // instance flags (bit 32 = terrain splat)
+#endif
+#if defined(CLEAN_VISBUF) && defined(CLEAN_DEPTH_ONLY) && !defined(CLEAN_DEPTH_MASK)
+layout(location = 18) flat out uint v_vis_idx;
 #endif
 #if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK)
 layout(location = 3) flat out vec4 v_tint;
@@ -701,9 +704,16 @@ void main()
     v_tint         = vs_inst[gl_InstanceIndex].tint;
     v_flags        = inst.flags & ~16384u;   // (depth variants: no bit 14 "encloses camera": no pre-pass FS reads it)
 #ifndef CLEAN_SHADOW_VS
+#ifdef CLEAN_VISBUF
+    v_akdraw       = ((g_draw_push.pad0 & 16u) != 0u) ? uint(gl_InstanceIndex) : uint(gl_DrawIDARB);
+#else
     v_akdraw       = uint(gl_DrawIDARB);     // #1147
+#endif
     rezfxOutputs(inst.flags, position, M, rz_tc, rz_imp, v_rez, v_rez_box);   // <GMDX>
 #endif
+#elif defined(CLEAN_VISBUF)
+    v_flags        = inst.flags & ~16384u;
+    v_vis_idx      = ((g_draw_push.pad0 & 16u) != 0u) ? uint(gl_InstanceIndex) : uint(gl_DrawIDARB);
 #elif defined(CLEAN_DEPTH_MOTION)
     // (the #elif of the depth-variant block above, not of CLEAN_SHADOW_VS: VUID-RuntimeSpirv-OpEntryPoint-08743,
     //  clean_prepass_motion.frag reads location 4 v_flags)

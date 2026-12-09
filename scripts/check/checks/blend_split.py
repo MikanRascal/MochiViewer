@@ -187,7 +187,10 @@ def run(ctx, result):
             "kWorldHitMatReqGiSpv", "kWorldHitLightGiSpv",
             "kWorldDeferAuxBaseSpv", "kWorldDeferAuxLocalSpv",
             "kWorldMbMomDepthFragSpv", "kWorldRiggedVertMbMomentsSpv",
-            "kWorldVertTermTriSpv", "kWorldRiggedVertTermTriSpv"]
+            "kWorldVertTermTriSpv", "kWorldRiggedVertTermTriSpv",
+            "kWorldVisBufOpaqueFragSpv", "kWorldVisBufMaskFragSpv", "kWorldVisBufBlendFragSpv",
+            "kWorldVertVisOpaqueSpv", "kWorldVertVisMaskSpv", "kWorldRiggedVertVisOpaqueSpv",
+            "kWorldVisShadeSpv", "kWorldVisShadeRg16fSpv"]
     if names[-len(post):] == post:
         names = names[:-len(post)]
     elif "kWorldHitMatReqSpv" in idx:

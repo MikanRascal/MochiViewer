@@ -3425,7 +3425,7 @@ void LLCleanRendererVK::logMemory()
     const uint64_t rt = alias_bytes + I(mDepth) + I(mGlowTarget) + I(mHdr) + I(mExposureImg) + I(mGlowE) + I(mGlowP0)
                       + I(mGlowP1) + I(mRefract) + I(mWaterExcl) + I(mReact) + I(mPrevColor) + I(mPrevDepth) + B(mSnapBuf) + B(mCapBuf)
                       + I(mAoA) + I(mAoB) + I(mAoMeta) + I(mAoHist[0]) + I(mAoHist[1]) + I(mAoNormal) + I(mAoZ) + I(mDofCoC) + I(mDofHalf) + I(mMotion) + I(mNoTemporal)
-                      + I(mTermTri)   // #664 RT terminator triangle target
+                      + I(mTermTri) + I(mVisBuf)   // #664 RT terminator triangle target + 64-bit visibility buffer
                       + I(mTaaGlow[0]) + I(mTaaGlow[1])
                       + I(mSceneHdr) + I(mDepthDisp) + I(mOvlDepth)
                       + I(mGbuf[0]) + I(mGbuf[1]) + I(mGbuf[2]) + I(mGbuf[3]);   // deferred G-buffer
@@ -30885,9 +30885,15 @@ void LLCleanRendererVK::ensureTemporal(uint32_t w, uint32_t h)
             if (mNoTemporal.image) mCtx->destroyImage(mNoTemporal);
             mNoTemporal = mMotion.image
                 ? mCtx->createScreenImage(w, h, mViewCount, kNoTemporalFormat,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                    | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT)
                 : GpuImage{};
+            if (mNoTemporal.image && !mCtx->addArrayView(mNoTemporal, VK_IMAGE_ASPECT_COLOR_BIT))
+            {
+                mCtx->destroyImage(mNoTemporal);
+                mNoTemporal = GpuImage{};
+            }
             if (mMotion.image && !mNoTemporal.image) { mCtx->destroyImage(mMotion); mMotion = GpuImage{}; }
             mMotionW = mMotion.image ? w : 0; mMotionH = mMotion.image ? h : 0;
             ++mTargetGen;
@@ -38235,6 +38241,7 @@ void LLCleanRendererVK::ensureTermTri(VkCommandBuffer cmd, uint32_t w, uint32_t 
             vkDeviceWaitIdle(dev);   // the RT consumer sets of frames in flight name it
             mCtx->destroyImage(mTermTri);
             mTermTri = GpuImage{}; mTermTriW = mTermTriH = 0;
+            ++mTargetGen;
             LL_INFOS("Vulkan") << "RT terminator triangle target freed" << LL_ENDL;
         }
         return;
@@ -38244,11 +38251,13 @@ void LLCleanRendererVK::ensureTermTri(VkCommandBuffer cmd, uint32_t w, uint32_t 
         vkDeviceWaitIdle(dev);
         if (mTermTri.image) mCtx->destroyImage(mTermTri);
         mTermTri = mCtx->createImage2D(w, h, kTermTriFormat,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!mTermTri.image) { mTermTriW = mTermTriH = 0; return; }
+        if (!mTermTri.image) { mTermTriW = mTermTriH = 0; ++mTargetGen; return; }
         mCtx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mTermTri.image, "rtTermTri");
         mTermTriW = w; mTermTriH = h;
+        ++mTargetGen;
         // Valid layout from the start (SHADER_READ_ONLY between frames; recordPass1a
         // rewrites or clears it before any consumer reads it).
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -41327,7 +41336,7 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
     db0[37].descriptorCount=1;
     db0[37].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
     db0[38].binding=38; db0[38].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    db0[38].descriptorCount=1; db0[38].stageFlags=VK_SHADER_STAGE_VERTEX_BIT;
+    db0[38].descriptorCount=1; db0[38].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
     // 39 the static mega-VBO as words (#573, clean_draw.vert): the slot decode header at
     // gl_BaseVertex - 2 (the quantized vertex attributes come through the vertex input).
     // #616: the rigged VS and the GPU pick (compute) read skinned vertices' texcoords from
@@ -41422,7 +41431,7 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
     for (int i = 54; i < 56; ++i)
     {
         db0[i].binding=(uint32_t)i; db0[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        db0[i].descriptorCount=1; db0[i].stageFlags=VK_SHADER_STAGE_VERTEX_BIT;
+        db0[i].descriptorCount=1; db0[i].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
     }
     // 56 / 57 the physical sky's sky-view and transmittance LUTs (llcleanphysskyvk.cpp;
     // clean_atmos_common.glsl uPkSkyView / uPkTrans; GENERAL, linear / clamp): every sky / haze
@@ -41465,7 +41474,7 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
     // the rigged VS's headless-self head test (clean_headless_self.glsl), read only while the main view's
     // rigged push says so (u_ambient_color.w 0.5). Written with binding 39 (writeDescriptors).
     db0[70].binding=70; db0[70].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    db0[70].descriptorCount=1; db0[70].stageFlags=VK_SHADER_STAGE_VERTEX_BIT;
+    db0[70].descriptorCount=1; db0[70].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
     // 71 THE NEAR-OPAQUE COVERS (#1147, LLCleanAlphaKVK's two R32_UINT cover targets, one per water side):
     // pass 2's alpha FS reads the last cover's key in place (clean_alpha_k.glsl akCoverStored) -- no
     // per-frame copy into a buffer. Written by writeAkCoverBinding when the targets are (re)allocated,
@@ -42898,6 +42907,103 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
                                 {
                                     createComputePipelineInto(dev, sm, mStaticMotionLayout, 0, nullptr,
                                                               &mStaticMotionPipe, "mStaticMotionPipe");
+                                    destroyShaderModuleDeferred(dev, sm, nullptr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 64-bit Visibility Buffer + compute material shading (RenderVKVisBuf):
+            if (mDslDraw0 && mDslDraw1 && mDepthSampler)
+            {
+                VkShaderModule vof  = moduleFromSpv(dev, kWorldVisBufOpaqueFragSpv, kWorldVisBufOpaqueFragSpv_bytes, "kWorldVisBufOpaqueFragSpv", false);
+                VkShaderModule vmf  = moduleFromSpv(dev, kWorldVisBufMaskFragSpv,   kWorldVisBufMaskFragSpv_bytes,   "kWorldVisBufMaskFragSpv",   false);
+                VkShaderModule vbf  = moduleFromSpv(dev, kWorldVisBufBlendFragSpv,  kWorldVisBufBlendFragSpv_bytes,  "kWorldVisBufBlendFragSpv",  false);
+                VkShaderModule vovs = moduleFromSpv(dev, kWorldVertVisOpaqueSpv,    kWorldVertVisOpaqueSpv_bytes,    "kWorldVertVisOpaqueSpv",    false);
+                VkShaderModule vmvs = moduleFromSpv(dev, kWorldVertVisMaskSpv,      kWorldVertVisMaskSpv_bytes,      "kWorldVertVisMaskSpv",      false);
+                VkShaderModule vrvs = moduleFromSpv(dev, kWorldRiggedVertVisOpaqueSpv, kWorldRiggedVertVisOpaqueSpv_bytes, "kWorldRiggedVertVisOpaqueSpv", false);
+                VkShaderModule vrmv = moduleFromSpv(dev, kWorldRiggedVertDepthMaskSpv, kWorldRiggedVertDepthMaskSpv_bytes, "kWorldRiggedVertDepthMaskSpv", false);
+                if (vof && vmf && vbf && vovs && vmvs && vrvs && vrmv)
+                {
+                    GraphicsPipelineDesc vp = pp;
+                    vp.colorFormat = kVisBufFormat; vp.glowFormat = VK_FORMAT_UNDEFINED;
+                    vp.mrtCount = 0; vp.colorWrite = true; vp.glowWrite = false; vp.blend = false;
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        vp.cullMode = cm[i];
+                        vp.vert = vovs; vkWorldStaticVI(vp); vp.frag = vof;
+                        createGraphicsPipelineInto(dev, vp, &mVisPipe[i], i ? "mVisPipe[1]" : "mVisPipe[0]");
+                        vp.vert = vmvs; vkWorldStaticVI(vp); vp.frag = vmf;
+                        createGraphicsPipelineInto(dev, vp, &mVisPipe[2 + i], i ? "mVisPipe[3]" : "mVisPipe[2]");
+                        vp.vert = vrvs; vkWorldRiggedVI(vp); vp.frag = vof;
+                        createGraphicsPipelineInto(dev, vp, &mVisRigPipe[i], i ? "mVisRigPipe[1]" : "mVisRigPipe[0]");
+                        vp.vert = vrmv; vkWorldRiggedVI(vp); vp.frag = vmf;
+                        createGraphicsPipelineInto(dev, vp, &mVisRigPipe[2 + i], i ? "mVisRigPipe[3]" : "mVisRigPipe[2]");
+                    }
+                    vp.cullMode = VK_CULL_MODE_NONE; vp.frag = vbf;
+                    vp.vert = vmvs; vkWorldStaticVI(vp);
+                    createGraphicsPipelineInto(dev, vp, &mVisPipe[4], "mVisPipe[4]");
+                    vp.vert = vrmv; vkWorldRiggedVI(vp);
+                    createGraphicsPipelineInto(dev, vp, &mVisRigPipe[4], "mVisRigPipe[4]");
+                }
+                for (VkShaderModule sm : {vof, vmf, vbf, vovs, vmvs, vrvs, vrmv})
+                    if (sm) destroyShaderModuleDeferred(dev, sm, nullptr);
+
+                VkDescriptorSetLayoutBinding vb[12]{};
+                VkDescriptorBindingFlags vbf_flags[12]{};
+                auto setVb = [&](uint32_t b, VkDescriptorType t, uint32_t cnt = 1u, VkDescriptorBindingFlags f = 0u) {
+                    vb[b].binding = b; vb[b].descriptorType = t; vb[b].descriptorCount = cnt;
+                    vb[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; vbf_flags[b] = f;
+                };
+                setVb(0,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(1,  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                setVb(2,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(3,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(4,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(5,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(6,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(7,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                setVb(8,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+                setVb(9,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                setVb(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                setVb(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 13u);
+                VkDescriptorSetLayoutBindingFlagsCreateInfo vfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+                vfi.bindingCount = 12; vfi.pBindingFlags = vbf_flags;
+                VkDescriptorSetLayoutCreateInfo vci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                vci.pNext = &vfi; vci.bindingCount = 12; vci.pBindings = vb;
+                if (vkdCreateSetLayout(dev, &vci, &mDslVisShade, "visShade") == VK_SUCCESS)
+                {
+                    const VkDescriptorSetLayout dsls[3] = {mDslDraw0, mDslDraw1, mDslVisShade};
+                    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
+                    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                    li.setLayoutCount = 3; li.pSetLayouts = dsls;
+                    li.pushConstantRangeCount = 1; li.pPushConstantRanges = &pcr;
+                    if (vkCreatePipelineLayout(dev, &li, nullptr, &mVisShadeLayout) == VK_SUCCESS)
+                    {
+                        VkDescriptorPoolSize ps[3] = {
+                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
+                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+                            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15}
+                        };
+                        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                        pi.maxSets = 1; pi.poolSizeCount = 3; pi.pPoolSizes = ps;
+                        if (vkCreateDescriptorPool(dev, &pi, nullptr, &mVisShadePool) == VK_SUCCESS)
+                        {
+                            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                            ai.descriptorPool = mVisShadePool; ai.descriptorSetCount = 1;
+                            ai.pSetLayouts = &mDslVisShade;
+                            if (vkAllocateDescriptorSets(dev, &ai, &mDsetVisShade) == VK_SUCCESS)
+                            {
+                                const bool rg16 = (mMotionFormat == VK_FORMAT_R16G16_SFLOAT);
+                                VkShaderModule sm = moduleFromSpv(dev,
+                                    rg16 ? kWorldVisShadeRg16fSpv : kWorldVisShadeSpv,
+                                    rg16 ? kWorldVisShadeRg16fSpv_bytes : kWorldVisShadeSpv_bytes,
+                                    rg16 ? "kWorldVisShadeRg16fSpv" : "kWorldVisShadeSpv", false);
+                                if (sm)
+                                {
+                                    createComputePipelineInto(dev, sm, mVisShadeLayout, 0, nullptr,
+                                                              &mVisShadePipe, "mVisShadePipe");
                                     destroyShaderModuleDeferred(dev, sm, nullptr);
                                 }
                             }
@@ -45660,6 +45766,17 @@ void LLCleanRendererVK::shutdown()
     if (mStaticMotionPool) { vkDestroyDescriptorPool(dev, mStaticMotionPool, nullptr); mStaticMotionPool = VK_NULL_HANDLE; }
     mDsetStaticMotion = VK_NULL_HANDLE;
     if (mDslStaticMotion) { vkdDestroySetLayout(dev, mDslStaticMotion); mDslStaticMotion = VK_NULL_HANDLE; }
+    destroyVisBuf();
+    for (int i = 0; i < 5; ++i)
+    {
+        if (mVisPipe[i]) { vkDestroyPipeline(dev, mVisPipe[i], nullptr); mVisPipe[i] = VK_NULL_HANDLE; }
+        if (mVisRigPipe[i]) { vkDestroyPipeline(dev, mVisRigPipe[i], nullptr); mVisRigPipe[i] = VK_NULL_HANDLE; }
+    }
+    if (mVisShadePipe) { vkDestroyPipeline(dev, mVisShadePipe, nullptr); mVisShadePipe = VK_NULL_HANDLE; }
+    if (mVisShadeLayout) { vkDestroyPipelineLayout(dev, mVisShadeLayout, nullptr); mVisShadeLayout = VK_NULL_HANDLE; }
+    if (mVisShadePool) { vkDestroyDescriptorPool(dev, mVisShadePool, nullptr); mVisShadePool = VK_NULL_HANDLE; }
+    mDsetVisShade = VK_NULL_HANDLE;
+    if (mDslVisShade) { vkdDestroySetLayout(dev, mDslVisShade); mDslVisShade = VK_NULL_HANDLE; }
     // RenderVKDepthOnlyVS: whichever half of each pair is not installed (the members, swapped
     // or not, are released with their own lists above).
     for (VkPipeline& p : mDepthVsAlt)
@@ -50577,9 +50694,57 @@ gbufRigScope.end();
         slimVsPairing = s_slimVsP && s_depthVsP;
     }
 #endif
-    const bool staticZOnlyPreNow = split1a && p1aMo && !mRezFxActive && !mRezFxWire && slimVsPairing
+    bool visBufWant = false;
+#if defined(LL_HAS_CLEAN_PIPELINE)
+    {
+        static LLCachedControl<bool> s_visBuf(gSavedSettings, "RenderVKVisBuf", true);
+        visBufWant = s_visBuf;
+    }
+#endif
+    const bool visBufPipesOk = mVisPipe[0] && mVisPipe[1] && mVisPipe[2] && mVisPipe[3] && mVisPipe[4]
+                            && mVisRigPipe[0] && mVisRigPipe[1] && mVisRigPipe[2] && mVisRigPipe[3] && mVisRigPipe[4]
+                            && mVisShadePipe && mGbuf0StorView != VK_NULL_HANDLE;
+    const bool visBufEligible = visBufWant && deferNow && split1a && p1aMo && mvNow && !aoPre
+                             && !mOffscreen && !mLiveCapNow && !stereoActive() && !vrsNow && !foveNow && !od
+                             && !mRezFxActive && !mRezFxWire && !mWeatherMeshNow && !mWxAvatarActive
+                             && !mSnapMatteSeq && !litDebugWanted()
+                             && clusterMainView == LLClusterFmt::kNone && !mClBlendPreNow
+                             && mGbufTerrPipe[0] && mGbufTerrPipe[1] && mTerrList.buffer
+                             && visBufPipesOk;
+    const bool visBufNow = visBufEligible && ensureVisBuf(rw, rh) && updateVisShadeSet();
+    if (!visBufWant && mVisBuf.image) destroyVisBuf();
+
+    const bool staticZOnlyPreNow = !visBufNow && split1a && p1aMo && !mRezFxActive && !mRezFxWire && slimVsPairing
                                 && mPreMoZOnlyPipe[0] && mPreMoZOnlyPipe[1]
                                 && mStaticMotionPipe && updateStaticMotionSet();
+    auto begin1aVis = [&](bool clear)
+    {
+        const VkAttachmentLoadOp load = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkRenderingAttachmentInfo va{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        va.imageView = mVisBuf.view;
+        va.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        va.loadOp = load;
+        va.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        va.clearValue.color.uint32[0] = 0xFFFFFFFFu;
+        va.clearValue.color.uint32[1] = 0xFFFFFFFFu;
+        va.clearValue.color.uint32[2] = 0u;
+        va.clearValue.color.uint32[3] = 0u;
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = mainAtt(mDepth);
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        da.loadOp = load;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {kReverseZ ? 0.0f : 1.0f, 0};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {rw, rh}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &va;
+        ri.pDepthAttachment = &da;
+        beginMain(cmd, ri);
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+    };
     auto begin1a = [&](bool clear)
     {
         const VkAttachmentLoadOp load = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -50681,7 +50846,7 @@ gbufRigScope.end();
         // (termTriNow), else cleared to 0 (= no data: consumers fall back to the camera
         // probe). Either way SHADER_READ_ONLY before any consumer; waits on the prior
         // frame's reads (mask compute, lit FS).
-        if (mTermTriUse)
+        if (mTermTriUse && !visBufNow)
         {
             VkImageMemoryBarrier2 tb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             tb.srcStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -50763,27 +50928,47 @@ gbufRigScope.end();
         }
         if (split1a)
         {
-            // Normal target: rewritten every split frame; wait on the prior frame's compute
-            // read. Motion target (MV frames): wait on the prior frame's sampling.
-            VkImageMemoryBarrier2 nb[3]{};
-            nb[0].sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            nb[0].srcStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            nb[0].dstStageMask=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-            nb[0].dstAccessMask=VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-            nb[0].oldLayout=VK_IMAGE_LAYOUT_UNDEFINED; nb[0].newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            nb[0].image=mAoNormal.image; nb[0].subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-            nb[1] = nb[0];
-            nb[1].srcStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            nb[1].image=mMotion.image;
-            nb[1].subresourceRange.layerCount=VK_REMAINING_ARRAY_LAYERS;   // (#1075: every view's layer)
-            nb[2] = nb[1];
-            nb[2].image=mNoTemporal.image;   // #605: last frame's resolve / FSR-inputs reads
-            VkDependencyInfo ndep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            ndep.imageMemoryBarrierCount=mvNow ? 3 : 1; ndep.pImageMemoryBarriers=nb;
-            if (p1aMo) { ndep.imageMemoryBarrierCount=2; ndep.pImageMemoryBarriers=&nb[1]; }   // (no normal target)
-            if (p1aNrm || p1aMo) vkCmdPipelineBarrier2(cmd,&ndep);   // (depth-only 1a: neither target is touched)
+            if (visBufNow)
+            {
+                VkImageMemoryBarrier2 vb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                vb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                vb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                vb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                vb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                vb.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                vb.image = mVisBuf.image;
+                vb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkDependencyInfo vdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                vdep.imageMemoryBarrierCount = 1;
+                vdep.pImageMemoryBarriers = &vb;
+                vkCmdPipelineBarrier2(cmd, &vdep);
 
-            begin1a(true);
+                begin1aVis(true);
+            }
+            else
+            {
+                // Normal target: rewritten every split frame; wait on the prior frame's compute
+                // read. Motion target (MV frames): wait on the prior frame's sampling.
+                VkImageMemoryBarrier2 nb[3]{};
+                nb[0].sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                nb[0].srcStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                nb[0].dstStageMask=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                nb[0].dstAccessMask=VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                nb[0].oldLayout=VK_IMAGE_LAYOUT_UNDEFINED; nb[0].newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                nb[0].image=mAoNormal.image; nb[0].subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+                nb[1] = nb[0];
+                nb[1].srcStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                nb[1].image=mMotion.image;
+                nb[1].subresourceRange.layerCount=VK_REMAINING_ARRAY_LAYERS;   // (#1075: every view's layer)
+                nb[2] = nb[1];
+                nb[2].image=mNoTemporal.image;   // #605: last frame's resolve / FSR-inputs reads
+                VkDependencyInfo ndep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                ndep.imageMemoryBarrierCount=mvNow ? 3 : 1; ndep.pImageMemoryBarriers=nb;
+                if (p1aMo) { ndep.imageMemoryBarrierCount=2; ndep.pImageMemoryBarriers=&nb[1]; }   // (no normal target)
+                if (p1aNrm || p1aMo) vkCmdPipelineBarrier2(cmd,&ndep);   // (depth-only 1a: neither target is touched)
+
+                begin1a(true);
+            }
         }
         else
         {
@@ -50853,8 +51038,48 @@ gbufRigScope.end();
                     && mCluster->alphaReady(CLPASS_ALPHA_PREPASS)
                     && mCluster->alphaReady(CLPASS_ALPHA_GBUFFER);
             }
+            auto pushVisPad = [&](uint32_t v)
+            {
+                vkCmdPushConstants(cmd, mDrawLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   (uint32_t)offsetof(VKDrawViewPush, pad0), sizeof(uint32_t), &v);
+            };
 GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
-            if (staticZOnlyPreNow)
+            if (visBufNow)
+            {
+                // 64-bit Visibility Buffer: single pass over static buckets (zero f8=5/6 double draw).
+                if (occl2Now)
+                {
+                    pushVisPad(16u); // stream 0 (mOccl2Cand indexed by gl_InstanceIndex)
+                    drawPList(mVisPipe[0], 0);
+                    drawPList(mVisPipe[1], 2);
+                    drawPList(mVisPipe[2], 1);
+                    drawPList(mVisPipe[3], 3);
+                }
+                else
+                {
+                    pushVisPad(1u); drawBucket(mVisPipe[0], BUCKET_OPAQUE);
+                    pushVisPad(3u); drawBucket(mVisPipe[1], 6);
+                    pushVisPad(2u); drawBucket(mVisPipe[2], BUCKET_MASK);
+                    pushVisPad(4u); drawBucket(mVisPipe[3], 7);
+                }
+                if (mBlendGbufNow)
+                {
+                    pushDrawViewIndex(cmd, mDrawLayout, preViewIdx, 4u);
+                    bindGraphicsPipeline(cmd, mVisPipe[4]);
+                    pushVisPad(5u);
+                    bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer,
+                               BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
+                    pushVisPad(6u);
+                    bucketDraw(cmd, mAlphaPost[0].buffer, 0, mCounters.buffer,
+                               6 * sizeof(uint32_t), mdiMaxSlot(6), sizeof(DrawCmd));
+                    pushDrawViewIndex(cmd, mDrawLayout, preViewIdx, 0u);
+                }
+                else
+                {
+                    pushVisPad(0u);
+                }
+            }
+            else if (staticZOnlyPreNow)
             {
                 // Pure 2x Z-only pass for static non-movers (f8 = 5, DS opaque BEFORE mask for Early-Z),
                 // then dynamic/moving/spinning/attached/noTemporal statics (f8 = 6) into mMotion, then mask (f8 = 0).
@@ -50903,7 +51128,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             // delta since g_pass1_begin, i.e. THESE static draws (+ the legacy rigged ones below).
             // Marked separately only while the cluster path runs: the cluster pre-pass is
             // g_pre_cl_begin -> g_pre_cl_end, the legacy rigged pre-pass g_pre_static -> g_pre_rigged.)
-            if (mBlendGbufNow)
+            if (!visBufNow && mBlendGbufNow)
             {   // the static alpha lists (+ the post-water list; the counters as the late pass reads them)
                 // f8 = 4 collapses water, invisiprim, REZFX_DYING, Highlight Transparent, and
                 // base_color_factor.a * tint.a < 0.99 in the VS before rasterization.
@@ -50928,19 +51153,45 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                 rigPrePush.sky_zenith[3] = 1.f;   // main view: drop the cluster path's avatars (#747)
                 const uint32_t rigPreViewIdx = pushMainView(cmd, mDrawLayout, rigPrePush);
                 vkCmdBindVertexBuffers(cmd,0,1,&mSkinVbo.buffer,&off);
-                drawBucket(preRig[0],  3);   // rigged opaque
-                drawBucket(preRig[1],  8);   // double-sided rigged opaque (before mask so Early-Z rejects occluded mask pixels)
-                drawBucket(preRigM[0], 4);   // rigged mask
-                drawBucket(preRigM[1], 9);   // double-sided rigged mask
-                if (mBlendGbufNow)
-                {   // the rigged alpha lists (+ the post-water list), under the rigged push; f8 = 4 collapses alpha < 0.99
-                    pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 4u);
-                    bindGraphicsPipeline(cmd, preBlend[1]);
-                    bucketDraw(cmd, mCmd[BUCKET_R_ALPHA].buffer, 0, mCounters.buffer,
-                               BUCKET_R_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_R_ALPHA), sizeof(DrawCmd));
-                    bucketDraw(cmd, mAlphaPost[1].buffer, 0, mCounters.buffer,
-                               7 * sizeof(uint32_t), mdiMaxSlot(7), sizeof(DrawCmd));
-                    pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 0u);
+                if (visBufNow)
+                {
+                    pushVisPad(7u);  drawBucket(mVisRigPipe[0], 3);
+                    pushVisPad(9u);  drawBucket(mVisRigPipe[1], 8);
+                    pushVisPad(8u);  drawBucket(mVisRigPipe[2], 4);
+                    pushVisPad(10u); drawBucket(mVisRigPipe[3], 9);
+                    if (mBlendGbufNow)
+                    {
+                        pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 4u);
+                        bindGraphicsPipeline(cmd, mVisRigPipe[4]);
+                        pushVisPad(11u);
+                        bucketDraw(cmd, mCmd[BUCKET_R_ALPHA].buffer, 0, mCounters.buffer,
+                                   BUCKET_R_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_R_ALPHA), sizeof(DrawCmd));
+                        pushVisPad(12u);
+                        bucketDraw(cmd, mAlphaPost[1].buffer, 0, mCounters.buffer,
+                                   7 * sizeof(uint32_t), mdiMaxSlot(7), sizeof(DrawCmd));
+                        pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 0u);
+                    }
+                    else
+                    {
+                        pushVisPad(0u);
+                    }
+                }
+                else
+                {
+                    drawBucket(preRig[0],  3);   // rigged opaque
+                    drawBucket(preRig[1],  8);   // double-sided rigged opaque (before mask so Early-Z rejects occluded mask pixels)
+                    drawBucket(preRigM[0], 4);   // rigged mask
+                    drawBucket(preRigM[1], 9);   // double-sided rigged mask
+                    if (mBlendGbufNow)
+                    {   // the rigged alpha lists (+ the post-water list), under the rigged push; f8 = 4 collapses alpha < 0.99
+                        pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 4u);
+                        bindGraphicsPipeline(cmd, preBlend[1]);
+                        bucketDraw(cmd, mCmd[BUCKET_R_ALPHA].buffer, 0, mCounters.buffer,
+                                   BUCKET_R_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_R_ALPHA), sizeof(DrawCmd));
+                        bucketDraw(cmd, mAlphaPost[1].buffer, 0, mCounters.buffer,
+                                   7 * sizeof(uint32_t), mdiMaxSlot(7), sizeof(DrawCmd));
+                        pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 0u);
+                    }
                 }
                 preRigScope.end();
                 gpuSubMark(cmd, "g_pre_rigged");
@@ -51007,17 +51258,30 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                 // the P list holds the survivors P1 did not draw.
                 endRenderingViews(cmd);
                 recordOcclusion2Test(cmd, drawPushIn.view_proj);
-                // PHASE 2: the revealed draws, over P1's depth (+ normals / motion).
-                if (split1a) begin1a(false);
-                else         beginPass1(false, false);   // (clears pass 1's colour again: P1 wrote none)
+                // PHASE 2: the revealed draws, over P1's depth (+ VisBuf or normals / motion).
+                if (visBufNow)    begin1aVis(false);
+                else if (split1a) begin1a(false);
+                else              beginPass1(false, false);   // (clears pass 1's colour again: P1 wrote none)
                 bindDrawSets(cmd, dsets);
                 pushMainView(cmd, mDrawLayout, drawPush);
                 vkCmdBindVertexBuffers(cmd,0,1,&mVbo.buffer,&off);
                 vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
-                drawPList(preOpq[0],  0, "g_prepass_p2");
-                drawPList(preOpq[1],  2, "g_prepass_p2");
-                drawPList(preMask[0], 1, "g_prepass_p2");
-                drawPList(preMask[1], 3, "g_prepass_p2");
+                if (visBufNow)
+                {
+                    pushVisPad(16u);
+                    drawPList(mVisPipe[0], 0, "g_prepass_p2");
+                    drawPList(mVisPipe[1], 2, "g_prepass_p2");
+                    drawPList(mVisPipe[2], 1, "g_prepass_p2");
+                    drawPList(mVisPipe[3], 3, "g_prepass_p2");
+                    pushVisPad(0u);
+                }
+                else
+                {
+                    drawPList(preOpq[0],  0, "g_prepass_p2");
+                    drawPList(preOpq[1],  2, "g_prepass_p2");
+                    drawPList(preMask[0], 1, "g_prepass_p2");
+                    drawPList(preMask[1], 3, "g_prepass_p2");
+                }
                 gpuSubMark(cmd, "g_prepass_p2");
             }
         }
@@ -51027,7 +51291,240 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         if (split1a)
         {
             endRenderingViews(cmd);
-            if (staticZOnlyPreNow)
+            if (visBufNow)
+            {
+                // Make VisBuf depth visible to g_gbuf_terrain's EQUAL depth test.
+                {
+                    VkImageMemoryBarrier2 db{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    db.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    db.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    db.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    db.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                    db.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    db.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    db.image = mDepth.image;
+                    db.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                    VkDependencyInfo ddep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    ddep.imageMemoryBarrierCount = 1;
+                    ddep.pImageMemoryBarriers = &db;
+                    vkCmdPipelineBarrier2(cmd, &ddep);
+                }
+                // Slim terrain-only G-buffer scope: clears G2.w = 0 (sky) and shades visible terrain patches into G0..G3.
+                {
+                    GpuPassScope terrScope(*this, cmd, "g_gbuf_terrain");
+                    beginGbuffer(false);
+                    bindDrawSets(cmd, dsets);
+                    deferViewIdx = pushMainView(cmd, mDrawLayout, drawPush);
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &mVbo.buffer, &off);
+                    vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
+                    bool hex = false;
+#if defined(LL_HAS_CLEAN_PIPELINE)
+                    {
+                        static LLCachedControl<bool> s_hex(gSavedSettings, "SlipstreamRenderTerrainHexTiling", false);
+                        hex = s_hex;
+                    }
+#endif
+                    const uint32_t tmax = std::min(mdiMax(), mdiMaxSlot(counterSlot(BUCKET_OPAQUE)) + mdiMaxSlot(counterSlot(BUCKET_MASK)));
+                    bindGraphicsPipeline(cmd, mGbufTerrPipe[hex ? 1 : 0]);
+                    if (litDynRate) mCtx->cmdSetShadingRateAttachment(cmd, false);
+                    bucketDraw(cmd, mTerrList.buffer, kTerrListHdrBytes, mTerrList.buffer, 0, tmax, sizeof(DrawCmd));
+                    if (mGbufTerrBakePipe && terrBakeOn() && mTerrBakeLiveBytes > 0)
+                    {
+                        bindGraphicsPipeline(cmd, mGbufTerrBakePipe);
+                        if (litDynRate) mCtx->cmdSetShadingRateAttachment(cmd, false);
+                        bucketDraw(cmd, mTerrList.buffer, kTerrListHdrBytes, mTerrList.buffer, 0, tmax, sizeof(DrawCmd));
+                    }
+                    endRenderingViews(cmd);
+                    terrScope.end();
+                    gpuSubMark(cmd, "g_gbuf_terrain");
+                }
+                // Transition G0..G3, mVisBuf, mDepth, mMotion, mNoTemporal, (mTermTri) for c_vis_shade compute.
+                VkImageMemoryBarrier2 vb[kGbufCount + 5]{};
+                uint32_t vbn = 0;
+                for (uint32_t i = 0; i < kGbufCount; ++i)
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.image = mGbuf[i].image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.image = mVisBuf.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                }
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                    b.image = mDepth.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.image = mMotion.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.image = mNoTemporal.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                const bool writeTermTri = mTermTriUse && mTermTri.view != VK_NULL_HANDLE;
+                if (writeTermTri)
+                {
+                    auto& b = vb[vbn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.image = mTermTri.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                }
+                VkMemoryBarrier2 cm{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                cm.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                cm.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                cm.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                cm.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                VkDependencyInfo vdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                vdep.memoryBarrierCount = 1;
+                vdep.pMemoryBarriers = &cm;
+                vdep.imageMemoryBarrierCount = vbn;
+                vdep.pImageMemoryBarriers = vb;
+                vkCmdPipelineBarrier2(cmd, &vdep);
+
+                const bool needPrevNrm = mCtx->rayTracingEnabled() && (mPdnNow || mGiNow);
+                const float shw = selfHideW();
+                const bool headlessSelf = shw > 0.4f && shw < 0.6f;
+                gpuPass(cmd, "c_vis_shade", [&] {
+                    recordVisShade(cmd, deferViewIdx, rw, rh, viewProjRelMain, needPrevNrm, writeTermTri, headlessSelf);
+                    return true;
+                });
+                gpuSubMark(cmd, "c_vis_shade");
+
+                if (mWeatherGbufNow)
+                {
+                    VkMemoryBarrier2 wm{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    wm.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    wm.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    wm.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    wm.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    VkDependencyInfo wdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    wdep.memoryBarrierCount = 1;
+                    wdep.pMemoryBarriers = &wm;
+                    vkCmdPipelineBarrier2(cmd, &wdep);
+
+                    gpuPass(cmd, "g_weather_gbuf", [&] {
+                        recordWeatherGbuf(cmd, deferViewIdx, rw, rh, viewProjRelMain);
+                        return true;
+                    });
+                    gpuSubMark(cmd, "g_weather_gbuf");
+                }
+
+                // Exit transitions matching standard recordPass1a + recordGbufferScope post-conditions.
+                VkImageMemoryBarrier2 eb[kGbufCount + 4]{};
+                uint32_t ebn = 0;
+                for (uint32_t i = 0; i < kGbufCount; ++i)
+                {
+                    auto& b = eb[ebn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    b.image = mGbuf[i].image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = eb[ebn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.srcAccessMask = 0;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    b.image = mDepth.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = eb[ebn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    b.image = mMotion.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                {
+                    auto& b = eb[ebn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    b.image = mNoTemporal.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+                if (writeTermTri)
+                {
+                    auto& b = eb[ebn++];
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    b.image = mTermTri.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                }
+                VkDependencyInfo edep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                edep.imageMemoryBarrierCount = ebn;
+                edep.pImageMemoryBarriers = eb;
+                vkCmdPipelineBarrier2(cmd, &edep);
+                gbufDone = true;
+            }
+            else if (staticZOnlyPreNow)
             {
                 // Reconstruct exact camera-only motion for static non-mover pixels written by
                 // the 2x Z-only prepass, before c_vrs_rate / G-buffer / AO / RT read mMotion.
@@ -51127,7 +51624,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         // 0 1 6 7 static, 3 4 8 9 rigged), depth EQUAL / no write, into mTermTri (cleared
         // 0 = no data). Pass 1a's scope has ended (split1a), so the depth is still in
         // DEPTH_ATTACHMENT_OPTIMAL; its writes are made visible to this scope's tests first.
-        if (termTriNow)
+        if (termTriNow && !visBufNow)
         {
             VkImageMemoryBarrier2 db{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             db.srcStageMask=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
@@ -51326,7 +51823,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             gpuSubMark(cmd, "c_vrs_rate");
             vrsDone = true;
         }
-        if (asyncDeferPlan)
+        if (asyncDeferPlan && !gbufDone)
             recordGbufferScope(gbufRate);   // (VRS: the rate image is ready; #1137: or the VR foveation map)
     }
     // JOIN (async RT build, and last frame's async post segment): before the first other
@@ -58506,6 +59003,158 @@ void LLCleanRendererVK::recordStaticMotion(VkCommandBuffer cmd, uint32_t viewInd
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mStaticMotionLayout, 0, 2, sets, 0, nullptr);
     vkCmdPushConstants(cmd, mStaticMotionLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
     vkCmdDispatch(cmd, (rw + 7u) / 8u, (rh + 7u) / 8u, mViewCount);
+}
+
+void LLCleanRendererVK::destroyVisBuf()
+{
+    if (mVisBuf.image)
+    {
+        vkDeviceWaitIdle(mCtx->device());
+        mCtx->destroyImage(mVisBuf);
+        mVisBuf = GpuImage{};
+        mVisBufW = mVisBufH = 0;
+        for (VkImageView& v : mVisShadeImgViews) v = VK_NULL_HANDLE;
+        mVisShadeGen = 0;
+        ++mTargetGen;
+    }
+}
+
+bool LLCleanRendererVK::ensureVisBuf(uint32_t rw, uint32_t rh)
+{
+    if (mVisBuf.image && mVisBufW == rw && mVisBufH == rh) return true;
+    VkDevice dev = mCtx->device();
+    vkDeviceWaitIdle(dev);
+    if (mVisBuf.image) { mCtx->destroyImage(mVisBuf); mVisBuf = GpuImage{}; }
+    mVisBufW = mVisBufH = 0;
+    {
+        VkDeviceContext::SoftAllocScope soft(mCtx);
+        VkMemScope memcat(VKMEM_TARGET);
+        mVisBuf = mCtx->createImage2D(rw, rh, kVisBufFormat,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (!mVisBuf.image) return false;
+    mCtx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mVisBuf.image, "visBuf");
+    mVisBufW = rw;
+    mVisBufH = rh;
+    for (VkImageView& v : mVisShadeImgViews) v = VK_NULL_HANDLE;
+    mVisShadeGen = 0;
+    ++mTargetGen;
+    LL_INFOS("Vulkan") << "64-bit visibility buffer: " << rw << "x" << rh
+                       << " (" << ((uint64_t)rw * rh * 8u >> 20) << " MB)" << LL_ENDL;
+    return true;
+}
+
+bool LLCleanRendererVK::updateVisShadeSet()
+{
+    if (!mDsetVisShade || !mVisBuf.view || !mDepth.arrayView || !mDepthSampler
+        || !mGbuf0StorView || !mGbuf[1].arrayView || !mGbuf[2].arrayView || !mGbuf[3].arrayView
+        || !mMotion.arrayView || !mNoTemporal.arrayView
+        || !mIbo.buffer || !mSkinVbo.buffer
+        || !mCmd[0].buffer || !mCmd[1].buffer || !mCmd[6].buffer || !mCmd[7].buffer
+        || !mCmd[2].buffer || !mAlphaPost[0].buffer
+        || !mCmd[3].buffer || !mCmd[4].buffer || !mCmd[8].buffer || !mCmd[9].buffer
+        || !mCmd[5].buffer || !mAlphaPost[1].buffer)
+        return false;
+
+    const VkImageView views[9] = {
+        mVisBuf.view, mDepth.arrayView,
+        mGbuf0StorView, mGbuf[1].arrayView, mGbuf[2].arrayView, mGbuf[3].arrayView,
+        mMotion.arrayView, mNoTemporal.arrayView,
+        mTermTri.view
+    };
+    const GpuBuffer& s0 = mOccl2Cand.buffer ? mOccl2Cand : mCmd[0];
+    const GpuBuffer* bufs[15] = {
+        &mIbo, &mSkinVbo,
+        &s0,
+        &mCmd[0], &mCmd[1], &mCmd[6], &mCmd[7], &mCmd[2], &mAlphaPost[0],
+        &mCmd[3], &mCmd[4], &mCmd[8], &mCmd[9], &mCmd[5], &mAlphaPost[1]
+    };
+    bool dirty = (mVisShadeGen != mTargetGen);
+    for (int i = 0; i < 9 && !dirty; ++i)
+        if (views[i] != mVisShadeImgViews[i]) dirty = true;
+    for (int i = 0; i < 15 && !dirty; ++i)
+        if (bufs[i]->buffer != mVisShadeBufs[i] || bufs[i]->serial != mVisShadeBufSerials[i]) dirty = true;
+    if (!dirty) return true;
+
+    const VkDevice dev = mCtx->device();
+    vkDeviceWaitIdle(dev);
+
+    VkDescriptorImageInfo ii[9]{};
+    ii[0] = {VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_GENERAL};
+    ii[1] = {mDepthSampler,  views[1], VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+    for (int i = 2; i < 9; ++i) ii[i] = {VK_NULL_HANDLE, views[i], VK_IMAGE_LAYOUT_GENERAL};
+
+    VkDescriptorBufferInfo bi[15]{};
+    for (int i = 0; i < 15; ++i) bi[i] = {bufs[i]->buffer, 0, VK_WHOLE_SIZE};
+
+    VkWriteDescriptorSet wr[12]{};
+    uint32_t wn = 0;
+    auto addImg = [&](uint32_t b, VkDescriptorType t, int idx) {
+        auto& w = wr[wn++];
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = mDsetVisShade; w.dstBinding = b; w.descriptorCount = 1;
+        w.descriptorType = t; w.pImageInfo = &ii[idx];
+    };
+    addImg(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0);
+    addImg(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1);
+    addImg(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2);
+    addImg(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3);
+    addImg(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4);
+    addImg(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5);
+    addImg(6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6);
+    addImg(7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7);
+    if (views[8] != VK_NULL_HANDLE)
+        addImg(8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8);
+    {
+        auto& w = wr[wn++];
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = mDsetVisShade; w.dstBinding = 9; w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &bi[0];
+    }
+    {
+        auto& w = wr[wn++];
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = mDsetVisShade; w.dstBinding = 10; w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &bi[1];
+    }
+    {
+        auto& w = wr[wn++];
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = mDsetVisShade; w.dstBinding = 11; w.descriptorCount = 13;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w.pBufferInfo = &bi[2];
+    }
+    vkUpdateDescriptorSets(dev, wn, wr, 0, nullptr);
+
+    for (int i = 0; i < 9; ++i) mVisShadeImgViews[i] = views[i];
+    for (int i = 0; i < 15; ++i)
+    {
+        mVisShadeBufs[i] = bufs[i]->buffer;
+        mVisShadeBufSerials[i] = bufs[i]->serial;
+    }
+    mVisShadeGen = mTargetGen;
+    return true;
+}
+
+void LLCleanRendererVK::recordVisShade(VkCommandBuffer cmd, uint32_t viewIndex, uint32_t rw, uint32_t rh,
+                                       const float viewProjRel[16], bool needPrevNrm, bool writeTermTri,
+                                       bool headlessSelf)
+{
+    struct VisShadePush {
+        uint32_t view, width, height, flags;
+        float inv_vp_rel[16];
+    } p{};
+    p.view   = viewIndex;
+    p.width  = rw;
+    p.height = rh;
+    p.flags  = (needPrevNrm ? 1u : 0u) | (writeTermTri ? 2u : 0u) | (headlessSelf ? 4u : 0u);
+    vkInvert4(viewProjRel, p.inv_vp_rel);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mVisShadePipe);
+    const VkDescriptorSet sets[3] = {mDsetDraw0, mDsetDraw1, mDsetVisShade};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mVisShadeLayout, 0, 3, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, mVisShadeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    vkCmdDispatch(cmd, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 }
 
 bool LLCleanRendererVK::ensureDeferred(VkCommandBuffer cmd, uint32_t rw, uint32_t rh)

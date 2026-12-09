@@ -1,0 +1,905 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// vkclean - 64-bit Visibility Buffer compute material shading + motion + Hanika terminator pass.
+//
+// Reads mVisBuf (R32G32_UINT) and mDepth (D32_SFLOAT) after pass 1a + g_gbuf_terrain, evaluates
+// exact analytic perspective-correct barycentrics and UV gradients once per visible pixel (0%
+// overdraw, 0% 2x2 helper-lane waste), writes G0..G3, mMotion (with reused normal-map tn for
+// receiverPreviousShadingNormal), mNoTemporal, and mTermTri in a single 8x8 compute pass.
+//
+// Descriptor sets:
+//   set 0: mDslDraw0 (instances, materials, avatar_joints, ssr, mat_uv, prev_*, rig_cache,
+//          draw_views, cel, cel_skin_meta, qv_words, vs_inst, prev_vs_inst, hl_wts)
+//   set 1: mDslDraw1 (bindless uTextures[])
+//   set 2: mDslVisShade:
+//     b0  uVisBuf      (rg32ui, readonly)
+//     b1  uDepth       (sampler2DArray, DEPTH_READ_ONLY_OPTIMAL)
+//     b2  uG0          (rgba8 UNORM view of sRGB G0, writeonly)
+//     b3  uG1          (rgba16f, writeonly)
+//     b4  uG2          (rgba8, writeonly)
+//     b5  uG3          (r11f_g11f_b10f, writeonly)
+//     b6  uMotion      (rgba16f / rg16f, writeonly)
+//     b7  uNoTemporal  (r8, writeonly)
+//     b8  uTermTri     (rg32ui, writeonly, PARTIALLY_BOUND)
+//     b9  VisIbo       (uint16 index buffer as uint[])
+//     b10 VisSkinVbo   (packed skinned vertices as uint[])
+//     b11 VisCmds[13]  (stream 0 = mOccl2Cand, 1..6 = static buckets, 7..12 = rigged buckets)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define CLEAN_VIEW 0
+#define CLEAN_EXTERNAL_DRAW_PUSH
+layout(push_constant) uniform VisShadePush {
+    uint view;        // main static draw-view index (pc = draw_views[view])
+    uint width;
+    uint height;
+    uint flags;       // bit 0: kNeedPrevNormal, bit 1: writeTermTri, bit 2: headlessSelf
+    mat4 inv_vp_rel;  // inverse(jittered view_proj_rel) for terrain camera-only motion
+} g_draw_push;        // 80 B
+
+struct Instance {
+    mat4 model_matrix;
+    vec4 aabb_min;
+    vec4 aabb_max;
+    vec4 tint;
+    mat4 uv_matrix;
+    uint lod_group_id;
+    uint material_id;
+    uint flags;
+    uint skin_id;
+    vec4 spin_axis;
+    vec4 spin_pivot;
+};
+
+struct Material {
+    uvec2 base_color_handle;
+    uvec2 normal_handle;
+    uvec2 mr_handle;
+    uvec2 emissive_handle;
+    vec4  base_color_factor;
+    vec4  emissive_factor;
+    vec4  spec_color_gloss;
+    float metallic_factor;
+    float roughness_factor;
+    float alpha_cutoff;
+    uint  flags;
+};
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 0)  readonly buffer Instances { Instance instances[]; };
+layout(std430, set = 0, binding = 1)  readonly buffer Materials { Material materials[]; };
+#include "clean_joint_table.glsl"
+layout(std430, set = 0, binding = 2)  readonly buffer AvatarJointsSSBO { AvatarJoints avatar_joints[]; };
+#include "clean_frame_info.glsl"
+#include "clean_mat_uv.glsl"
+layout(std430, set = 0, binding = 23) readonly buffer PrevInstances { Instance prev_instances[]; };
+layout(std430, set = 0, binding = 24) readonly buffer PrevSkinned { uint prev_skinned[]; };
+layout(std430, set = 0, binding = 25) readonly buffer PrevAvatarJointsSSBO { AvatarJoints prev_avatar_joints[]; };
+layout(std430, set = 0, binding = 35) readonly buffer RigCache { uint rig_cache[]; };
+#include "clean_draw_view.glsl"
+#define CEL_VERTEX
+#include "clean_cel_common.glsl"
+layout(std430, set = 0, binding = 39) readonly buffer QvWords { uint qv_words[]; };
+#include "clean_vs_inst.glsl"
+layout(std430, set = 0, binding = 54) readonly buffer VsInstances { VsInst vs_inst[]; };
+layout(std430, set = 0, binding = 55) readonly buffer PrevVsInstances { VsInst prev_vs_inst[]; };
+#include "clean_headless_self.glsl"
+
+layout(set = 1, binding = 0) uniform sampler2D uTextures[];
+
+layout(set = 2, binding = 0, rg32ui)         readonly  uniform uimage2D      uVisBuf;
+layout(set = 2, binding = 1)                           uniform sampler2DArray uDepth;
+layout(set = 2, binding = 2, rgba8)          writeonly uniform image2DArray  uG0;
+layout(set = 2, binding = 3, rgba16f)        writeonly uniform image2DArray  uG1;
+layout(set = 2, binding = 4, rgba8)          writeonly uniform image2DArray  uG2;
+layout(set = 2, binding = 5, r11f_g11f_b10f) writeonly uniform image2DArray  uG3;
+#ifdef MOTION_RG16F
+layout(set = 2, binding = 6, rg16f)          writeonly uniform image2DArray  uMotion;
+#else
+layout(set = 2, binding = 6, rgba16f)        writeonly uniform image2DArray  uMotion;
+#endif
+layout(set = 2, binding = 7, r8)             writeonly uniform image2DArray  uNoTemporal;
+layout(set = 2, binding = 8, rg32ui)         writeonly uniform uimage2D      uTermTri;
+layout(std430, set = 2, binding = 9)         readonly  buffer VisIbo         { uint ibo_words[]; };
+layout(std430, set = 2, binding = 10)        readonly  buffer VisSkinVbo     { uint skin_words[]; };
+layout(std430, set = 2, binding = 11)        readonly  buffer VisCmds        { DrawCmd cmds[]; } vis_cmds[13];
+
+#include "clean_qvertex.glsl"
+#include "clean_skinvert.glsl"
+#include "clean_receiver_skin.glsl"
+#include "clean_receiver_motion.glsl"
+#include "clean_uv_common.glsl"
+#include "clean_normal_tex.glsl"
+#include "clean_surface_lit.glsl"
+#include "clean_gbuffer.glsl"
+#include "clean_spec_aa.h"
+
+// Shared memory for silhouette-safe 2x2 quad SpecAA (1024 B total).
+shared vec3 s_nrm[8][8];
+shared uint s_inst[8][8];
+
+vec3 visSrgbToLinear(vec3 cs)
+{
+    const vec3 low  = cs / 12.92;
+    const vec3 high = pow((max(cs, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));
+    return mix(high, low, lessThanEqual(cs, vec3(0.04045)));
+}
+
+vec3 visLinearToSrgb(vec3 c)
+{
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+bool boxAxisInside(vec3 d, vec3 axis, float h)
+{
+    const float len = length(axis);
+    return !(len > 0.0 && abs(dot(d, axis)) > h * len * len);
+}
+
+mat4 spinPose(mat4 M, vec4 spin_axis, vec4 spin_pivot, float time)
+{
+    const float rate = sqrt(dot(spin_axis.xyz, spin_axis.xyz));
+    const vec3 a = spin_axis.xyz / rate;
+    const float ang = mod(rate * (time - spin_axis.w), 6.28318531);
+    const float c = cos(ang), s = sin(ang), t = 1.0 - c;
+    const mat3 R = mat3(t*a.x*a.x + c,     t*a.x*a.y + s*a.z, t*a.x*a.z - s*a.y,
+                        t*a.x*a.y - s*a.z, t*a.y*a.y + c,     t*a.y*a.z + s*a.x,
+                        t*a.x*a.z + s*a.y, t*a.y*a.z - s*a.x, t*a.z*a.z + c);
+    const vec3 pv = spin_pivot.xyz;
+    return mat4(vec4(R * M[0].xyz, 0.0), vec4(R * M[1].xyz, 0.0), vec4(R * M[2].xyz, 0.0),
+                vec4(pv + R * (M[3].xyz - pv), 1.0));
+}
+
+mat3 rigidRot(mat4 m)
+{
+    const vec3 c0 = m[0].xyz, c1 = m[1].xyz, c2 = m[2].xyz;
+    const float l0 = sqrt(dot(c0, c0)), l1 = sqrt(dot(c1, c1)), l2 = sqrt(dot(c2, c2));
+    if (!(l0 > 1e-8 && l1 > 1e-8 && l2 > 1e-8)) return mat3(1.0);
+    return mat3(c0 / l0, c1 / l1, c2 / l2);
+}
+
+vec3 visPerturbNormal(vec3 N, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, vec3 tn)
+{
+    const vec3 dp2perp = cross(dp2, N);
+    const vec3 dp1perp = cross(N, dp1);
+    const vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    const vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    const float m = max(dot(T, T), dot(B, B));
+    if (!(m > 1e-20)) return N;
+    const float inv = inversesqrt(m);
+    return normalize(mat3(T * inv, B * inv, N) * tn);
+}
+
+vec3 visApplyNormalMap(vec3 Ngeo, vec4 T, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, vec3 tn, bool front)
+{
+    if (dot(T.xyz, T.xyz) > 1e-12)
+    {
+        const vec3 vB = T.w * cross(Ngeo, T.xyz);
+        const vec3 n  = normalize(tn.x * T.xyz + tn.y * vB + tn.z * Ngeo);
+        return front ? n : -n;
+    }
+    return visPerturbNormal(front ? Ngeo : -Ngeo, dp1, dp2, duv1, duv2, tn);
+}
+
+void visMapUV(uint flags, uint mid, int slot,
+              vec2 raw_uv, vec2 raw_dx, vec2 raw_dy,
+              vec2 base_uv, vec2 base_dx, vec2 base_dy,
+              out vec2 uv, out vec2 dx, out vec2 dy)
+{
+    if ((flags & 1024u) != 0u) { uv = base_uv; dx = base_dx; dy = base_dy; return; }
+    const vec4 r0 = mat_uv[mid].rows[slot * 2];
+    if (r0.w <= 0.5) { uv = base_uv; dx = base_dx; dy = base_dy; return; }
+    const vec4 r1 = mat_uv[mid].rows[slot * 2 + 1];
+    uv = vec2(dot(r0.xyz, vec3(raw_uv, 1.0)), dot(r1.xyz, vec3(raw_uv, 1.0)));
+    dx = vec2(dot(r0.xy, raw_dx), dot(r1.xy, raw_dx));
+    dy = vec2(dot(r0.xy, raw_dy), dot(r1.xy, raw_dy));
+}
+
+float visBaseLodBias(uint tex, vec2 duv_dx, vec2 duv_dy, float viewDepth, uint flags)
+{
+    if ((flags & INST_MEDIA) == 0u) return taaLodBias(flags);
+    const vec2 tsz = vec2(max(textureSize(uTextures[nonuniformEXT(tex)], 0), ivec2(1)));
+    const vec2 gx = duv_dx * tsz;
+    const vec2 gy = duv_dy * tsz;
+    const float qlod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-12));
+    return mediaLodBias(flags, qlod, viewDepth);
+}
+
+bool visLegacyBumpTN(Material m, vec2 uv, vec2 duv_dx, vec2 duv_dy, float biasScale, out vec3 tn)
+{
+    tn = vec3(0.0, 0.0, 1.0);
+    const uint code = legacyBumpCode(m.flags);
+    if (code == 0u) return false;
+    const bool lum = code <= 2u;
+    if ((m.flags & (lum ? 1u : 2u)) == 0u) return false;
+    const uint th = lum ? m.base_color_handle.x : m.normal_handle.x;
+    const vec2 st = 1.0 / vec2(max(textureSize(uTextures[nonuniformEXT(th)], 0), ivec2(1)));
+    const vec2 gx = duv_dx * biasScale, gy = duv_dy * biasScale;
+    const vec4 xm = textureGrad(uTextures[nonuniformEXT(th)], uv - vec2(st.x, 0.0), gx, gy);
+    const vec4 xp = textureGrad(uTextures[nonuniformEXT(th)], uv + vec2(st.x, 0.0), gx, gy);
+    const vec4 ym = textureGrad(uTextures[nonuniformEXT(th)], uv - vec2(0.0, st.y), gx, gy);
+    const vec4 yp = textureGrad(uTextures[nonuniformEXT(th)], uv + vec2(0.0, st.y), gx, gy);
+    if (lum)
+        tn = legacyBumpNormal(legacyBumpLum(visLinearToSrgb(xm.rgb), code), legacyBumpLum(visLinearToSrgb(xp.rgb), code),
+                              legacyBumpLum(visLinearToSrgb(ym.rgb), code), legacyBumpLum(visLinearToSrgb(yp.rgb), code), code);
+    else
+        tn = legacyBumpNormal(xm.a, xp.a, ym.a, yp.a, code);
+    return true;
+}
+
+vec2 visTermOctEncode(vec3 n)
+{
+    n /= (abs(n.x) + abs(n.y) + abs(n.z));
+    return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+}
+
+uvec2 visComputeTermTri(vec3 p0, vec3 p1, vec3 p2, vec3 n0, vec3 n1, vec3 n2, vec3 b)
+{
+    const vec3 c = cross(p1 - p0, p2 - p0);
+    const float cl = length(c);
+    if (!(cl > 1e-20)) return uvec2(0u);
+    const vec3 Ph = p0 * b.x + p1 * b.y + p2 * b.z;
+    const float sd = dot(c, ssr.cam_origin.xyz - Ph) < 0.0 ? -1.0 : 1.0;
+    const vec3 ng = c / cl * sd;
+    const vec3 pv[3] = vec3[3](p0, p1, p2);
+    const vec3 nv[3] = vec3[3](n0, n1, n2);
+    vec3 lift = vec3(0.0), nsum = vec3(0.0);
+    float dev = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        vec3 n = nv[i];
+        const float nl = dot(n, n);
+        n = (nl > 1e-20 && !any(isnan(n))) ? n * (inversesqrt(nl) * sd) : ng;
+        if (dot(n, ng) < 0.05) n = ng;
+        dev = max(dev, length(cross(n, ng)));
+        nsum += n * b[i];
+        lift -= min(dot(Ph - pv[i], n), 0.0) * b[i] * n;
+    }
+    const float nsl = dot(nsum, nsum);
+    const vec3 ns = nsl > 1e-20 ? nsum * inversesqrt(nsl) : ng;
+    float h = dot(lift, ng);
+    if (any(isnan(lift)) || !(h > 0.0)) h = 0.0;
+    const vec3 e01 = p1 - p0, e12 = p2 - p1, e20 = p0 - p2;
+    const float emax = sqrt(max(max(dot(e01, e01), dot(e12, e12)), dot(e20, e20)));
+    h = min(h, 0.75 * emax * dev);
+    const uvec2 q = uvec2(round(clamp(visTermOctEncode(ns) * 0.5 + 0.5, 0.0, 1.0) * 255.0));
+    return uvec2(packSnorm2x16(visTermOctEncode(ng)),
+                 (packHalf2x16(vec2(min(h, 60000.0), 0.0)) & 0x7FFFu) | 0x8000u | (q.x << 16) | (q.y << 24));
+}
+
+void main()
+{
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const bool inBounds = px.x < g_draw_push.width && px.y < g_draw_push.height;
+    const ivec2 pxi = ivec2(px);
+    const ivec3 tc = ivec3(pxi, 0);
+
+    bool hasGeom = false;
+    uint instId = 0xFFFFFFFFu;
+    uint flags = 0u;
+    uint matId = 0u;
+    uint celWord = 0u;
+    bool noFade = false;
+    bool frontFacing = true;
+    SurfaceLit s = surfaceInit();
+    Material m;
+    float baseTexA = -1.0;
+    vec3 emisTex = vec3(-1.0);
+    vec2 baseUV = vec2(0.0), baseDX = vec2(0.0), baseDY = vec2(0.0);
+    vec2 rawUV = vec2(0.0), rawDX = vec2(0.0), rawDY = vec2(0.0);
+    float baseLodScale = 1.0;
+
+    if (inBounds)
+    {
+        const uvec2 vis = imageLoad(uVisBuf, pxi).xy;
+        if (vis.x == 0xFFFFFFFFu)
+        {
+            // Sky or terrain (g_gbuf_terrain already populated G0..G3 for terrain and cleared G2.w = 0 for sky).
+            imageStore(uNoTemporal, tc, vec4(0.0));
+            if ((g_draw_push.flags & 2u) != 0u) imageStore(uTermTri, pxi, uvec4(0u));
+
+            const float depth = texelFetch(uDepth, tc, 0).r;
+            if (depth > 0.0)
+            {
+                const vec2 uv = (vec2(px) + 0.5) / vec2(float(g_draw_push.width), float(g_draw_push.height));
+                const vec4 h = g_draw_push.inv_vp_rel * vec4(uv * 2.0 - 1.0, depth, 1.0);
+                if (abs(h.w) >= 1e-20)
+                {
+                    const vec3 P_rel = (pc.u_cam_time.xyz - ssr.cam_origin.xyz) + h.xyz / h.w;
+                    const vec4 cur   = ssr.views[0].taa_cur_vp  * vec4(P_rel, 1.0);
+                    const vec4 prev  = ssr.views[0].taa_prev_vp * vec4(P_rel, 1.0);
+                    imageStore(uMotion, tc, receiverMotionPayload(cur, prev, 1u));
+                }
+                else
+                {
+                    imageStore(uMotion, tc, vec4(0.0));
+                }
+            }
+            else
+            {
+                imageStore(uMotion, tc, vec4(0.0));
+            }
+        }
+        else
+        {
+            const uint stream = vis.x >> 28u;
+            frontFacing = (vis.x & 0x08000000u) != 0u;
+            const uint visIdx = vis.x & 0x07FFFFFFu;
+            const uint primId = vis.y;
+            const bool isRigged = stream >= 7u;
+
+            if (stream < 13u && visIdx < uint(vis_cmds[nonuniformEXT(stream)].cmds.length()))
+            {
+                const DrawCmd dc = vis_cmds[nonuniformEXT(stream)].cmds[visIdx];
+                instId = dc.firstInstance;
+                const uint ib0 = dc.firstIndex + primId * 3u;
+                const uint v0 = uint(int(QV_INDEX16(ibo_words, ib0 + 0u)) + dc.vertexOffset);
+                const uint v1 = uint(int(QV_INDEX16(ibo_words, ib0 + 1u)) + dc.vertexOffset);
+                const uint v2 = uint(int(QV_INDEX16(ibo_words, ib0 + 2u)) + dc.vertexOffset);
+
+                const VsInst vi = vs_inst[instId];
+                flags = vi.flags & ~16384u;
+                matId = vi.material_id;
+                const mat4 inst_uv = mat4(vec4(vi.uvlin.xy, 0.0, 0.0), vec4(vi.uvlin.zw, 0.0, 0.0),
+                                          vec4(0.0, 0.0, 1.0, 0.0), vec4(vi.uvoff, 0.0, 1.0));
+                const mat4 full_uv = (flags & 1024u) != 0u ? instances[instId].uv_matrix : inst_uv;
+
+                vec4 clipPos[3];
+                vec3 wPos[3];
+                vec3 wNrm[3];
+                vec4 wTan[3];
+                vec2 uvV[3];
+                vec2 rawUvV[3];
+                vec3 prevWPos[3];
+                vec3 prevWNrm[3];
+                vec4 prevWTan[3];
+                uint receiverClass = 1u;
+
+                if (!isRigged)
+                {
+                    const mat4 inst_model = vsiModel(vi);
+                    const bool attached = (flags & 512u) != 0u && vi.skin_id != 0xFFFFFFFFu
+                                       && vi.skin_id < uint(avatar_joints.length());
+                    mat4 M = inst_model;
+                    if (attached)
+                    {
+                        const uint bone = min(vi.aux & 0xFFu, 215u);
+                        M = jointWorld(avatar_joints[vi.skin_id].world[bone]) * inst_model;
+                    }
+                    else if ((vi.aux & VSI_SPIN) != 0u)
+                    {
+                        M = spinPose(M, instances[instId].spin_axis, instances[instId].spin_pivot, pc.u_cam_time.w);
+                    }
+
+                    // Previous model matrix
+                    mat4 prevM = M;
+                    receiverClass = attached ? 2u : 1u;
+                    const VsInst pvi = prev_vs_inst[instId];
+                    const mat4 pinst_model = vsiModel(pvi);
+                    if (attached)
+                    {
+                        if ((pvi.flags & 512u) != 0u && pvi.skin_id != 0xFFFFFFFFu
+                            && pvi.skin_id < uint(prev_avatar_joints.length()))
+                        {
+                            const uint pbone = min(vsiBone(pvi), 215u);
+                            prevM = jointWorld(prev_avatar_joints[pvi.skin_id].world[pbone]) * pinst_model;
+                        }
+                    }
+                    else
+                    {
+                        mat4 PM = pinst_model;
+                        if ((pvi.aux & VSI_SPIN) != 0u)
+                            PM = spinPose(PM, prev_instances[instId].spin_axis,
+                                          prev_instances[instId].spin_pivot, ssr.taa_params.x);
+                        prevM = PM;
+                    }
+
+                    const mat3 M3 = mat3(M);
+                    const float det = dot(M3[0], cross(M3[1], M3[2]));
+                    const mat3 Ncof = mat3(cross(M3[1], M3[2]), cross(M3[2], M3[0]), cross(M3[0], M3[1]));
+                    const float nSign = det < 0.0 ? -1.0 : 1.0;
+
+                    const mat3 prevM3 = mat3(prevM);
+                    const float prevDet = dot(prevM3[0], cross(prevM3[1], prevM3[2]));
+                    const mat3 prevCof = mat3(cross(prevM3[1], prevM3[2]), cross(prevM3[2], prevM3[0]), cross(prevM3[0], prevM3[1]));
+                    const float prevNSign = prevDet < 0.0 ? -1.0 : 1.0;
+
+                    const mat4 nuvm = matMapOwnUV(matId, MAP_NORMAL) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
+                    const QvHeader qh = QV_LOAD_HEADER(qv_words, uint(max(dc.vertexOffset, int(QV_HEADER_VERTS))));
+                    const uint vids[3] = uint[3](v0, v1, v2);
+
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const uint qb = vids[k] * QV_WORDS;
+                        const uint w0 = qv_words[qb + 0u];
+                        const uint w1 = qv_words[qb + 1u];
+                        const uint w2 = qv_words[qb + 2u];
+                        const uint w3 = qv_words[qb + 3u];
+                        const uint w4 = qv_words[qb + 4u];
+                        const vec3 lpos = qvPos(qh, w0, w1);
+                        const vec2 luv  = qvUV(qh, w2);
+                        const vec3 lnrm = qvNormal(w3);
+                        const vec4 ltan = qvTangent(w1, w4);
+
+                        const vec3 relPos = M3 * lpos + (M[3].xyz - pc.u_origin.xyz);
+                        clipPos[k] = pc.u_view_proj * vec4(relPos, 1.0);
+                        wPos[k] = (M * vec4(lpos, 1.0)).xyz;
+                        wNrm[k] = nSign * (Ncof * lnrm);
+
+                        const vec4 tl = cleanFaceTangent(flags, nuvm, lnrm, ltan);
+                        const vec3 wt = M3 * tl.xyz;
+                        wTan[k] = (dot(wt, wt) > 1e-16) ? vec4(normalize(wt), det < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+
+                        uvV[k]    = cleanFaceUV(flags, full_uv, luv, lnrm, lpos, inst_model, pc.u_cam_time.w);
+                        rawUvV[k] = cleanFaceRawUV(flags, luv, lnrm, lpos, inst_model);
+
+                        prevWPos[k] = (prevM * vec4(lpos, 1.0)).xyz;
+                        if (attached)
+                        {
+                            prevWNrm[k] = prevNSign * (prevCof * lnrm);
+                            const vec3 pwt = prevM3 * tl.xyz;
+                            prevWTan[k] = (dot(pwt, pwt) > 1e-16)
+                                        ? vec4(normalize(pwt), prevDet < 0.0 ? -tl.w : tl.w) : vec4(0.0);
+                        }
+                        else
+                        {
+                            prevWNrm[k] = vec3(0.0);
+                            prevWTan[k] = vec4(0.0);
+                        }
+                    }
+
+                    celWord = celVertexWord(flags, vi.skin_id, false, attached);
+                    // Encloses-camera oriented-box test (clean_draw.vert).
+                    if ((flags & (512u | 8u)) == 0u)
+                    {
+                        const float reach = vi.bound_r * sqrt(dot(M[0].xyz, M[0].xyz) + dot(M[1].xyz, M[1].xyz)
+                                                              + dot(M[2].xyz, M[2].xyz)) * 1.001 + 0.01;
+                        if (!(distance(pc.u_cam_time.xyz, M[3].xyz) > reach))
+                        {
+                            const vec3 hc = 0.5 * (instances[instId].aabb_min.xyz + instances[instId].aabb_max.xyz);
+                            const vec3 he = 0.5 * abs(instances[instId].aabb_max.xyz - instances[instId].aabb_min.xyz);
+                            const vec3 d  = pc.u_cam_time.xyz - (M * vec4(hc, 1.0)).xyz;
+                            noFade = boxAxisInside(d, M[0].xyz, he.x) && boxAxisInside(d, M[1].xyz, he.y)
+                                  && boxAxisInside(d, M[2].xyz, he.z);
+                        }
+                    }
+                }
+                else
+                {
+                    receiverClass = 2u;
+                    const vec3 eye = pc.u_cam_time.xyz;
+                    const uint rcb = instId * RC_WORDS;
+                    const bool rc_ok = rcb + RC_WORDS <= uint(rig_cache.length());
+                    const uint rs = rc_ok ? rig_cache[rcb + RC_STATE] : 0u;
+                    const bool is_local = (rs & RC_ST_LOCAL) != 0u && (flags & 8u) == 0u;
+                    const bool held_local = is_local && (rs & RC_ST_SKINNED) == 0u;
+                    const uint sbase = rc_ok ? rig_cache[rcb + RC_SRC] : 0xFFFFFFFFu;
+                    const uint wbase = rc_ok ? rig_cache[rcb + RC_WBASE] : 0xFFFFFFFFu;
+                    const bool doHeadless = ((g_draw_push.flags & 4u) != 0u) && ((flags & (8192u | 8u)) == 8192u) && rc_ok;
+
+                    mat3 R = mat3(1.0);
+                    vec3 pelvRel = vec3(0.0);
+                    mat3 PR = mat3(1.0);
+                    vec3 prevPelvPos = vec3(0.0);
+                    bool hasPrevPelv = false;
+                    if (is_local)
+                    {
+                        const uint slot = rs & RC_ST_SLOT;
+                        if (slot < uint(avatar_joints.length()))
+                        {
+                            const mat4 P = jointWorld(avatar_joints[slot].world[0]);
+                            R = rigidRot(P);
+                            pelvRel = P[3].xyz - eye;
+                        }
+                        if (held_local && slot < uint(prev_avatar_joints.length()))
+                        {
+                            const mat4 PP = jointWorld(prev_avatar_joints[slot].world[0]);
+                            PR = rigidRot(PP);
+                            prevPelvPos = PP[3].xyz;
+                            hasPrevPelv = true;
+                        }
+                    }
+
+                    const mat4 nuvm = matMapOwnUV(matId, MAP_NORMAL) ? matMapUVMatrix(matId, MAP_NORMAL) : inst_uv;
+                    const uint vids[3] = uint[3](v0, v1, v2);
+                    const bool srcOk = sbase != 0xFFFFFFFFu;
+                    const QvHeader sqh = srcOk ? QV_LOAD_HEADER(qv_words, max(sbase, QV_HEADER_VERTS)) : QvHeader(vec3(0.0), vec3(0.0), vec2(0.0), vec2(0.0));
+
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const uint sv = vids[k];
+                        const vec3 sp = SV_POS(skin_words, sv);
+                        const vec3 sn = SV_NRM(skin_words, sv);
+                        const vec4 st = SV_TAN(skin_words, sv);
+
+                        vec3 pos = is_local ? (R * sp + pelvRel) : sp;
+                        const vec3 nrm = is_local ? (R * sn) : sn;
+                        const vec4 tng = is_local ? vec4(R * st.xyz, st.w) : st;
+
+                        vec3 pw = pos + eye;
+                        vec3 pn = nrm;
+                        vec4 pt = tng;
+                        if (held_local)
+                        {
+                            if (hasPrevPelv)
+                            {
+                                pw = PR * sp + prevPelvPos;
+                                pn = PR * sn;
+                                pt = vec4(PR * st.xyz, st.w);
+                            }
+                        }
+                        else
+                        {
+                            const uint pvb = sv * 5u;
+                            if (pvb + 5u <= uint(prev_skinned.length()))
+                            {
+                                pw = uintBitsToFloat(uvec3(prev_skinned[pvb+0u], prev_skinned[pvb+1u], prev_skinned[pvb+2u])) + eye;
+                                pn = receiverUnpackSkinnedNormal(prev_skinned[pvb+3u]);
+                                pt = svUnpackTangent(prev_skinned[pvb+4u]);
+                            }
+                        }
+
+                        const uint local = uint(int(sv) - dc.vertexOffset);
+                        if (doHeadless)
+                        {
+                            vec3 hl_target;
+                            if (headlessCollapse(vi.skin_id, wbase, local, eye, hl_target))
+                            {
+                                pos = hl_target;
+                                pw = hl_target + eye;
+                            }
+                        }
+
+                        clipPos[k] = pc.u_view_proj * vec4(pos, 1.0);
+                        wPos[k] = pos + eye;
+                        wNrm[k] = nrm;
+                        wTan[k] = cleanFaceTangent(flags & ~64u, nuvm, nrm, tng);
+
+                        vec2 texcoord0 = vec2(0.0);
+                        if (srcOk && (sbase + local + 1u) * QV_WORDS <= uint(qv_words.length()))
+                            texcoord0 = qvUV(sqh, qv_words[(sbase + local) * QV_WORDS + 2u]);
+                        rawUvV[k] = texcoord0;
+                        uvV[k] = cleanFaceUV(flags & ~64u, full_uv, texcoord0, nrm, pos, mat4(1.0), pc.u_cam_time.w);
+
+                        prevWPos[k] = pw;
+                        prevWNrm[k] = pn;
+                        prevWTan[k] = (dot(pn, pn) > 1e-12) ? cleanFaceTangent(flags & ~64u, nuvm, pn, pt) : vec4(0.0);
+                    }
+
+                    celWord = celVertexWord(flags, vi.skin_id, true, false);
+                }
+
+                // Exact analytic perspective-correct barycentrics and screen-space partial derivatives.
+                const vec3 invW = 1.0 / vec3(
+                    abs(clipPos[0].w) > 1e-20 ? clipPos[0].w : 1e-20,
+                    abs(clipPos[1].w) > 1e-20 ? clipPos[1].w : 1e-20,
+                    abs(clipPos[2].w) > 1e-20 ? clipPos[2].w : 1e-20);
+                const vec2 ndc0 = clipPos[0].xy * invW.x;
+                const vec2 ndc1 = clipPos[1].xy * invW.y;
+                const vec2 ndc2 = clipPos[2].xy * invW.z;
+                const vec2 ndcP = ((vec2(px) + 0.5) / vec2(float(g_draw_push.width), float(g_draw_push.height))) * 2.0 - 1.0;
+
+                const vec2 e1 = ndc1 - ndc0;
+                const vec2 e2 = ndc2 - ndc0;
+                const float det = e1.x * e2.y - e1.y * e2.x;
+                vec3 b = vec3(1.0 / 3.0);
+                vec3 db_dx = vec3(0.0), db_dy = vec3(0.0);
+                float interpInvW = 1.0;
+                if (abs(det) > 1e-20)
+                {
+                    const float invDet = 1.0 / det;
+                    const vec2 dp = ndcP - ndc0;
+                    const float s1 = (dp.x * e2.y - dp.y * e2.x) * invDet;
+                    const float s2 = (e1.x * dp.y - e1.y * dp.x) * invDet;
+                    const float s0 = 1.0 - s1 - s2;
+                    const vec3 wv = vec3(s0, s1, s2) * invW;
+                    const float D = wv.x + wv.y + wv.z;
+                    if (abs(D) > 1e-20)
+                    {
+                        const float invD = 1.0 / D;
+                        b = wv * invD;
+                        interpInvW = abs(D);
+
+                        const float dxNdc = 2.0 / float(g_draw_push.width);
+                        const float dyNdc = 2.0 / float(g_draw_push.height);
+                        const float ds1x =  e2.y * invDet;
+                        const float ds2x = -e1.y * invDet;
+                        const float ds0x = -(ds1x + ds2x);
+                        const float ds1y = -e2.x * invDet;
+                        const float ds2y =  e1.x * invDet;
+                        const float ds0y = -(ds1y + ds2y);
+
+                        const vec3 dwx = vec3(ds0x, ds1x, ds2x) * (dxNdc * invW);
+                        const vec3 dwy = vec3(ds0y, ds1y, ds2y) * (dyNdc * invW);
+                        db_dx = (dwx - b * (dwx.x + dwx.y + dwx.z)) * invD;
+                        db_dy = (dwy - b * (dwy.x + dwy.y + dwy.z)) * invD;
+                    }
+                }
+                if (any(isnan(b)) || any(isinf(b))) { b = vec3(1.0 / 3.0); db_dx = vec3(0.0); db_dy = vec3(0.0); }
+
+                // Interpolated attributes and exact screen gradients.
+                const vec3 wP    = wPos[0] * b.x + wPos[1] * b.y + wPos[2] * b.z;
+                const vec3 dP_dx = wPos[0] * db_dx.x + wPos[1] * db_dx.y + wPos[2] * db_dx.z;
+                const vec3 dP_dy = wPos[0] * db_dy.x + wPos[1] * db_dy.y + wPos[2] * db_dy.z;
+
+                const vec3 vnRaw = wNrm[0] * b.x + wNrm[1] * b.y + wNrm[2] * b.z;
+                const float vnl = dot(vnRaw, vnRaw);
+                const vec3 vn = vnl > 1e-20 ? vnRaw * inversesqrt(vnl) : vec3(0.0, 0.0, 1.0);
+                const vec4 vTan = wTan[0] * b.x + wTan[1] * b.y + wTan[2] * b.z;
+
+                baseUV = uvV[0] * b.x + uvV[1] * b.y + uvV[2] * b.z;
+                baseDX = uvV[0] * db_dx.x + uvV[1] * db_dx.y + uvV[2] * db_dx.z;
+                baseDY = uvV[0] * db_dy.x + uvV[1] * db_dy.y + uvV[2] * db_dy.z;
+
+                rawUV = rawUvV[0] * b.x + rawUvV[1] * b.y + rawUvV[2] * b.z;
+                rawDX = rawUvV[0] * db_dx.x + rawUvV[1] * db_dx.y + rawUvV[2] * db_dx.z;
+                rawDY = rawUvV[0] * db_dy.x + rawUvV[1] * db_dy.y + rawUvV[2] * db_dy.z;
+
+                // Material decode (mirrors clean_draw.frag decodeSurface for non-terrain world geometry).
+                m = materials[matId];
+                const vec4 tint = vi.tint;
+                vec4 base = m.base_color_factor * tint;
+                vec4 texel = vec4(1.0);
+                if ((m.flags & 1u) != 0u)
+                {
+                    const uint tex = m.base_color_handle.x;
+                    const float lb = visBaseLodBias(tex, baseDX, baseDY, 1.0 / max(interpInvW, 1e-6), flags);
+                    baseLodScale = exp2(lb);
+                    texel = textureGrad(uTextures[nonuniformEXT(tex)], baseUV, baseDX * baseLodScale, baseDY * baseLodScale);
+                    base *= texel;
+                    baseTexA = texel.a;
+                }
+
+                const vec3 Ng = frontFacing ? vn : -vn;
+                s.Ng = Ng;
+                s.N  = Ng;
+
+                const float dataScale = exp2(dataLodBias(flags));
+                const float taaScale  = exp2(taaLodBias(flags));
+                bool hasTn = false;
+                vec3 savedTn = vec3(0.0, 0.0, 1.0);
+
+                if ((flags & 4096u) != 0u)
+                {
+                    // Fullbright
+                    const vec3 ftint = m.base_color_factor.rgb * tint.rgb;
+                    s.model = SURF_FULLBRIGHT;
+                    s.albedo = all(equal(ftint, vec3(1.0))) ? clamp(texel.rgb, 0.0, 1.0)
+                             : visSrgbToLinear(visLinearToSrgb(texel.rgb) * ftint);
+                    s.env = ((m.flags & 16u) != 0u && (flags & 6u) == 0u) ? m.emissive_factor.a : 0.0;
+                }
+                else if ((m.flags & 64u) != 0u)
+                {
+                    // glTF PBR metallic-roughness
+                    vec3 N = Ng;
+                    if ((m.flags & 2u) != 0u)
+                    {
+                        vec2 nuv, ndx, ndy;
+                        visMapUV(flags, matId, MAP_NORMAL, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, nuv, ndx, ndy);
+                        const vec3 tn = cleanNormalTex(textureGrad(uTextures[nonuniformEXT(m.normal_handle.x)], nuv, ndx * dataScale, ndy * dataScale).xyz);
+                        N = visApplyNormalMap(vn, vTan, dP_dx, dP_dy, baseDX, baseDY, tn, frontFacing);
+                        hasTn = true;
+                        savedTn = tn;
+                    }
+                    float rough = m.roughness_factor;
+                    float metal = m.metallic_factor;
+                    float ao    = 1.0;
+                    if ((m.flags & 4u) != 0u)
+                    {
+                        vec2 muv, mdx, mdy;
+                        visMapUV(flags, matId, MAP_MR, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, muv, mdx, mdy);
+                        const vec3 mr = textureGrad(uTextures[nonuniformEXT(m.mr_handle.x)], muv, mdx * dataScale, mdy * dataScale).rgb;
+                        ao     = mr.r;
+                        rough *= mr.g;
+                        metal *= mr.b;
+                    }
+                    vec3 emissive = m.emissive_factor.rgb;
+                    if (ssr.atmos[6].w > 0.5 && (flags & 8u) == 0u) emissive = vec3(0.0);
+                    else if ((m.flags & 8u) != 0u)
+                    {
+                        vec2 euv, edx, edy;
+                        visMapUV(flags, matId, MAP_EMISSIVE, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, euv, edx, edy);
+                        emisTex = textureGrad(uTextures[nonuniformEXT(m.emissive_handle.x)], euv, edx * taaScale, edy * taaScale).rgb;
+                        emissive *= emisTex;
+                    }
+                    s.model    = SURF_PBR;
+                    s.albedo   = base.rgb;
+                    s.N        = N;
+                    s.rough    = clamp(rough, 0.0, 1.0);
+                    s.metal    = clamp(metal, 0.0, 1.0);
+                    s.ao       = ao;
+                    s.emissive = emissive;
+                }
+                else
+                {
+                    // Legacy Blinn-Phong
+                    s.model = SURF_LEGACY;
+                    const vec3 ltint = m.base_color_factor.rgb * tint.rgb;
+                    s.albedo = all(equal(ltint, vec3(1.0))) ? clamp(texel.rgb, 0.0, 1.0)
+                             : visSrgbToLinear(visLinearToSrgb(texel.rgb) * ltint);
+                    float nmap_a = 1.0;
+                    vec3 bump_tn;
+                    if (legacyBumpCode(m.flags) != 0u)
+                    {
+                        if (visLegacyBumpTN(m, baseUV, baseDX, baseDY, dataScale, bump_tn))
+                        {
+                            s.N = visApplyNormalMap(vn, vTan, dP_dx, dP_dy, baseDX, baseDY, bump_tn, frontFacing);
+                            hasTn = true;
+                            savedTn = bump_tn;
+                        }
+                    }
+                    else if ((m.flags & 2u) != 0u)
+                    {
+                        vec2 nuv, ndx, ndy;
+                        visMapUV(flags, matId, MAP_NORMAL, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, nuv, ndx, ndy);
+                        const vec4 nt = textureGrad(uTextures[nonuniformEXT(m.normal_handle.x)], nuv, ndx * dataScale, ndy * dataScale);
+                        nmap_a = nt.a;
+                        const vec3 tn = normalize(cleanNormalTex(nt.xyz));
+                        s.N = visApplyNormalMap(vn, vTan, dP_dx, dP_dy, baseDX, baseDY, tn, frontFacing);
+                        hasTn = true;
+                        savedTn = tn;
+                    }
+                    vec4 spec_tex = vec4(1.0);
+                    if ((m.flags & 4u) != 0u)
+                    {
+                        vec2 muv, mdx, mdy;
+                        visMapUV(flags, matId, MAP_MR, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, muv, mdx, mdy);
+                        spec_tex = textureGrad(uTextures[nonuniformEXT(m.mr_handle.x)], muv, mdx * dataScale, mdy * dataScale);
+                    }
+                    s.gloss = m.spec_color_gloss.a * nmap_a;
+                    const vec3 spec_in = spec_tex.rgb * m.spec_color_gloss.rgb;
+                    s.spec  = (dot(spec_in, vec3(1.0)) <= 0.0) ? vec3(0.0)
+                            : all(equal(spec_in, vec3(1.0)))   ? vec3(1.0)
+                            : visSrgbToLinear(spec_in);
+                    s.env = ((m.flags & 16u) != 0u) ? m.emissive_factor.a * spec_tex.a : 0.0;
+                }
+
+                // Motion vector + previous shading normal (reusing savedTn, zero extra texture fetches).
+                const vec3 prevWP = prevWPos[0] * b.x + prevWPos[1] * b.y + prevWPos[2] * b.z;
+                const vec4 curClip  = ssr.views[0].taa_cur_vp  * vec4(wP - ssr.cam_origin.xyz, 1.0);
+                const vec4 prevClip = ssr.views[0].taa_prev_vp * vec4(prevWP - ssr.cam_origin.xyz, 1.0);
+                vec4 motionOut = receiverMotionPayload(curClip, prevClip, receiverClass);
+                const bool noTmp = noTemporalFace(flags);
+                if ((g_draw_push.flags & 1u) != 0u && receiverClass == 2u && !noTmp && prevClip.w > 1e-6)
+                {
+                    const vec3 pwnRaw = prevWNrm[0] * b.x + prevWNrm[1] * b.y + prevWNrm[2] * b.z;
+                    if (dot(pwnRaw, pwnRaw) > 1e-12)
+                    {
+                        const vec4 pc0 = ssr.views[0].taa_prev_vp * vec4(prevWPos[0] - ssr.cam_origin.xyz, 1.0);
+                        const vec4 pc1 = ssr.views[0].taa_prev_vp * vec4(prevWPos[1] - ssr.cam_origin.xyz, 1.0);
+                        const vec4 pc2 = ssr.views[0].taa_prev_vp * vec4(prevWPos[2] - ssr.cam_origin.xyz, 1.0);
+                        const vec4 dpc_dx = pc0 * db_dx.x + pc1 * db_dx.y + pc2 * db_dx.z;
+                        const vec4 dpc_dy = pc0 * db_dy.x + pc1 * db_dy.y + pc2 * db_dy.z;
+                        const float invPw2 = 1.0 / (prevClip.w * prevClip.w);
+                        const vec2 pdx = (dpc_dx.xy * prevClip.w - prevClip.xy * dpc_dx.w) * invPw2;
+                        const vec2 pdy = (dpc_dy.xy * prevClip.w - prevClip.xy * dpc_dy.w) * invPw2;
+                        const float parea = pdx.x * pdy.y - pdx.y * pdy.x;
+                        vec3 prevShN = vec3(0.0);
+                        if (abs(parea) > 1e-20 && !isnan(parea) && !isinf(parea))
+                        {
+                            const bool prevFront = parea > 0.0 ? frontFacing : !frontFacing;
+                            const vec3 pvn = normalize(pwnRaw);
+                            if (hasTn)
+                            {
+                                const vec4 pTan = prevWTan[0] * b.x + prevWTan[1] * b.y + prevWTan[2] * b.z;
+                                const vec3 dPrevP_dx = prevWPos[0] * db_dx.x + prevWPos[1] * db_dx.y + prevWPos[2] * db_dx.z;
+                                const vec3 dPrevP_dy = prevWPos[0] * db_dy.x + prevWPos[1] * db_dy.y + prevWPos[2] * db_dy.z;
+                                prevShN = visApplyNormalMap(pvn, pTan, dPrevP_dx, dPrevP_dy, baseDX, baseDY, savedTn, prevFront);
+                            }
+                            else
+                            {
+                                prevShN = prevFront ? pvn : -pvn;
+                            }
+                        }
+                        motionOut = receiverMotionNormal(motionOut, prevShN);
+                    }
+                    else
+                    {
+                        motionOut = receiverMotionNormal(motionOut, vec3(0.0));
+                    }
+                }
+                imageStore(uMotion, tc, motionOut);
+                imageStore(uNoTemporal, tc, vec4(noTmp ? 1.0 : 0.0, 0.0, 0.0, 0.0));
+
+                // Fused Hanika shadow-terminator lift (replaces g_term_tri).
+                if ((g_draw_push.flags & 2u) != 0u)
+                {
+                    const uvec2 triOut = visComputeTermTri(wPos[0], wPos[1], wPos[2], wNrm[0], wNrm[1], wNrm[2], b);
+                    imageStore(uTermTri, pxi, uvec4(triOut, 0u, 0u));
+                }
+
+                hasGeom = true;
+            }
+            else
+            {
+                imageStore(uMotion, tc, vec4(0.0));
+                imageStore(uNoTemporal, tc, vec4(0.0));
+                if ((g_draw_push.flags & 2u) != 0u) imageStore(uTermTri, pxi, uvec4(0u));
+            }
+        }
+    }
+
+    // Silhouette-safe 2x2 quad SpecAA via shared memory (all 64 lanes participate in barrier).
+    s_nrm[ly][lx]  = hasGeom ? s.N : vec3(0.0);
+    s_inst[ly][lx] = hasGeom ? instId : 0xFFFFFFFFu;
+    barrier();
+
+    if (!hasGeom) return;
+
+    const uint nx = lx ^ 1u;
+    const uint ny = ly ^ 1u;
+    const vec3 dnx = (s_inst[ly][nx] == instId) ? (s_nrm[ly][nx] - s.N) : vec3(0.0);
+    const vec3 dny = (s_inst[ny][lx] == instId) ? (s_nrm[ny][lx] - s.N) : vec3(0.0);
+    const float aaAdd = specAAKernel(dot(dnx, dnx) + dot(dny, dny));
+    if (s.model == SURF_PBR)
+    {
+        s.rough = specAARough(s.rough, aaAdd);
+    }
+    else if (s.model == SURF_LEGACY)
+    {
+        s.glossW = legacyGlossWeight(s);
+        s.gloss  = specAAGloss(s.gloss, aaAdd);
+    }
+
+    s.cel  = ((celWord & CEL_V_LIT) != 0u) && (s.model == SURF_PBR || s.model == SURF_LEGACY);
+    s.skin = (m.flags & (1u << 23)) != 0u;
+
+    // Glow factor and coverage (mirrors clean_draw.frag G-buffer main).
+    float glow = float((m.flags >> 8u) & 0xFFu) * (1.0 / 255.0);
+    if ((m.flags & 64u) != 0u && glow > 0.0)
+    {
+        vec3 e = m.emissive_factor.rgb;
+        if ((m.flags & 8u) != 0u)
+        {
+            if (emisTex.r >= 0.0) e *= emisTex;
+            else
+            {
+                vec2 euv, edx, edy;
+                visMapUV(flags, matId, MAP_EMISSIVE, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, euv, edx, edy);
+                const float ts = exp2(taaLodBias(flags));
+                e *= textureGrad(uTextures[nonuniformEXT(m.emissive_handle.x)], euv, edx * ts, edy * ts).rgb;
+            }
+        }
+        glow *= max(max(e.r, e.g), e.b);
+    }
+    else if ((m.flags & 128u) != 0u && (m.flags & 1u) != 0u && glow > 0.0)
+    {
+        const float ta = baseTexA >= 0.0 ? baseTexA
+                       : textureGrad(uTextures[nonuniformEXT(m.base_color_handle.x)], baseUV,
+                                     baseDX * baseLodScale, baseDY * baseLodScale).a;
+        glow *= m.base_color_factor.a * ta;
+    }
+    if ((m.flags & 128u) == 0u && (m.flags & 64u) == 0u && glow > 0.0)
+    {
+        glow *= m.base_color_factor.a;
+        if ((m.flags & 1u) != 0u)
+        {
+            const float ta = baseTexA >= 0.0 ? baseTexA
+                           : textureGrad(uTextures[nonuniformEXT(m.base_color_handle.x)], baseUV,
+                                         baseDX * baseLodScale, baseDY * baseLodScale).a;
+            glow *= ta;
+        }
+    }
+    if (glow > 0.0 && (m.flags & 64u) == 0u)
+        glow *= sqrt(clamp(max(max(s.albedo.r, s.albedo.g), s.albedo.b), 0.0, 1.0));
+
+    vec4 g0, g1, g2, g3;
+    gbufferPack(s, glow, noFade, GB_OV_NONE, vec3(0.0), g0, g1, g2, g3);
+
+    // G0 storage view is RGBA8_UNORM over RGBA8_SRGB: encode linear RGB to sRGB manually.
+    imageStore(uG0, tc, vec4(visLinearToSrgb(g0.rgb), g0.a));
+    imageStore(uG1, tc, g1);
+    imageStore(uG2, tc, g2);
+    imageStore(uG3, tc, g3);
+}

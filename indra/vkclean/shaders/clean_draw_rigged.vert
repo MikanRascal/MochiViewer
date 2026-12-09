@@ -153,6 +153,9 @@ layout(location = 16) invariant out vec4 v_rez;   // <GMDX> 16 / 17 (15 is #901'
 layout(location = 17) invariant flat out vec4 v_rez_box;
 layout(location = 18) flat out uint v_akdraw;     // #1147 gl_DrawID (clean_draw.vert)
 #endif
+#elif defined(CLEAN_VISBUF)
+layout(location = 4)  flat out uint v_flags;
+layout(location = 18) flat out uint v_vis_idx;
 #endif
 #ifdef CLEAN_VS_WORLD_NORMAL
 layout(location = 2)      out vec3 v_world_normal;
@@ -429,6 +432,9 @@ void main()
     v_akdraw       = uint(gl_DrawIDARB);   // #1147
     rezfxRigOutputs(inst.flags, rz_src, rz_tc, v_rez, v_rez_box);   // <GMDX>
 #endif
+#elif defined(CLEAN_VISBUF)
+    v_flags        = inst.flags & ~16384u;
+    v_vis_idx      = uint(gl_DrawIDARB);
 #endif
 #ifndef CLEAN_DEPTH_ONLY
     v_cel          = celVertexWord(inst.flags, inst.skin_id, true, false);

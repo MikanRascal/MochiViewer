@@ -405,6 +405,7 @@ void main()
         for (uint j = 0u; j < lid; ++j) rank += s_keep[j];
         const uint o = wg_counts[wg * NCOL + row * 2u] + rank;
         if (o < pc.u_cap) plist[row * pc.u_cap + o] = c;
+        if (c.firstInstance < uint(cand_cmd.length())) cand_cmd[c.firstInstance] = c;
         return;
     }
 

@@ -3945,6 +3945,30 @@ private:
     bool                  updateStaticMotionSet();
     void                  recordStaticMotion(VkCommandBuffer cmd, uint32_t viewIndex, uint32_t rw, uint32_t rh,
                                              const float viewProjRel[16]);
+    // 64-bit Visibility Buffer + compute material shading (RenderVKVisBuf):
+    // Pass 1a writes {stream|front|idx, primId} into mVisBuf (R32G32_UINT); g_gbuf_terrain shades
+    // terrain patches into G0..G3; c_vis_shade evaluates materials, motion, noTemporal, and Hanika
+    // terminator lift in a single zero-overdraw 8x8 compute pass.
+    static constexpr VkFormat kVisBufFormat = VK_FORMAT_R32G32_UINT;
+    GpuImage              mVisBuf{};
+    uint32_t              mVisBufW = 0, mVisBufH = 0;
+    VkPipeline            mVisPipe[5]    = {}; // [0] opq, [1] ds opq, [2] mask, [3] ds mask, [4] blend
+    VkPipeline            mVisRigPipe[5] = {}; // [0] rig opq, [1] ds opq, [2] mask, [3] ds mask, [4] blend
+    VkDescriptorSetLayout mDslVisShade    = VK_NULL_HANDLE;
+    VkPipelineLayout      mVisShadeLayout = VK_NULL_HANDLE;
+    VkPipeline            mVisShadePipe   = VK_NULL_HANDLE;
+    VkDescriptorPool      mVisShadePool   = VK_NULL_HANDLE;
+    VkDescriptorSet       mDsetVisShade   = VK_NULL_HANDLE;
+    VkImageView           mVisShadeImgViews[9] = {};
+    VkBuffer              mVisShadeBufs[15]    = {};
+    uint32_t              mVisShadeBufSerials[15] = {};
+    uint64_t              mVisShadeGen    = 0;
+    bool                  ensureVisBuf(uint32_t rw, uint32_t rh);
+    void                  destroyVisBuf();
+    bool                  updateVisShadeSet();
+    void                  recordVisShade(VkCommandBuffer cmd, uint32_t viewIndex, uint32_t rw, uint32_t rh,
+                                         const float viewProjRel[16], bool needPrevNrm, bool writeTermTri,
+                                         bool headlessSelf);
     // RT TERMINATOR TRIANGLE PASS (#664, clean_term_tri.frag): EQUAL after the pre-pass,
     // [0] static (mVbo) / [1] rigged (mSkinVbo) x [cull back, cull none]. Writes mTermTri:
     // per pixel the Hanika lift of the exact rasterized triangle (facet normal, lift

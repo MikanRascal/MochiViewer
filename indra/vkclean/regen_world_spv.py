@@ -882,6 +882,15 @@ SHADERS += [
     ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertMbMomentsSpv", ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_DEPTH_MASK", "-DCLEAN_VS_MB_MOMENTS"]),
     ("clean_draw.vert",           "vert", "kWorldVertTermTriSpv",         ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VS_TERM_TRI"]),
     ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertTermTriSpv",   ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VS_TERM_TRI"]),
+    # 64-bit Visibility Buffer + compute material shading (appended LAST to preserve RT_DIAG_K).
+    ("clean_visbuf.frag",         "frag", "kWorldVisBufOpaqueFragSpv"),
+    ("clean_visbuf.frag",         "frag", "kWorldVisBufMaskFragSpv",      ["-DVISBUF_MASK"]),
+    ("clean_visbuf.frag",         "frag", "kWorldVisBufBlendFragSpv",     ["-DVISBUF_BLEND"]),
+    ("clean_draw.vert",           "vert", "kWorldVertVisOpaqueSpv",       ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VISBUF"]),
+    ("clean_draw.vert",           "vert", "kWorldVertVisMaskSpv",         ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_DEPTH_MASK", "-DCLEAN_VISBUF"]),
+    ("clean_draw_rigged.vert",    "vert", "kWorldRiggedVertVisOpaqueSpv", ["-DCLEAN_DEPTH_ONLY", "-DCLEAN_VISBUF"]),
+    ("clean_vis_shade.comp",      "comp", "kWorldVisShadeSpv"),
+    ("clean_vis_shade.comp",      "comp", "kWorldVisShadeRg16fSpv",       ["-DMOTION_RG16F"]),
 ]
 
 # AMD FidelityFX Super Resolution 3.1 upscaler (RenderVKUpscaler 1-6): the SDK's
