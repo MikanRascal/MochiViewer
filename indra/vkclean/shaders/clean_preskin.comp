@@ -154,6 +154,10 @@ layout(push_constant) uniform Push {
 // same floats, the same operation order. The PREVIOUS palette (u_prev 1) stays a buffer read.
 shared vec4 s_pal[MAX_JOINTS * 3];   // joint j = columns 3j .. 3j + 2 (mat3x4: rotation .xyz, translation .w)
 bool g_pal_staged = false;           // (workgroup-uniform: set from the item's vertex count)
+#ifndef PRESKIN_COR
+shared vec4 s_prev_pal[MAX_JOINTS * 3];   // previous-frame palette staged on u_prev == 1 motion frames
+bool g_prev_pal_staged = false;           // (workgroup-uniform: g_pal_staged && pc.u_prev == 1u)
+#endif
 
 #ifdef PRESKIN_COR
 // ---- #1581 CENTRE-OF-ROTATION SKINNING (RenderVKSkinningCoR; Le & Hodgins 2016) -------------------
@@ -350,7 +354,12 @@ void fetchJoint(uint sid, int j, out mat3 rot, out vec3 trans)
 void fetchPrevJoint(uint sid, int j, out mat3 rot, out vec3 trans)
 {
     j = clamp(j, 0, MAX_JOINTS - 1);
-    mat3x4 m = prev_skins[sid].matrices[j];
+    mat3x4 m;
+#ifndef PRESKIN_COR
+    if (g_prev_pal_staged) m = mat3x4(s_prev_pal[j * 3], s_prev_pal[j * 3 + 1], s_prev_pal[j * 3 + 2]);
+    else
+#endif
+        m = prev_skins[sid].matrices[j];
     rot   = mat3(m);
     trans = vec3(m[0].w, m[1].w, m[2].w);
 }
@@ -407,6 +416,14 @@ void main()
     {
         for (uint i = gl_LocalInvocationID.x; i < uint(MAX_JOINTS * 3); i += gl_WorkGroupSize.x)
             s_pal[i] = skins[skin_id].matrices[i / 3u][i % 3u];
+#ifndef PRESKIN_COR
+        g_prev_pal_staged = pc.u_prev == 1u;
+        if (g_prev_pal_staged)
+        {
+            for (uint i = gl_LocalInvocationID.x; i < uint(MAX_JOINTS * 3); i += gl_WorkGroupSize.x)
+                s_prev_pal[i] = prev_skins[skin_id].matrices[i / 3u][i % 3u];
+        }
+#endif
     }
     barrier();
 #ifdef PRESKIN_COR

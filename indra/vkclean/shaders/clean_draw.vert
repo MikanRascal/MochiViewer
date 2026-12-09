@@ -428,26 +428,11 @@ struct VsPosInst {
 
 void main()
 {
-    {
-        // Exact lattice decode (power-of-two steps): every pipeline running this module
-        // (pre-pass / G-buffer twins) reconstructs bit-identical positions.
-        const QvHeader qh = QV_LOAD_HEADER(qv_words, uint(max(gl_BaseVertexARB, int(QV_HEADER_VERTS))));
-        position  = qh.pos_c + vec3(a_qpos.xyz) * qh.pos_s;
-        texcoord0.y = qh.uv_c.y + float(a_quv.y) * qh.uv_s.y;   // (all variants: scalar so terrain geomorph is identical in CLEAN_DEPTH_ONLY)
-#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK) || (defined(CLEAN_DEPTH_MOTION) && !defined(CLEAN_NO_PREV_NORMAL))
-        texcoord0.x = qh.uv_c.x + float(a_quv.x) * qh.uv_s.x;
-#endif
-    }
-    // Load only position-chain fields before gl_Position so tint / UV / material_id / bound_r and
-    // decoded normal / tangent do not stay live across spinPose / terrainMorph / rezfxDisplace.
+    // Load only the compact instance header first so collapsed vertices (terrain split, MBOIT world,
+    // avatar prepass, F8 backface/water/Z-only/dynamic filters) exit before qv_words + 48 B matrix loads.
     const VsPosInst inst = VsPosInst(vs_inst[gl_InstanceIndex].flags,
                                      vs_inst[gl_InstanceIndex].skin_id,
                                      vs_inst[gl_InstanceIndex].aux);
-    const vec4 m0 = vs_inst[gl_InstanceIndex].m0;
-    const vec4 m1 = vs_inst[gl_InstanceIndex].m1;
-    const vec4 m2 = vs_inst[gl_InstanceIndex].m2;
-    const mat4 inst_model = mat4(vec4(m0.x, m1.x, m2.x, 0.0), vec4(m0.y, m1.y, m2.y, 0.0),
-                                 vec4(m0.z, m1.z, m2.z, 0.0), vec4(m0.w, m1.w, m2.w, 1.0));
 
 #ifdef CLEAN_VS_SKIP_TERRAIN
     // G-BUFFER TERRAIN SPLIT (-DCLEAN_VS_SKIP_TERRAIN, RenderVKGbufTerrainSplit): the deferred
@@ -458,24 +443,6 @@ void main()
     {
         gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
         return;
-    }
-#endif
-#ifdef CLEAN_VS_TERRAIN_SIDE
-    // TERRAIN BAKE SPLIT (#811, -DCLEAN_VS_TERRAIN_SIDE=1 / 2; clean_terrain_bake.glsl): the
-    // G-buffer draws the main cull's terrain list twice. Side 1 (the live terrain FS, with the
-    // crossfade) drops the patches whose whole box lies past the bake's full-weight distance
-    // of a ready bake; side 2 (the slim bake-only FS) drops every other draw. Per instance
-    // (the same box distance the cull's terrain LOD uses), so the two sides partition the
-    // list exactly; collapsed as F8 below (nothing rasterizes).
-    {
-        const bool bakeFar = (inst.flags & 32u) != 0u
-            && terrBakeFar(inst.skin_id, terrainBoxDist(inst_model, instances[gl_InstanceIndex].aabb_min.xyz,
-                                                        instances[gl_InstanceIndex].aabb_max.xyz, ssr.terrain_lod.xyz));
-        if (bakeFar == (CLEAN_VS_TERRAIN_SIDE == 1))
-        {
-            gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
-            return;
-        }
     }
 #endif
 
@@ -530,6 +497,42 @@ void main()
         }
     }
 #endif
+
+    const vec4 m0 = vs_inst[gl_InstanceIndex].m0;
+    const vec4 m1 = vs_inst[gl_InstanceIndex].m1;
+    const vec4 m2 = vs_inst[gl_InstanceIndex].m2;
+    const mat4 inst_model = mat4(vec4(m0.x, m1.x, m2.x, 0.0), vec4(m0.y, m1.y, m2.y, 0.0),
+                                 vec4(m0.z, m1.z, m2.z, 0.0), vec4(m0.w, m1.w, m2.w, 1.0));
+
+#ifdef CLEAN_VS_TERRAIN_SIDE
+    // TERRAIN BAKE SPLIT (#811, -DCLEAN_VS_TERRAIN_SIDE=1 / 2; clean_terrain_bake.glsl): the
+    // G-buffer draws the main cull's terrain list twice. Side 1 (the live terrain FS, with the
+    // crossfade) drops the patches whose whole box lies past the bake's full-weight distance
+    // of a ready bake; side 2 (the slim bake-only FS) drops every other draw. Per instance
+    // (the same box distance the cull's terrain LOD uses), so the two sides partition the
+    // list exactly; collapsed as F8 below (nothing rasterizes).
+    {
+        const bool bakeFar = (inst.flags & 32u) != 0u
+            && terrBakeFar(inst.skin_id, terrainBoxDist(inst_model, instances[gl_InstanceIndex].aabb_min.xyz,
+                                                        instances[gl_InstanceIndex].aabb_max.xyz, ssr.terrain_lod.xyz));
+        if (bakeFar == (CLEAN_VS_TERRAIN_SIDE == 1))
+        {
+            gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+            return;
+        }
+    }
+#endif
+
+    {
+        // Exact lattice decode (power-of-two steps): every pipeline running this module
+        // (pre-pass / G-buffer twins) reconstructs bit-identical positions.
+        const QvHeader qh = QV_LOAD_HEADER(qv_words, uint(max(gl_BaseVertexARB, int(QV_HEADER_VERTS))));
+        position  = qh.pos_c + vec3(a_qpos.xyz) * qh.pos_s;
+        texcoord0.y = qh.uv_c.y + float(a_quv.y) * qh.uv_s.y;   // (all variants: scalar so terrain geomorph is identical in CLEAN_DEPTH_ONLY)
+#if !defined(CLEAN_DEPTH_ONLY) || defined(CLEAN_DEPTH_MASK) || (defined(CLEAN_DEPTH_MOTION) && !defined(CLEAN_NO_PREV_NORMAL))
+        texcoord0.x = qh.uv_c.x + float(a_quv.x) * qh.uv_s.x;
+#endif
+    }
 
     mat4 M = inst_model;
 #ifdef CLEAN_VSPROBE_NO_POSE

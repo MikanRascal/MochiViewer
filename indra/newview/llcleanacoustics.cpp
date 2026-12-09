@@ -2986,7 +2986,18 @@ void LLCleanAcoustics::fillRequest(LLVKWorldFrame& wf)
                 U32 nsf = 0;
                 for (U32 i = 0; i < kSrcFar; ++i)
                     if (farLive(t.far_s[i], now)) sf[nsf++] = i;
-                std::sort(sf, sf + nsf, [&](U32 a, U32 b) { return t.far_s[a].d > t.far_s[b].d; });
+                // Insertion sort for tiny kSrcFar (4) array avoids GCC 13/16 false-positive -Warray-bounds in std::sort.
+                for (U32 i = 1; i < nsf; ++i)
+                {
+                    const U32 v = sf[i];
+                    U32 j = i;
+                    while (j > 0 && t.far_s[v].d > t.far_s[sf[j - 1]].d)
+                    {
+                        sf[j] = sf[j - 1];
+                        --j;
+                    }
+                    sf[j] = v;
+                }
                 U32 joins = 0;
                 for (U32 i = 0; i < std::min<U32>(nlf, 2) && joins < kJoinsPerSource; ++i)
                 {

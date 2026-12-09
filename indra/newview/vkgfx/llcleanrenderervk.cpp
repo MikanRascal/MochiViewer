@@ -12872,9 +12872,8 @@ bool LLCleanRendererVK::ensureRiggedBuffers(uint32_t palette_count, uint32_t wor
     const bool shrink_work = allow_shrink && (uint64_t)mWorkCap * 4u > shrink_x4 * (uint64_t)work_count + 16384u;
     if (mWorkSSBO.buffer == VK_NULL_HANDLE || mWorkCap < work_count || shrink_work || force)
     {
-        // (+1/16: the demand creeps up a little every re-scan at a filling venue -- an exact
-        // fit re-created the lists several times a second)
-        uint64_t want = (uint64_t)work_count + std::max<uint64_t>(64u, shrink_work ? 0u : work_count / 16u);
+        // (+1/2 headroom on calm grows so filling crowds do not thrash mWorkSSBO / mProbeRigCmds)
+        uint64_t want = (uint64_t)work_count + std::max<uint64_t>(1024u, shrink_work ? 0u : work_count / 2u);
         const uint32_t wg = mCtx->limits().maxComputeWorkGroupCount[0];
         want = std::min({want, maxElems(sizeof(WorkItem)), maxElems(36u * sizeof(DrawCmd)),
                          (uint64_t)(wg ? wg : 65535u)});
@@ -41514,6 +41513,8 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
     // (RenderVKBlendHitLighting). The slots stay unused rather than renumbering 67 (the sea field) and 69 (the
     // avatar depth), which shaders, the K lists and the tolerance FS name by number: the layout skips them.
     constexpr uint32_t kDb0Slots = 75;
+    static_assert(kDb0Slots <= kVkCowMaxBindings,
+                  "draw set 0 bindings must fit the copy-on-write record (vkCowCopySet)");
     auto db0Retired = [](uint32_t b) { return (b>=31u && b<=34u) || b == 65u || b == 66u || b == 68u; };
     VkDescriptorSetLayoutBinding db0c[kDb0Slots]{};
     VkDescriptorBindingFlags db0fc[kDb0Slots] = {};
@@ -42653,7 +42654,7 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
                 avbp.colorFormat = VK_FORMAT_UNDEFINED;
                 avbp.glowFormat = VK_FORMAT_UNDEFINED;
                 avbp.fsrAttachment = false;
-                avbp.vert = vs; vkWorldStaticVI(avbp); cdv(avbp, &mAvPreBlendPipe[0], "mAvPreBlendPipe[0]");
+                avbp.vert = vs; vkWorldStaticVI(avbp); cdvWith(avbp, &mAvPreBlendPipe[0], "mAvPreBlendPipe[0]", dzmvsMain, drvsm, "+depthMaskNoRzVS");
                 avbp.vert = prvs; vkWorldRiggedVI(avbp); cdv(avbp, &mAvPreBlendPipe[1], "mAvPreBlendPipe[1]");
             }
             mAlphaDepthDescCl = preTemplate(bp);   // cluster LOD: the rigged alpha-blend depth twin
@@ -44278,9 +44279,11 @@ std::array<VkPipeline*, LLCleanRendererVK::kDepthVsSlots> LLCleanRendererVK::dep
             &mPreMoRigPipe[0], &mPreMoRigPipe[1], &mPreMoRigMaskPipe[0], &mPreMoRigMaskPipe[1],
             &mWeatherBlendPipe,    // (#1159)
             &mWeatherDepthPipe, &mWeatherMaskPipe,   // (the weather map's unbiased pair)
-            // (RenderVKBlendOpaqueGBuffer) the alpha lists' pre-pass blend flavours, slots 61-66
+            // (RenderVKBlendOpaqueGBuffer) the alpha lists' pre-pass blend flavours, slots 61-66;
+            // early avatar alpha depth prepass twins, slots 67-68
             &mPreNrmBlendPipe[0], &mPreNrmBlendPipe[1], &mPreMvBlendPipe[0], &mPreMvBlendPipe[1],
-            &mPreMoBlendPipe[0], &mPreMoBlendPipe[1]};
+            &mPreMoBlendPipe[0], &mPreMoBlendPipe[1],
+            &mAvPreBlendPipe[0], &mAvPreBlendPipe[1]};
 }
 
 // Install the depth-only pipeline set RenderVKDepthOnlyVS asks for (live): swap each member
@@ -49116,9 +49119,9 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
         // so each vertex's four joint loads no longer wait on its weight load through L1 / L2.
         // 0 = every item reads the palette buffer per vertex (A/B). (clean_preskin.comp u_stage_min)
         {
-            U32 stageMin = 256;
+            U32 stageMin = 128;
 #if defined(LL_HAS_CLEAN_PIPELINE)
-            static LLCachedControl<U32> s_pal_stage(gSavedSettings, "RenderVKPreskinSharedPalette", 256U);
+            static LLCachedControl<U32> s_pal_stage(gSavedSettings, "RenderVKPreskinSharedPalette", 128U);
             stageMin = s_pal_stage;
 #endif
             ppush[11] = stageMin;
@@ -50926,8 +50929,8 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                 const uint32_t rigPreViewIdx = pushMainView(cmd, mDrawLayout, rigPrePush);
                 vkCmdBindVertexBuffers(cmd,0,1,&mSkinVbo.buffer,&off);
                 drawBucket(preRig[0],  3);   // rigged opaque
+                drawBucket(preRig[1],  8);   // double-sided rigged opaque (before mask so Early-Z rejects occluded mask pixels)
                 drawBucket(preRigM[0], 4);   // rigged mask
-                drawBucket(preRig[1],  8);   // double-sided rigged opaque
                 drawBucket(preRigM[1], 9);   // double-sided rigged mask
                 if (mBlendGbufNow)
                 {   // the rigged alpha lists (+ the post-water list), under the rigged push; f8 = 4 collapses alpha < 0.99
@@ -51851,6 +51854,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
     bool mbEarlyMerged = false;
     bool mbParamsDone = false;
     bool mbMomDepthDone = false;
+    bool bsVolEarlyDone = false;
     // Conservative zero-lag CPU per-side rigged-alpha occupancy against mWater[15] (matches
     // clean_alpha_sort.comp / clean_cluster_alpha.comp water-plane split).
 #if defined(LL_HAS_CLEAN_PIPELINE)
@@ -52216,6 +52220,9 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     giTail = true;
                     mGiEarlyValue = mAsyncOutstanding;   // (this segment's compute timeline value)
                     gpuSubMark(cmd, "g_gi_fork");        // (opens the window: graphics work beside the chain)
+                }
+                if (depthRoHeld)
+                {
                     // Overlap depth-only avatar alpha prepass (mAvDepth) with async deferred lighting
                     // while mDepth is DEPTH_READ_ONLY_OPTIMAL and sceneHdr/mGlowTarget are in GENERAL.
                     if (avDepthCopied && !avDepthEarlyDone)
@@ -52312,6 +52319,34 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         vkCmdBindVertexBuffers(cmd, 0, 1, &mVbo.buffer, &off);
                         bindDrawSets(cmd, dsets);
                         pushMainView(cmd, mDrawLayout, drawPush);
+                    }
+                    // Advance particles and run volumetric fog + sky prefix + translucency volume inline
+                    // on graphics while async q_defer_light runs, instead of queueing q_volumetrics behind
+                    // lighting or stalling before beginPass1 / g_defer_base.
+                    if (partHold)
+                    {
+                        partHold = false;
+                        recordLateParticles();
+                    }
+                    releaseTlas(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+                    recordVolFogCompute(cmd, false);
+                    if (mCameraMediumReady)
+                        recordSkyPrefixEyes(cmd);
+                    if (mBsNow && mBlendGbufNow && !mSnapMatte && (!mGiNow || mDeferTail.giLag)
+                        && (!mVolFogNow || (mVolFogRecorded && mVolFogAsyncValue == 0)))
+                    {
+                        if (mGiNow && mDeferTail.giLag) giFwdCopy(cmd);
+                        bsBegin();
+                        {
+                            LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_bs_volume");
+                            bindDrawSets(cmd, dsets);
+                            pushMainView(cmd, mDrawLayout, drawPush);
+                            mBlendSplit->recordVolume(cmd, mBsRtSet);
+                        }
+                        gpuSubMark(cmd, "g_bs_volume");
+                        bindDrawSets(cmd, dsets);
+                        pushMainView(cmd, mDrawLayout, drawPush);
+                        bsVolEarlyDone = true;
                     }
                 }
             }
@@ -53341,13 +53376,16 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
     {
         if (!mBsNow) return;
         bsBegin();
+        if (!bsVolEarlyDone)
         {
-            LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_bs_volume");
-            bindDrawSets(cmd, dsets);
-            pushMainView(cmd, mDrawLayout, drawPush);
-            mBlendSplit->recordVolume(cmd, mBsRtSet);
+            {
+                LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_bs_volume");
+                bindDrawSets(cmd, dsets);
+                pushMainView(cmd, mDrawLayout, drawPush);
+                mBlendSplit->recordVolume(cmd, mBsRtSet);
+            }
+            gpuSubMark(cmd, "g_bs_volume");
         }
-        gpuSubMark(cmd, "g_bs_volume");
         if (mBsFrontNow)
         {
             recordBsFront();   // (B, when the BASE wait did not take it)

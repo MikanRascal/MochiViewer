@@ -925,7 +925,7 @@ bool LLCleanRendererVK::lightPrepPlan(uint32_t rw, uint32_t rh)
     lp.giLists = giSplit && mGiShadeSplitNow && giShadeSplitReady();
     lp.dsTiles = deferFeatFrame(rw, rh);
     // (#1039) the visibility queue's region headers (visQueueDecide ran: the regions and the buffer are this recording's)
-    return lp.sxc || lp.em || lp.occ || lp.split || lp.chg || lp.giLists || lp.dsTiles;
+    return lp.sxc || lp.em || lp.occ || lp.lvc || lp.split || lp.chg || lp.giLists || lp.dsTiles;
 }
 
 bool LLCleanRendererVK::pdnSplitBuffersReady() const
@@ -949,7 +949,7 @@ bool LLCleanRendererVK::pdnSplitPlanned() const
 void LLCleanRendererVK::lightPrepPlanShadow()
 {
     LightPrep& lp = mLightPrep;
-    lp.pdn = lp.merged = lp.sunSkip = lp.split = lp.sxc = lp.em = lp.occ = false;
+    lp.pdn = lp.merged = lp.sunSkip = lp.split = lp.sxc = lp.em = lp.occ = lp.lvc = false;
     if (!pdnSplitPlanned())
         return;
     lp.pdn = true;
@@ -967,6 +967,7 @@ void LLCleanRendererVK::lightPrepPlanShadow()
     lp.sxc = lp.merged && !lp.sunSkip;
     lp.em = mRsEmNow && mRsNow && mRsEmPipe && mRegir.buffer;
     lp.occ = mRsOccNow && mRsNow && mRegir.buffer;
+    lp.lvc = mLvcNow && mRsNow && mLvcPipe != VK_NULL_HANDLE && mRegir.buffer;
 }
 
 // The planned work not recorded yet, on cmd (once per frame). viewIdx / viewOff: the main view's draw-view entry
@@ -974,7 +975,7 @@ void LLCleanRendererVK::lightPrepPlanShadow()
 void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, uint32_t viewOff, bool onAsync, bool early)
 {
     LightPrep& lp = mLightPrep;
-    const bool shadow = lp.pdn && !lp.shadowDone && (lp.sxc || lp.em || lp.occ || lp.split);
+    const bool shadow = lp.pdn && !lp.shadowDone && (lp.sxc || lp.em || lp.occ || lp.lvc || lp.split);
     const bool chg = lp.chg && !lp.chgDone;
     const bool hdrs = early && !lp.headersDone && (lp.dsTiles || lp.giLists);
     if (!shadow && !chg && !hdrs) return;
@@ -982,6 +983,9 @@ void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, u
     lp.chgDone = lp.chgDone || chg;
     lp.headersDone = lp.headersDone || hdrs;
     const bool sxc = shadow && lp.sxc, em = shadow && lp.em, occ = shadow && lp.occ;
+    // Early light prep only runs LVC on async compute (queue-ordered behind q_rt_build's TLAS).
+    // If early prep runs inline on graphics before the RT build join, recordProjStoch runs the fallback.
+    const bool lvc = shadow && lp.lvc && (onAsync || !early);
     auto memBarrier = [cmd](VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da)
     {
         VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1066,7 +1070,7 @@ void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, u
     // (#1039) the visibility queue's region headers: counters 0, the walks' dispatches (0, 0, 1), the capacities --
     // the producers append to them, the walks dispatch indirect over them (llcleanvisqueuevk.cpp THE HEADERS IN THE
     // LIGHT PREP). The closing barrier below publishes the transfer writes.
-    if (em || occ || chg)
+    if (em || occ || lvc || chg)
     {
         // (pass 15's / the GI's layout and sets: set 2 is never read by these kernels -- the plain one)
         const VkDescriptorSet sets[5] = {mDsetDraw0, mDsetDraw1, mDsetDefer, mDsetDeferSplit, mRT->consumerSet()};
@@ -1243,6 +1247,13 @@ void LLCleanRendererVK::recordLightPrep(VkCommandBuffer cmd, uint32_t viewIdx, u
             }
             gpuSubMark(cmd, onAsync ? "c_rs_occ" : "g_rs_occ");   // (-> pass 15 / the lit kernels: the closing barrier)
         }
+    }
+    if (lvc)
+    {
+        // Reach-map maintenance reads lights, rt_instances, uTLAS, and mRegir (all final after q_rt_build).
+        // Running it in q_light_prep moves c_lvc off the q_defer_light_a critical path.
+        recordLvc(cmd, rp, onAsync);
+        lp.lvcDone = true;
     }
     if (chg)
     {
@@ -1458,8 +1469,9 @@ void LLCleanRendererVK::recordProjStoch(VkCommandBuffer cmd, const VKDeferPush& 
     const VkDescriptorSet sets[5] = {mDsetDraw0, mDsetDraw1, mDsetDefer, mDsetDeferSplit, rtSet};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mRtReflLayout, 0, 5, sets, 1, &viewOff);
     VK_PUSH_BUDGET_CHECK(rp);
-    // (LVC stage 3, RenderVKShadowReachMap) the reach maps' maintenance right before pass 15, on its queue and TLAS
-    if (mLvcNow && mRsNow && mLvcPipe != VK_NULL_HANDLE && mRegir.buffer) recordLvc(cmd, rp, onAsync);
+    // (LVC stage 3, RenderVKShadowReachMap) fallback when early light prep did not run reach-map maintenance
+    if (!mLightPrep.lvcDone && mLvcNow && mRsNow && mLvcPipe != VK_NULL_HANDLE && mRegir.buffer)
+        recordLvc(cmd, rp, onAsync);
     vkCmdPushConstants(cmd, mRtReflLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
     rtScratchPrepareShadow(cmd);
     // (#1031) SELECT (the candidates, the reservoirs, the sample list + its gate -> the descriptors + GEOM);

@@ -502,7 +502,7 @@ uint32_t vkDescTrackStaleCount();   // stale binds seen so far (each logged once
 // The renderer re-points some long-lived (not per-frame) descriptor sets to fresh copies
 // instead of waiting for the device before rewriting them in place (a set a pending command
 // buffer uses must not be updated). A copy takes only descriptors that were WRITTEN: writes /
-// copies into a tracked set record which array elements (0..31) of which bindings (0..63)
+// copies into a tracked set record which array elements (0..31) of which bindings (0..127)
 // hold a descriptor, so an undefined one is never copied. A write past that range makes the
 // set uncopyable (vkCowTracked false: the caller waits for the device instead) -- never a
 // partial copy that leaves a recycled spare's stale descriptors in place (#926). Register a set right after it is
@@ -514,6 +514,7 @@ uint32_t vkDescTrackStaleCount();   // stale binds seen so far (each logged once
 // allocated handle is untracked. Off: one relaxed load per update.
 void     vkCowTrack(VkDescriptorSet set, bool on);          // start (empty record) / stop tracking
 bool     vkCowTracked(VkDescriptorSet set);                 // tracked AND copyable
+constexpr uint32_t kVkCowMaxBindings = 128;                // bindings per set a copy can carry
 constexpr uint32_t kVkCowMaxArrayElems = 32;               // elements per binding a copy can carry
 bool     vkCowCopySet(VkDevice dev, VkDescriptorSet src, VkDescriptorSet dst);
 void     vkCowGuardBegin(const VkDescriptorSet* fresh, uint32_t n);   // `fresh` must outlive the window

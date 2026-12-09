@@ -141,12 +141,12 @@ namespace LLCleanRigSizing
     // target as is; otherwise the capacity is unchanged.
     inline uint64_t dynCapacityFor(uint64_t cap, uint64_t target, bool shrink)
     {
-        if (cap < target || shrink) return target + std::max<uint64_t>(4096u, shrink ? 0u : target / 16u);
+        if (cap < target || shrink) return target + std::max<uint64_t>(4096u, shrink ? 0u : target / 4u);
         return cap;
     }
     inline uint64_t cacheCapacityFor(uint64_t cap, uint64_t target, bool shrink)
     {
-        if (cap < target || shrink) return target ? target + 4096u : 0u;
+        if (cap < target || shrink) return target ? target + std::max<uint64_t>(4096u, shrink ? 0u : target / 4u) : 0u;
         return cap;
     }
 

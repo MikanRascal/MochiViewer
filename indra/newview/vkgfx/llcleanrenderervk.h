@@ -1280,7 +1280,7 @@ private:
         uint32_t                     freshFrame = ~0u;   // gFrameCount of the last re-point
         VkDescriptorSet              freshSet = VK_NULL_HANDLE;
     };
-    static constexpr uint32_t kCowSpares = 3;   // a re-point per frame for 3 frames before a retire returns
+    static constexpr uint32_t kCowSpares = 6;   // spare sets per slot so rapid crowd resizes never exhaust COW spares before retire
     std::vector<CowMember> mCow;
     bool     mCowBroken = false;       // a guard miss: wait-idle path for the session
     bool     mRigEnsureWaited = false; // ensureRiggedBuffers waited for the device (sets may be written in place)
@@ -7007,14 +7007,14 @@ private:
         bool planned = false;               // lightPrepPlan ran this frame (recordWorld resets it)
         bool pdn = false;                   // the shadow part is planned (recordProjStoch's gate held)
         bool merged = false, sunSkip = false, split = false;
-        bool em = false, occ = false, sxc = false;
+        bool em = false, occ = false, sxc = false, lvc = false;
         bool chg = false;                   // the GI change tags (mGiHdrChg on a split GI frame)
         // THE CHAIN'S LIST HEADERS, reset here (no transfer drains in the lighting chain): the feature split's tile
         // list (dsTiles), the GI shade split's HIT / MISS lists (giLists); pass 15's job list goes with the
         // shadow part (split). Only at the early point: a chain that finds them not done takes the path without
         // them (the uber kernel / SHADE).
         bool dsTiles = false, giLists = false;
-        bool shadowDone = false, chgDone = false, headersDone = false;   // recorded
+        bool shadowDone = false, lvcDone = false, chgDone = false, headersDone = false;   // recorded
         bool pdnHeaderDirty = false; // reflection writes after early prep can alias the future shadow job header
         VkBuffer giBuffer = VK_NULL_HANDLE; // the allocation whose GI headers this recording initialized
         uint32_t giWidth = 0, giHeight = 0, giViews = 0;
@@ -8203,7 +8203,7 @@ private:
     // swapped in: that slot keeps the full VS. Slot order: depthVsSlots().
     // The normal / motion / motion-only pre-pass pipes (slots 34..57) take the SLIM pre-pass VS
     // flavours (+normalVS / +normalMotionVS / +motionVS: -DCLEAN_DEPTH_NORMAL / _MOTION).
-    static constexpr int kDepthVsSlots = 67;   // (+ #1159 mWeatherBlendPipe, slot 58; + the weather map's unbiased depth / mask, 59 / 60;
+    static constexpr int kDepthVsSlots = 69;   // (+ #1159 mWeatherBlendPipe, slot 58; + the weather map's unbiased depth / mask, 59 / 60; + mAvPreBlendPipe[0..1], 67 / 68)
                                                //  + the alpha lists' pre-pass blend flavours, 61-66: RenderVKBlendOpaqueGBuffer)
     VkPipeline       mDepthVsAlt[kDepthVsSlots] = {};
     bool             mDepthVsLive[kDepthVsSlots] = {};   // true: the member holds the depth-only VS twin

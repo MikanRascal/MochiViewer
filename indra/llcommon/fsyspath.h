@@ -59,13 +59,13 @@ public:
     // default
     fsyspath() {}
     // construct from UTF-8 encoded string
-    fsyspath(const std::string& path): fsyspath(std::string_view(path)) {}
-    fsyspath(const char* path):        fsyspath(std::string_view(path)) {}
-    fsyspath(std::string_view path):
-        super(u8iter(path.begin(), u8ify()), u8iter(path.end(), u8ify()))
+    fsyspath(const std::string& p): fsyspath(std::string_view(p)) {}
+    fsyspath(const char* p):        fsyspath(std::string_view(p)) {}
+    fsyspath(std::string_view p):
+        super(u8iter(p.begin(), u8ify()), u8iter(p.end(), u8ify()))
     {}
     // construct from existing path
-    fsyspath(const super& path): super(path) {}
+    fsyspath(const super& p): super(p) {}
 
     fsyspath& operator=(const super& p)       { super::operator=(p); return *this; }
     fsyspath& operator=(const std::string& p) { return (*this) = std::string_view(p); }

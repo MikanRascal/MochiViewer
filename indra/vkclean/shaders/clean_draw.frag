@@ -194,9 +194,18 @@ layout(location = 15) in vec4 v_wx_rest;
 #define BS_READ_FRONT
 #endif
 #include "clean_bs_common.glsl"
+#ifdef CLEAN_BLEND_SPLIT
+bool g_bs_front = false;
+vec3 g_bs_dbg_vol = vec3(0.0);   // (BSD_VOLUME: the white-diffuse volume colour)
+vec3 g_bs_tc = vec3(0.0);        // cached volume grid coord shared between bsVolumeLight and bsTailApply
+bool g_bs_tc_ok = false;
+#endif
 #ifdef CLEAN_BS_FRONT
 #include "clean_gbuffer.glsl"   // (gbOctEncode)
 #endif
+#endif
+#if defined(CLEAN_BLEND_TOL) || defined(CLEAN_BLEND_SPLIT) || defined(CLEAN_BS_FRONT)
+layout(location = 18) flat in uint v_akdraw;   // the draw's place in its list (VS gl_DrawID)
 #endif
 
 // ---- DEPTH PRE-PASS variant (-DCLEAN_EARLY_Z; the main view's G-buffer FS) ----
@@ -493,6 +502,26 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         const vec3 stored = (m.flags & 65536u) != 0u ? texel.rgb : srgbEncode(texel.rgb);
         hud = vec4(stored * m.base_color_factor.rgb * v_tint.rgb, base.a);
         return false;
+    }
+#endif
+
+#ifdef CLEAN_BLEND_SPLIT
+    // Stage D front-layer short-circuit: stage C already lit this pixel into uBsLit, so skip
+    // normal/ORM/specular/emissive fetches and TBN math (only decode legacy albedo when glowing).
+    if ((bs.flags.y & BSF_FRONT) != 0u && (g_draw_push.pad0 & BS_NOFRONT_PUSH) == 0u)
+    {
+        const uvec2 own = bsKey(v_akdraw, uint(gl_PrimitiveID), gl_FrontFacing, g_draw_push.pad0);
+        if (bsKeyMatch(texelFetch(uBsKey, ivec2(gl_FragCoord.xy), 0).xy, own))
+        {
+            g_bs_front = true;
+            if ((m.flags & 64u) == 0u && ((m.flags >> 8u) & 0xFFu) != 0u)
+            {
+                const vec3 tint = m.base_color_factor.rgb * v_tint.rgb;
+                s.albedo = all(equal(tint, vec3(1.0))) ? clamp(texel.rgb, 0.0, 1.0)
+                         : atmosSrgbToLinear(srgbEncode(texel.rgb) * tint);
+            }
+            return true;
+        }
     }
 #endif
 
@@ -874,7 +903,6 @@ layout(set = 0, binding = 40) uniform sampler2DArray uBlendSceneDepth;
 // faces' hardware test already ran against the same target (their own pass-2 scope), so for them this
 // changes nothing. World faces keep the main depth.
 layout(set = 0, binding = 69) uniform sampler2DArray uAvatarSceneDepth;
-layout(location = 18) flat in uint v_akdraw;   // the draw's place in its list (VS gl_DrawID)
 #ifdef CLEAN_BLEND_TOL_FN
 // #1147 COVER CULL (clean_alpha_k.glsl; LIT_ALPHA and LIT_RIG_ALPHA, the main view's pass 2): a
 // fragment the layers composited after it cover to below AK_EPS at every pixel it would write
@@ -1513,13 +1541,13 @@ void bsFrontMain(Material m)
 // with the surface's own N.L and specular lobe, the environment as the SH radiance along R (a blurry L1 stand-in for
 // the probes / SSR / RT reflections: deep layers have no sharp reflections), emissive; then the cell's tail (main).
 // No ray query, light loop, probe walk, GI read or froxel walk here.
-bool g_bs_front = false;
-vec3 g_bs_dbg_vol = vec3(0.0);   // (BSD_VOLUME: the white-diffuse volume colour)
 vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
 {
     if (s.model == SURF_FULLBRIGHT) return vec4(s.albedo * atmosHdrScale(), alpha);
     float vz;
     const vec3 tc = bsGridCoord(P, vz);
+    g_bs_tc = tc;
+    g_bs_tc_ok = true;
     vec4 cr, cg, cb;
     vec3 sun;
     bsVolumeRead(tc, cr, cg, cb, sun);   // (premultiplied cells: the confidence-weighted mean)
@@ -1576,7 +1604,6 @@ vec4 bsShade(Material m, SurfaceLit s, float alpha)
     // (no weatherSurface and no rez effect paint here: the wet / snow surface is ~60k SPIR-V words, the paint ~23k
     //  -- the deep layers stay dry and unpainted (the rez fade and the de-rez cut still apply); the front layer's
     //  surface took both in stage B)
-    surfaceSpecAA(s);   // (the deep layers' sun lobe; before the per-pixel front-layer branch: uniform control flow)
 #ifdef CLEAN_MB_SHADE
     // (MBOIT: this fragment's transmittance in front of it from the moments; one shade pass -- the volume costs
     //  the same at every depth, so no tiers. Fn = mbNearFraction(zn) is hoisted per pixel in P_CUTOFF -> uMbNearFn.
@@ -1608,26 +1635,22 @@ vec4 bsShade(Material m, SurfaceLit s, float alpha)
         g_mb_k = 1.0;
     }
 #endif
-    if ((bs.flags.y & BSF_FRONT) != 0u && (g_draw_push.pad0 & BS_NOFRONT_PUSH) == 0u)
+    if (g_bs_front)
     {
-        const uvec2 own = bsKey(v_akdraw, uint(gl_PrimitiveID), gl_FrontFacing, g_draw_push.pad0);
-        const ivec2 px = ivec2(gl_FragCoord.xy);
-        if (bsKeyMatch(texelFetch(uBsKey, px, 0).xy, own))
-        {
-            // (stage C, the deferred uber kernel: rgb the lit colour without the tail -- main applies the volume's, as for
-            //  every other layer -- a the legacy glare coverage, which lifts the layer's own alpha as lightSurface would)
-            g_bs_front = true;
-            const vec4 c = texelFetch(uBsLit, px, 0);
-            return vec4(c.rgb, max(alpha, c.a));
-        }
+        // (stage C, the deferred uber kernel: rgb the lit colour without the tail -- main applies the volume's, as for
+        //  every other layer -- a the legacy glare coverage, which lifts the layer's own alpha as lightSurface would)
+        const vec4 c = texelFetch(uBsLit, ivec2(gl_FragCoord.xy), 0);
+        return vec4(c.rgb, max(alpha, c.a));
     }
+    surfaceSpecAA(s);   // (the deep layers' sun lobe)
     return bsVolumeLight(s, v_world_pos, alpha);
 }
 // The cell's tail (clean_bs_common.glsl cells 4 / 5).
 vec3 bsTailApply(vec3 c, vec3 P)
 {
-    float vz;
-    const vec3 tc = bsGridCoord(P, vz);
+    vec3 tc;
+    if (g_bs_tc_ok) tc = g_bs_tc;
+    else { float vz; tc = bsGridCoord(P, vz); }
     return c * textureLod(uBsPostS, tc, 0.0).rgb + textureLod(uBsPostO, tc, 0.0).rgb;
 }
 #endif
@@ -1724,6 +1747,12 @@ vec4 shade(Material m)
 void main()
 {
 #if defined(CLEAN_MB_MOMENTS) || defined(CLEAN_MB_SHADE)
+    // Register-only early discards before fetching uBlendSceneDepth in mbDepthKeep().
+    if ((v_flags & (2048u | 8u)) != 0u) discard;
+    if ((v_flags & 65536u) != 0u && !(ssr.ao_params2.z > 0.5)) discard;
+    if (!gl_FrontFacing && (v_flags & 256u) == 0u
+        && ((v_flags & (REZFX_DYING | 1u)) != REZFX_DYING || rezfxSlotOf(v_flags) == 0u || v_rez_box.w < 0.5))
+        discard;
     // MBOIT: the same tolerance rule in both passes (mbDepthKeep), then pass 1 writes its moments.
     if (!mbDepthKeep()) discard;
     const bool blendSaved = false;
@@ -1967,7 +1996,11 @@ void main()
 #endif
         outColor = vec4(c * (a * T * k), a * T * k);
         outGlow  = vec4(min(outGlow.rgb, vec3(4096.0)) * (clamp(outGlow.a, 0.0, 1.0) * T * k), k);
+#ifdef CLEAN_BLEND_SPLIT
+        outReact = vec4(a);   // g_mb_k == 1.0 in single-pass split MBOIT: 1 - (1 - a)^1 == a
+#else
         outReact = vec4(1.0 - pow(1.0 - a, k));   // (the revealage: dst *= (1 - a)^k, the two passes' product 1 - a)
+#endif
     }
 #endif
 

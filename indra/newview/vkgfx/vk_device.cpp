@@ -1505,9 +1505,10 @@ namespace
 // weather binding cache (mWeatherBoundViews) never rewrote them (Beta 4/5 DEVICE_LOSTs with a
 // rigged re-size 1-3 frames before the loss; #926: a read inside a freed 1024 x 516 RG32F
 // image = the Beta 4 shelter atlas).
+constexpr uint32_t kCowMaxBindings = kVkCowMaxBindings;
 constexpr uint32_t kCowMaxElems = kVkCowMaxArrayElems;
 static_assert(kCowMaxElems <= 32, "CowMask::el is 32 bits per binding");
-struct CowMask { uint32_t el[64] = {}; bool over = false; };
+struct CowMask { uint32_t el[kCowMaxBindings] = {}; bool over = false; };
 std::atomic<uint32_t>                  sCowTracked{0};   // tracked sets (0: one relaxed load per update)
 std::mutex                             sCowM;
 std::unordered_map<uint64_t, CowMask>  sCowMask;
@@ -1522,7 +1523,7 @@ void cowMark(CowMask& m, uint32_t binding, uint32_t first, uint32_t count)
 {
     // (a count running past the binding would continue into the next ones: none of the
     // tracked sets is written that way -- every write names its binding)
-    if (binding >= 64u || first + count > kCowMaxElems) { m.over = true; return; }
+    if (binding >= kCowMaxBindings || first + count > kCowMaxElems) { m.over = true; return; }
     for (uint32_t e = first; e < first + count; ++e) m.el[binding] |= 1u << e;
 }
 
@@ -1590,7 +1591,7 @@ bool vkCowCopySet(VkDevice dev, VkDescriptorSet src, VkDescriptorSet dst)
         const CowMask m = it->second;
         sCowMask[(uint64_t)(uintptr_t)dst] = m;   // the copy holds exactly what the source held
         sCowTracked.store((uint32_t)sCowMask.size(), std::memory_order_relaxed);
-        for (uint32_t b = 0; b < 64u; ++b)
+        for (uint32_t b = 0; b < kCowMaxBindings; ++b)
             for (uint32_t e = 0; e < kCowMaxElems; ++e)
                 if (m.el[b] & (1u << e))
                 {
