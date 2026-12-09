@@ -1,19 +1,28 @@
 # Mochi Viewer Changelog
 
-## Unreleased (exp/rt-arch-perf)
+## v1.7.3 (2026-12-10)
 
-### Experimental RT & Rendering Architecture
-- **DLSS Ray Reconstruction denoiser/ray-budget trim and frame-cadence `#632` avatar skinning (`llcleangivk.cpp`, `llcleanprojstochvk.cpp`, `llvoavatar.cpp`, `settings.xml`):**
-  - Clamped internal GI spatial a-trous passes to `1` (`mGiAtrous = 1`) under active DLSS Ray Reconstruction (`dlssRrFrame()`) and elevated upscaled desktop DLSS RR GI tracing to 2x checkerboard (`everyLog >= 1`, keeping native DLAA `Photo Ultra` full-rate).
-  - Capped local RT shadow samples at `mPdnK <= 2` and disabled adaptive pass splitting (`mPdnAdapt = 0`) on upscaled DLSS RR radiance frames; enabled `RenderVKDenoiseCombined = 1` by default and lowered `RenderVKRTReflectionsRayBudget` from `0.25` to `0.15`.
-  - Aligned hero avatar animation thresholds (`RenderVKAvatarAnimScreenMinM = 4.5`, `RenderVKAvatarAnimFullPx = 380.0`, `NearM = 16.0`, `FarM = 36.0`) and added a UUID-phase-staggered frame-cadence floor (`2/3/4` frames) in `LLVOAvatar::vkRateSkipAnim()` so mid-range and far avatars continue entering the `#632` pelvis-local skin cache and RT BLAS `held_skip` at 30-50 FPS.
+### Rendering & RT Performance
 - **64-bit Visibility Buffer + Compute Material Shading (`clean_visbuf.frag`, `clean_vis_shade.comp`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_occl2.comp`, `regen_world_spv.py`, `llcleanrenderervk.h/.cpp`, `settings.xml`):**
   - Added `RenderVKVisBuf` (live A/B, default on) for deferred mono frames: pass 1a writes `{stream|front|idx, primId}` into `R32G32_UINT` `mVisBuf` in a single pass per static and rigged bucket (eliminating `f8=5/6` static double-draw and rigged prepass normal-map overdraw).
   - Populated `mOccl2Cand[firstInstance]` in `clean_occl2.comp` `SPLIT` phase 2 so two-phase occlusion P1 and P2 draws resolve through stream `0`.
   - Replaced `g_gbuf_static`, `g_gbuf_rigged`, `c_static_motion`, and `g_term_tri` with slim `g_gbuf_terrain` plus 8x8 compute `c_vis_shade` using exact analytic perspective-correct barycentrics and UV gradients (`textureGrad`), shared-memory silhouette-safe 2x2 SpecAA, fused motion vectors reusing normal-map `tn` for `receiverPreviousShadingNormal`, `mNoTemporal`, and fused Hanika `mTermTri`.
-- **UV-space Hashed Alpha for Avatar Hair (`clean_vs_inst.glsl`, `clean_vs_inst.comp`, `clean_blend_depth_rule.glsl`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_visbuf.frag`, `clean_prepass_motion.frag`, `clean_prepass_normal.frag`, `clean_draw.frag`, `llcleanrenderervk.cpp`, `settings.xml`):**
-  - Added `RenderVKAvatarHashedAlpha` (live A/B, default off) and `VSI_AV_STOCHASTIC` (`0x10000000`) to route non-glass, non-glow, non-glare avatar alpha-blend meshes (hair, eyelashes, lace) through Wyman & McGuire 2017 scale-adaptive UV-space hashed alpha in the visibility buffer / G-buffer on TAA/DLSS frames, collapsing those instances out of `g_av_alpha_depth` and pass-2 sorted / MBOIT blending while preserving smooth PBR glass/corneas, glowing halos, and shiny legacy glass on pass 2.
   - Optimized `clean_vis_shade.comp` to skip `prev_vs_inst` / `prevM` loads on static non-movers (`VSI_DYNAMIC == 0`), defer `prevM3`/`prevCof` into `if (attached && needPrevNrm)`, and skip tangent decode/inversion when a material has no normal or bump map.
+  - Measured on RTX 4080 Laptop (`1280x705 -> 1920x1057` DLSS RR + 2x FG, 24k-27.7k instances, 7-8 avatars): G-buffer + TermTri + motion dropped from `1.99 ms` to `0.35 ms` (`5.7x` faster, `c_vis_shade = 0.29 ms`), `pass1` dropped from `11.51 ms` to `8.96 ms` (`-2.55 ms`), `q_async_busy` dropped from `11.09 ms` to `9.79 ms` (`-1.30 ms`), total GPU dropped from `20.60 ms` to `18.53 ms` (`-2.07 ms`), and wall frame time dropped from `24.25 ms` (`41.2` / `82.5` FPS) to `20.93 ms` (`47.8` / `95.6` FPS, `+15.9%`).
+- **DLSS Ray Reconstruction denoiser/ray-budget trim and frame-cadence `#632` avatar skinning (`llcleangivk.cpp`, `llcleanprojstochvk.cpp`, `llvoavatar.cpp`, `settings.xml`):**
+  - Clamped internal GI spatial a-trous passes to `1` (`mGiAtrous = 1`) under active DLSS Ray Reconstruction (`dlssRrFrame()`) and elevated upscaled desktop DLSS RR GI tracing to 2x checkerboard (`everyLog >= 1`, keeping native DLAA `Photo Ultra` full-rate).
+  - Capped local RT shadow samples at `mPdnK <= 2` and disabled adaptive pass splitting (`mPdnAdapt = 0`) on upscaled DLSS RR radiance frames; enabled `RenderVKDenoiseCombined = 1` by default and lowered `RenderVKRTReflectionsRayBudget` from `0.25` to `0.15`.
+  - Aligned hero avatar animation thresholds (`RenderVKAvatarAnimScreenMinM = 4.5`, `RenderVKAvatarAnimFullPx = 380.0`, `NearM = 16.0`, `FarM = 36.0`), added a UUID-phase-staggered frame-cadence floor (`2/3/4` frames) in `LLVOAvatar::vkRateSkipAnim()` so mid-range and far avatars continue entering the `#632` pelvis-local skin cache and RT BLAS `held_skip` at 30-50 FPS, and guarded first-eval (`mVKAnimBucket == -1`) and active `mAppearanceAnimating` frames from being skipped.
+- **Optional UV-space Hashed Alpha for Avatar Hair (`clean_vs_inst.glsl`, `clean_vs_inst.comp`, `clean_blend_depth_rule.glsl`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_visbuf.frag`, `clean_prepass_motion.frag`, `clean_prepass_normal.frag`, `clean_draw.frag`, `llcleanrenderervk.cpp`, `settings.xml`):**
+  - Added `RenderVKAvatarHashedAlpha` (live A/B, default off) and `VSI_AV_STOCHASTIC` (`0x10000000`) to route non-glass, non-glow, non-glare avatar alpha-blend meshes through Wyman & McGuire 2017 scale-adaptive UV-space hashed alpha in the visibility buffer / G-buffer on TAA/DLSS frames.
+
+### Packaging & Release CI
+- **Windows NSIS Installer (`scripts/make_installer.ps1`, `scripts/winbuild.ps1`, `scripts/wincross/make_installer.sh`, `indra/newview/installers/windows/slipstream_installer.nsi`, `.github/workflows/release.yml`):**
+  - Added per-user NSIS 3 installer packaging (`Mochi_<ver>_win64_Setup.exe`, no admin prompt, installs to `%LOCALAPPDATA%\Programs\Mochi`, Start Menu + optional Desktop shortcut + optional `secondlife://` handler, tracked uninstaller preserving `%APPDATA%\MochiViewer` unless selected).
+  - Updated `release.yml` to build and publish both `*_win64_Setup.exe` and portable `*_win64.zip` alongside `*_linux_x86_64.tar.xz` and `SHA256SUMS.txt`.
+- **Linux CI reliability (`.github/workflows/release.yml`, `.github/workflows/ci.yml`):**
+  - Freed unused runner SDKs on `ubuntu-24.04`, enabled `DEBUG_LEVEL=1` (`-g1`, ~4x smaller objects/debug info), added `ccache` caching, and capped `CMAKE_BUILD_PARALLEL_LEVEL=3` to prevent runner RAM/disk exhaustion during full Linux release builds.
+  - Added `avatar-alpha-depth`, `blend-glow-layers`, and `spec-aa` to CI source regression checks.
 
 ## v1.7.2 (2026-12-09)
 
