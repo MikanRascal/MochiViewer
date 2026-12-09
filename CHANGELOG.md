@@ -1,6 +1,6 @@
 # Mochi Viewer Changelog
 
-## Unreleased
+## v1.7.2 (2026-12-09)
 
 ### Performance Optimizations
 - **GPU critical-path overlap, descriptor-set COW resize fix, and shader fast paths (`vk_common.h`, `vk_device.cpp`, `llcleanrenderervk.h/.cpp`, `llcleanrigsizing.h`, `llcleanprojstochvk.cpp`, `clean_preskin.comp`, `clean_deferred_light.comp`, `clean_draw.vert`, `clean_draw.frag`, `settings.xml`):**
