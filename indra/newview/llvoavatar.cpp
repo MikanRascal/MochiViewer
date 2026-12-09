@@ -5607,7 +5607,7 @@ bool LLVOAvatar::vkSkipAnimEval()
     // near / large-on-screen avatars (the ladder's full rung) animate every frame, the
     // mid band runs the ladder's rate, and the fixed reduced rate applies only below
     // RenderVKReducedAvatarAnimMaxPx on-screen height. (Shadows and LOD stay reduced.)
-    if (mVKReduced && !mNeedsAnimUpdate && mGpuAnimMode != 1)
+    if (mVKReduced && !mNeedsAnimUpdate && !mAppearanceAnimating && mGpuAnimMode != 1)
     {
         static LLCachedControl<U32> s_fps(gSavedSettings, "RenderVKReducedAvatarAnimFPS", 5);
         static LLCachedControl<F32> s_max_px(gSavedSettings, "RenderVKReducedAvatarAnimMaxPx", 80.f);
@@ -5635,7 +5635,7 @@ bool LLVOAvatar::vkSkipAnimEval()
         LLVKHitch::count("avReducedAnimEval");
         return false;
     }
-    if (!s_on || isSelf() || isUIAvatar() || mNeedsAnimUpdate)
+    if (!s_on || isSelf() || isUIAvatar() || mNeedsAnimUpdate || mAppearanceAnimating)
     {
         return false;
     }
@@ -5705,19 +5705,23 @@ bool LLVOAvatar::vkSkipAnimEval()
 // alone, and an update frame's the real pose delta.
 bool LLVOAvatar::vkRateSkipAnim(U32 fps)
 {
-    // Frame-cadence floor staggered by avatar UUID phase so mid/far avatars keep entering
-    // the #632 held-frame skin cache and RT BLAS held_skip even when frame rate dips to 30-50 FPS.
-    const U32 min_period = (fps <= 15u) ? 4u : (fps <= 20u) ? 3u : (fps <= 30u) ? 2u : 1u;
-    if (min_period > 1u && ((gFrameCount + (U32)mID.mData[0]) % min_period) != 0u)
-    {
-        return true;
-    }
     const F64 period = 1.0 / (F64)fps;
     const F64 phase = ((F64)mID.mData[0] + (F64)mID.mData[1] / 256.0) / 256.0 * period;
     const S64 bucket = (S64)floor((gFrameTimeSeconds + phase) / period);
-    if (bucket == mVKAnimBucket)
+    // Never skip the first evaluation after load, un-hide, or tier change (mVKAnimBucket == -1).
+    if (mVKAnimBucket != -1)
     {
-        return true;
+        // Frame-cadence floor staggered by avatar UUID phase so mid/far avatars keep entering
+        // the #632 held-frame skin cache and RT BLAS held_skip even when frame rate dips to 30-50 FPS.
+        const U32 min_period = (fps <= 15u) ? 4u : (fps <= 20u) ? 3u : (fps <= 30u) ? 2u : 1u;
+        if (min_period > 1u && ((gFrameCount + (U32)mID.mData[0]) % min_period) != 0u)
+        {
+            return true;
+        }
+        if (bucket == mVKAnimBucket)
+        {
+            return true;
+        }
     }
     mVKAnimBucket = bucket;
     return false;
