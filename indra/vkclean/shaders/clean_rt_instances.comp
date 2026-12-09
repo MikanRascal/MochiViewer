@@ -1313,7 +1313,15 @@ void poseMotion(uint slot, uint lid)
             poseRel(Pc, jointWorld(avatar_joints[slot].world[j]), rc, tc);
             poseRel(Pp, jointWorld(pose_snap[slot].world[j]), rp, tp);
             const float dt = length(tc - tp);
-            const float dr = max(max(length(rc[0] - rp[0]), length(rc[1] - rp[1])), length(rc[2] - rp[2]));
+            // Scale rotational lever by SL skeleton joint class (avatar_skeleton.xml):
+            // eyes/eyelids/face micro-joints (10..26, 31..57) use 0.1x (0.05 m lever),
+            // Bento ears (27..30) use 0.3x (0.15 m lever), Bento fingers (62..76, 81..95)
+            // use 0.15x (0.075 m lever); core body/limbs/wings/tail/CVs/attachments keep 1.0x.
+            float rScale = 1.0;
+            if ((j >= 10u && j <= 26u) || (j >= 31u && j <= 57u)) rScale = 0.1;
+            else if (j >= 27u && j <= 30u) rScale = 0.3;
+            else if ((j >= 62u && j <= 76u) || (j >= 81u && j <= 95u)) rScale = 0.15;
+            const float dr = max(max(length(rc[0] - rp[0]), length(rc[1] - rp[1])), length(rc[2] - rp[2])) * rScale;
             // (a non-finite row -- a slot never written, a bad joint -- can never be skipped)
             mt = max(mt, (dt == dt && dt < 1e30) ? dt : 1e30);
             mr = max(mr, (dr == dr && dr < 1e30) ? dr : 1e30);

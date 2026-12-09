@@ -198,16 +198,22 @@ bool LLCleanDlssRRVK::ensureResources(const Want& w)
     const bool rr = w.kind == LLVKNeuralRecon::F_RR;
     VkDeviceContext::SoftAllocScope soft(mCtx);   // #697: a refusal = RR off for now, never a crash
     // SAMPLED: the network reads them as sampled images; STORAGE: our passes write them;
-    // TRANSFER_SRC: frame generation (#1517) takes depth / motion as its inputs (copyable, as before).
+    // TRANSFER_SRC: keep only on depth / motion / color / placeholders (FG and copy sources).
+    // Omit TRANSFER_SRC on RR guide / overlay / responsivity targets so hardware compression stays on.
     const VkImageUsageFlags use = kInputUsage;
+    const VkImageUsageFlags guideUse = kInputUsage & ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     bool ok = true;
     std::vector<VkImage> fresh;
-    auto mk = [&](GpuImage& im, uint32_t iw, uint32_t ih, VkFormat fmt, const char* name)
+    auto mkU = [&](GpuImage& im, uint32_t iw, uint32_t ih, VkFormat fmt, VkImageUsageFlags u, const char* name)
     {
-        im = mCtx->createImage2D(std::max(iw, 1u), std::max(ih, 1u), fmt, use, VK_IMAGE_ASPECT_COLOR_BIT);
+        im = mCtx->createImage2D(std::max(iw, 1u), std::max(ih, 1u), fmt, u, VK_IMAGE_ASPECT_COLOR_BIT);
         if (!im.image) { ok = false; return; }
         mCtx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)im.image, name);
         fresh.push_back(im.image);
+    };
+    auto mk = [&](GpuImage& im, uint32_t iw, uint32_t ih, VkFormat fmt, const char* name)
+    {
+        mkU(im, iw, ih, fmt, use, name);
     };
     mk(mInMotion,    w.rw, w.rh, VK_FORMAT_R16G16_SFLOAT,       "rrMotion");
     mk(mInDepth,     w.rw, w.rh, VK_FORMAT_R32_SFLOAT,          "rrDepth");
@@ -216,15 +222,15 @@ bool LLCleanDlssRRVK::ensureResources(const Want& w)
     mk(mInStub,      1, 1,       VK_FORMAT_R8_UNORM,            "rrInputsStub");
     mk(mInExposure,  1, 1,       VK_FORMAT_R32_SFLOAT,          "rrExposure");
     mk(mColor,       w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, rr ? "rrColorPreExposed" : "srColor");
-    mk(mResp,        w.rw, w.rh, VK_FORMAT_R16_SFLOAT,          rr ? "rrResponsivity" : "srBiasCurrentColor");
+    mkU(mResp,       w.rw, w.rh, VK_FORMAT_R16_SFLOAT,          guideUse, rr ? "rrResponsivity" : "srBiasCurrentColor");
     if (rr)
     {
         // (the guides, the overlay and the RT placeholders: Ray Reconstruction only)
-        mk(mGuideDiff,   w.rw, w.rh, VK_FORMAT_R8G8B8A8_UNORM,      "rrGuideDiffuseAlbedo");
-        mk(mGuideSpec,   w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, "rrGuideSpecularAlbedo");
-        mk(mGuideNormal, w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, "rrGuideNormalRoughness");
-        mk(mGuideHit,    w.rw, w.rh, VK_FORMAT_R16_SFLOAT,          "rrGuideSpecHitDistance");
-        mk(mTransp,      w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, "rrTransparencyOverlay");
+        mkU(mGuideDiff,   w.rw, w.rh, VK_FORMAT_R8G8B8A8_UNORM,      guideUse, "rrGuideDiffuseAlbedo");
+        mkU(mGuideSpec,   w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, guideUse, "rrGuideSpecularAlbedo");
+        mkU(mGuideNormal, w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, guideUse, "rrGuideNormalRoughness");
+        mkU(mGuideHit,    w.rw, w.rh, VK_FORMAT_R16_SFLOAT,          guideUse, "rrGuideSpecHitDistance");
+        mkU(mTransp,      w.rw, w.rh, VK_FORMAT_R16G16B16A16_SFLOAT, guideUse, "rrTransparencyOverlay");
         mk(mRtTracePh,   1, 1,       VK_FORMAT_R16G16B16A16_SFLOAT, "rrRtTracePlaceholder");
         mk(mGiMotPh,     1, 1,       VK_FORMAT_R32G32B32A32_UINT,   "rrGiMotPlaceholder");
     }

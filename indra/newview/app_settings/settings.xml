@@ -11296,18 +11296,18 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>24.0</real>
+    <real>12.0</real>
   </map>
   <key>RenderVKRigRefitFullPx</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan RT (B8, crowd perf): with RenderVKRigRefitGate 2, an avatar's rig copy + rigged BLAS refit runs every frame while its bounds are at least this tall on screen (px), every 2nd frame below it, every 3rd below half, every 4th below a quarter (capped by RenderVKRigRefitMaxPeriod; staggered per group). Your own avatar and the protected set (RenderVKRiggedProtect*) always refit. Throttled avatars' RT shadows lag by up to N-1 frames. 0 = distance rule only (RenderVKRigRefitFarMeters).</string>
+    <string>Vulkan RT (B8, crowd perf): with RenderVKRigRefitGate 2, an avatar's rig copy + rigged BLAS refit runs every frame while its bounds are at least this tall on screen (px), every 2nd frame below it, every 3rd below half, every 4th below a quarter (capped by RenderVKRigRefitMaxPeriod; staggered per group). Your own avatar and the RT hero set always refit. Throttled avatars' RT shadows lag by up to N-1 frames. 0 = distance rule only (RenderVKRigRefitFarMeters).</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>200.0</real>
+    <real>360.0</real>
   </map>
   <key>RenderVKRigRefitMaxPeriod</key>
   <map>
@@ -15399,18 +15399,18 @@ newui:upload</string></map>
     <string>Live A/B: use the existing reflection hit shadow-ray budget without replacement for small light sets; above the budget, shadow the strongest light exactly and sample the remaining lights. Bypasses the approximate light grid for reflection hits, increasing light evaluation work but never the shadow-ray budget. GI is unchanged.</string>
     <key>Persist</key><integer>0</integer>
     <key>Type</key><string>Boolean</string>
-    <key>Value</key><boolean>1</boolean>
+    <key>Value</key><boolean>0</boolean>
   </map>
   <key>RenderVKRTReflectionsHitShadowRays</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan (RenderVKRTReflections 1): the shadow rays a ray-traced reflection hit casts toward its local lights (1 .. 4). Every light lighting the hit -- point lights and projectors alike -- is a candidate; the rays are spread among them in proportion to their light there, and each picked light counts for its share of the total (opaque casters only: alpha-blended beams and glow cards are not tested). So a reflection carries only light that reaches the hit -- a dark room's glossy tiles stay dark with the next room's lamp on behind the wall -- at a fixed cost per hit however many lights there are, with noise the reflection filters smooth out. The picks are stratified per pixel over the frames (and a hit's rays split the lights' share between them), so consecutive frames cover the lights evenly. Higher = less noise, slower; 4 is the default (1 against 4 cost little FPS on an RTX 5090 at DLAA / native and on an RTX 3060 with a large mirror). The VKGpu timer log's "RT reflections" line shows what the hits paid ("hit shading: ..."). Live</string>
+    <string>Vulkan (RenderVKRTReflections 1): the shadow rays a ray-traced reflection hit casts toward its local lights (1 .. 4). Every light lighting the hit -- point lights and projectors alike -- is a candidate; the rays are spread among them in proportion to their light there, and each picked light counts for its share of the total (opaque casters only: alpha-blended beams and glow cards are not tested). So a reflection carries only light that reaches the hit -- a dark room's glossy tiles stay dark with the next room's lamp on behind the wall -- at a fixed cost per hit however many lights there are, with noise the reflection filters smooth out. The picks are stratified per pixel over the frames (and a hit's rays split the lights' share between them), so consecutive frames cover the lights evenly. Higher = less noise, slower; 2 is the default (mirrors keep 4). The VKGpu timer log's "RT reflections" line shows what the hits paid ("hit shading: ..."). Live</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
-    <integer>4</integer>
+    <integer>2</integer>
   </map>
   <key>RenderVKRTReflectionsHWCull</key>
   <map>
@@ -23018,13 +23018,13 @@ newui:upload</string></map>
   <key>RenderVKProjStochasticAdaptiveSamples</key>
   <map>
     <key>Comment</key>
-    <string>RenderVKProjStochasticAdaptive's picks (shadow rays) per flagged texel per extra pass, 1-16; 0 = RenderVKProjStochasticSamples, default 12 (with RenderVKProjStochasticAdaptive 1). The cheapest extra rays: ONE extra pass with many picks (RenderVKProjStochasticAdaptive 1, this 12) instead of several passes of 4 -- each pass pays its own SELECT / SHADE and barriers. A texel whose lights all fit this budget (an exact list: fewer lights than K) splits the spare rays over its lights (2026-11-16): K rays, floor(K / lights) per light plus one more for the first K mod lights, each its own sample of the light, shaded with each light's mean visibility -- with 4 lights, 12 gives 3 rays per light in one pass (matching Adaptive 3 with 4 picks in three); a hard light keeps one ray. The VKShadow adaptive line counts these multi-ray lists. Above 4 the split shadow core sizes its descriptors and visibility slots for this K (see RenderVKProjStochasticSamples' VRAM) and runs the high-K SELECT. No effect while RenderVKProjStochasticAdaptive is 0. Saved (Graphics preferences: Rays per adaptive pass).</string>
+    <string>RenderVKProjStochasticAdaptive's picks (shadow rays) per flagged texel per extra pass, 1-16; 0 = RenderVKProjStochasticSamples, default 8 (with RenderVKProjStochasticAdaptive 1). The cheapest extra rays: ONE extra pass with many picks (RenderVKProjStochasticAdaptive 1, this 8) instead of several passes of 4 -- each pass pays its own SELECT / SHADE and barriers. A texel whose lights all fit this budget (an exact list: fewer lights than K) splits the spare rays over its lights (2026-11-16): K rays, floor(K / lights) per light plus one more for the first K mod lights, each its own sample of the light, shaded with each light's mean visibility. The VKShadow adaptive line counts these multi-ray lists. Above 4 the split shadow core sizes its descriptors and visibility slots for this K (see RenderVKProjStochasticSamples' VRAM) and runs the high-K SELECT. No effect while RenderVKProjStochasticAdaptive is 0. Saved (Graphics preferences: Rays per adaptive pass).</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
-    <integer>12</integer>
+    <integer>8</integer>
   </map>
   <key>RenderVKProjStochasticAdaptiveRule</key>
   <map>

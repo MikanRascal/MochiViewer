@@ -744,7 +744,10 @@ private:
     uint32_t  mRigRefitSkippedMoving = 0;   // #632: of those, held poses whose root moved (avatar-local BLAS)
     // classifyNoSelf: per avatar slot, 1 = no-self-shadow (throttle allowed), the gFrameCount of
     // its last change (minimum dwell), and this frame's count.
+    // mRtHero: compact per-frame RT hero set (self + up to 3 closest near/large avatars) so broad
+    // raster mesh protection (mRigProtect) does not pin 8+ crowd avatars to period-1 RT BLAS refits.
     uint8_t   mNoSelf[kAvatarSlotCap] = {};
+    uint8_t   mRtHero[kAvatarSlotCap] = {};
     uint32_t  mNoSelfChanged[kAvatarSlotCap] = {};
     uint32_t  mNoSelfCount = 0;
     static constexpr uint32_t kCompBindings = 29;   // clean_rt_instances.comp storage buffers (22: cluster RT override, #748; 23: cluster-switched rigged groups; 24: per-geometry vertex counts, #874; 25 / 26: #1007 pose snapshot / pose motion readback; 27 / 28: #1032 materials / alpha-less texture slots; 29: the mover buffer)

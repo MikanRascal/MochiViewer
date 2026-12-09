@@ -5189,7 +5189,22 @@ void LLCleanRendererVK::recordReadyTexStages(VkCommandBuffer cmd, uint32_t slot)
             ticket.candidate = mCtx->createImage2D(ticket.width, ticket.height, candidateFormat,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT, ticket.levels, texAltFormat(candidateFormat));
-                if (!ticket.candidate.image) { ++mTexStageInterval.refuseAllocation; texOomNote(ticket.key); continue; }
+                if (!ticket.candidate.image)
+                {
+                    if (ticket.gpuOp == TexStageTicket::GpuOp::Compact)
+                    {
+                        // TexCompactScope returns null when no fuller destination block exists in that pool;
+                        // this is a pool placement refusal, not an OOM. Stop evacuating this block without
+                        // quarantining the texture or tripping vkLowMemNote.
+                        for (TexEvac& ev : mCompactEvac)
+                            if (ev.block == ticket.gpuCompactBlock) { ev.failed = ev.noroom = true; break; }
+                        ticket = TexStageTicket{};
+                        continue;
+                    }
+                    ++mTexStageInterval.refuseAllocation;
+                    texOomNote(ticket.key);
+                    continue;
+                }
                 if (ticket.candidate.view)
                 {
                     mCtx->destroyView(ticket.candidate.view);
@@ -16101,7 +16116,8 @@ void LLCleanRendererVK::texCompactPressure(double now, bool pressured, bool new_
     const bool kick = mCompactKick;
     mCompactKick = false;
     if (!(pressured || approaching || new_fail || kick) || now < mCompactCoolUntil) return;
-    if (mCompactReclaim < kCompactPreStepMin) return;   // (measured by texCompactHoldLadder this check)
+    const uint64_t minReclaim = (pressured || new_fail || kick) ? kCompactPreStepMin : (64ull << 20);
+    if (mCompactReclaim < minReclaim) return;   // (measured by texCompactHoldLadder this check)
     const VkDeviceContext::MemStats ms = mCtx->memStats();
     mCompactAggr = true;
     mCompactDrain = false;
@@ -16473,7 +16489,14 @@ void LLCleanRendererVK::setLights(const LLVKWorldFrame& wf)
             }
             const auto it = std::lower_bound(mGiRef.begin(), mGiRef.end(), L.key,
                                              [](const GiRefLight& a, uint64_t k) { return a.key < k; });
-            if (it == mGiRef.end() || it->key != L.key || i >= 256u) { cur.push_back(e); continue; }   // (new: not changed)
+            if (it == mGiRef.end() || it->key != L.key || i >= 256u)
+            {
+                if (proj || e.pr[3] >= 0.25f) cur.push_back(e);
+                continue;
+            }
+            // Skip tiny worn/decorative point lights (< 0.25 m radius) in GI change tracking so
+            // sub-cm avatar breathing does not force per-frame GI hot-list resets and re-shade sweeps.
+            if (!proj && std::max(e.pr[3], it->pr[3]) < 0.25f) continue;
             float d2 = 0.f, a2 = 0.f;
             for (int a = 0; a < 3; ++a)
             {
@@ -16481,7 +16504,8 @@ void LLCleanRendererVK::setLights(const LLVKWorldFrame& wf)
                 a2 += (e.pa[a] - it->pa[a]) * (e.pa[a] - it->pa[a]);
             }
             // (the axis: a unit vector -- its chord ~ the turn in radians; the spot moves turn x range)
-            const float thr = std::max(eps, rel * std::max(e.pr[3], 0.f));
+            const float giEps = std::max(eps, 0.02f);
+            const float thr = std::max(giEps, rel * std::max(e.pr[3], 0.f));
             const bool moved = d2 > thr * thr || a2 > std::max(eps, rel) * std::max(eps, rel);
             const float cm = std::max({std::fabs(e.cf[0]), std::fabs(e.cf[1]), std::fabs(e.cf[2]),
                                        std::fabs(it->cf[0]), std::fabs(it->cf[1]), std::fabs(it->cf[2]), 1e-6f});
@@ -24200,10 +24224,10 @@ void LLCleanRendererVK::budgetTick(bool new_fail)
     const uint32_t mode_before = mBudget.mode();
     const int moved = mBudget.update(in, [this](uint32_t r) { return budgetRungUseful(r); },
                                      [this](uint32_t r) { return budgetRungReadd(r); });
-    // (#1428: the pre-step also starts ahead of the ladder, once usage is past the texCalm line
-    //  (VRAM LINES), below the soft line -- the slack is compacted before any content rung is considered)
+    // (#1428: start the pressure pre-step only once usage passes the grow line, avoiding 20s compaction
+    //  storms when several GB of OS VRAM budget remain free)
     texCompactPressure(now, mBudget.mode() != 0u, new_fail,
-                       mBudget.budget() && in.usage > mBudget.lines().texCalm);   // #614 pre-step start / time limit
+                       mBudget.budget() && in.usage > mBudget.lines().grow);   // #614 pre-step start / time limit
     texRoomUpdate();
     // #1424: an engaged avatar RT band applies when it becomes useful (far avatars arrived),
     // which moves no rung: apply the caps without a ladder line.
@@ -32201,24 +32225,32 @@ bool LLCleanRendererVK::dlssAutoTrack()
     const bool dlaa = dlssModeSelected(&dq) && dq == 0u;   // (Quality 0 = DLAA: render extent = output extent)
     const bool reflRaw = mRtReflNow && raw(kRrRawRefl, mRenderW, mRenderH);
     const bool reflOwn = reflRaw && dlaa && (bool)s_nativeReflOwn;
-    // (the key: the mask + whether the DLAA rule held the reflections back -- a flip of the setting adopts at once)
-    const uint32_t key = c | (reflOwn ? 0x80000000u : 0u);
-    if (reflRaw && !reflOwn)
-        why = (c & kRrRawReflDense) ? "RT reflections routed raw (dense)" : "RT reflections routed raw";
-    else if (mGiNow && mGiDn && raw(kRrRawGi, mGiDn->width(), mGiDn->height()))
-        why = "GI routed raw";
-    else if (mPdnNow && mPdn && mSunRtNow && raw(kRrRawMergedSun, mPdn->width(), mPdn->height()))
-        why = "the merged RT sun routed raw";
-    else if (mPdnNow && mPdn && !mPdnRadiance && mProjRecords > 0u && raw(kRrRawProj, mPdn->width(), mPdn->height()))
-        why = "the stochastic projectors routed raw";
-    else if (mPdnNow && mProjMode == 2u)
-        why = "stochastic local-light shadows run (ReSTIR DI)";
+    // Step Auto RR down to Super Resolution when VRAM headroom is tight (< 768 MB or ladder active)
+    // so NGX DLSS-D's extra working set does not trigger WDDM paging stalls on 8-12 GB GPUs.
+    const bool vramTight = mBudget.mode() != 0u
+        || (mTexVramBudget > 0.0 && mTexVramBudget - mTexVramUsage < (double)(768ull << 20));
+    // (the key: the mask + whether the DLAA or VRAM guard held RR back -- a flip adopts at once)
+    const uint32_t key = c | (reflOwn ? 0x80000000u : 0u) | (vramTight ? 0x40000000u : 0u);
+    if (!vramTight)
+    {
+        if (reflRaw && !reflOwn)
+            why = (c & kRrRawReflDense) ? "RT reflections routed raw (dense)" : "RT reflections routed raw";
+        else if (mGiNow && mGiDn && raw(kRrRawGi, mGiDn->width(), mGiDn->height()))
+            why = "GI routed raw";
+        else if (mPdnNow && mPdn && mSunRtNow && raw(kRrRawMergedSun, mPdn->width(), mPdn->height()))
+            why = "the merged RT sun routed raw";
+        else if (mPdnNow && mPdn && !mPdnRadiance && mProjRecords > 0u && raw(kRrRawProj, mPdn->width(), mPdn->height()))
+            why = "the stochastic projectors routed raw";
+        else if (mPdnNow && mProjMode == 2u)
+            why = "stochastic local-light shadows run (ReSTIR DI)";
+    }
     const bool want = why != nullptr;
     const double now = LLFrameTimer::getElapsedSeconds();
     // (the first decision, an unchanged answer or a ROUTING / SETTING change -- the mask moved: adopted at once)
-    const char* srWhy = reflOwn ? "no RT signal routed raw but the RT reflections, which our denoiser takes at DLAA "
-                                  "(RenderVKDlssAutoNativeReflOwn); no stochastic local-light shadows"
-                                : "no RT signal routed raw, no stochastic local-light shadows";
+    const char* srWhy = vramTight ? "VRAM headroom below 768 MB (keeping Super Resolution to avoid paging stalls)"
+                                  : reflOwn ? "no RT signal routed raw but the RT reflections, which our denoiser takes at DLAA "
+                                              "(RenderVKDlssAutoNativeReflOwn); no stochastic local-light shadows"
+                                            : "no RT signal routed raw, no stochastic local-light shadows";
     if (!mDlssAutoInit || want == mDlssAutoRr || key != mDlssAutoCand)
     {
         if (!mDlssAutoInit || want != mDlssAutoRr)
@@ -32692,7 +32724,10 @@ bool LLCleanRendererVK::rrTry(VkCommandBuffer cmd, uint32_t width, uint32_t heig
         f.policy[15] = (U32)s_fullPolicy;
 #endif
         // Failed evaluations publish no pass sample; input/output barriers remain outside.
-        ok = gpuPass(cmd, rr ? "p_dlssrr" : "p_dlsssr", [&] { return mRr[v]->record(cmd, f, err); });
+        {
+            VK_HITCH_SCOPE("vk_dlssEval");
+            ok = gpuPass(cmd, rr ? "p_dlssrr" : "p_dlsssr", [&] { return mRr[v]->record(cmd, f, err); });
+        }
     }
     if (!ok)
     {
@@ -46577,7 +46612,10 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
             static LLCachedControl<U32> s_reflDense(gSavedSettings, "RenderVKDlssReflDense", 2U);
             // (Desktop only: a stereo frame keeps the sparse lattice -- the VR 120 Hz budget; 3 = also in stereo.)
             const U32 dense = s_reflDense;
-            if ((!stereoActive() || dense >= 3u) && (dense >= 2u || (dense == 1u && rw >= width && rh >= height)))
+            const bool denseVramOk = mBudget.mode() == 0u
+                && !(mTexVramBudget > 0.0 && mTexVramBudget - mTexVramUsage < (double)(1024ull << 20));
+            if (denseVramOk && (!stereoActive() || dense >= 3u)
+                && (dense >= 2u || (dense == 1u && rw >= width && rh >= height)))
                 m |= kRrRawRefl | kRrRawReflDense;
             mRrCandMask = m;
         }
@@ -50062,6 +50100,7 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
     bool gbufDone = false, lightDone = false;
     auto recordGbufferScope = [&](bool vrsAttach)
     {
+        VK_HITCH_SCOPE("vk_gbufPass");
         // (static cut perf pass) The scope usually follows asyncJoin -- a new graphics command
         // buffer waiting on the async mask / SSAO segment -- so without this mark the first
         // G-buffer mark (g_gbuf_static) carried that wait (it tracked q_mask_ao, not the legacy
@@ -52162,7 +52201,10 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         cc = nc;
                     };
                 mDeferFrontHook = frontJoin ? &frontJoin : nullptr;
-                recordDeferLight(lc, "c_defer_light", asyncLayoutsGfx);
+                {
+                    VK_HITCH_SCOPE("vk_deferPass");
+                    recordDeferLight(lc, "c_defer_light", asyncLayoutsGfx);
+                }
                 mDeferFrontHook = nullptr;
                 mGiEarlyArm = false;
                 asyncEndCompute(lc, "q_defer_light");
@@ -62098,8 +62140,8 @@ void LLCleanRendererVK::rtReflSettings()
     static LLCachedControl<F32>  s_budget(gSavedSettings, "RenderVKRTReflectionsRayBudget", 0.25f);
     static LLCachedControl<U32>  s_scale(gSavedSettings, "RenderVKRTReflectionsScale", 1);
     static LLCachedControl<bool> s_blend(gSavedSettings, "RenderVKRTReflectionsBlend", true);
-    static LLCachedControl<bool> s_exactLights(gSavedSettings, "RenderVKRTReflectionsExactLights", true);
-    static LLCachedControl<U32>  s_hitsh(gSavedSettings, "RenderVKRTReflectionsHitShadowRays", 4);
+    static LLCachedControl<bool> s_exactLights(gSavedSettings, "RenderVKRTReflectionsExactLights", false);
+    static LLCachedControl<U32>  s_hitsh(gSavedSettings, "RenderVKRTReflectionsHitShadowRays", 2);
     static LLCachedControl<bool> s_hwcull(gSavedSettings, "RenderVKRTReflectionsHWCull", true);
     static LLCachedControl<U32>  s_masktest(gSavedSettings, "RenderVKRTReflectionsMaskTest", 0);
     static LLCachedControl<bool> s_hitoccdbg(gSavedSettings, "RenderVKRTReflectionsHitOccDebug", false);

@@ -184,7 +184,7 @@ constexpr size_t kSlotBytes = 32;
 constexpr uint32_t kSentinel = 0xFFFFFFFFu;
 constexpr uint32_t kSkinMetaWords = 1892u;       // LLCleanSkinStore::SkinMeta / 4
 constexpr uint32_t kAvVisSlots = kAvatarSlotCap;   // (= LLCleanRendererVK::kAvVisSlots)
-constexpr uint32_t kRigRebuildFrames = 90;
+constexpr uint32_t kRigRebuildFrames = 300;
 // rig_pos row (clean_rt_instances.comp rigCopy, clean_rt_common.glsl RT_RIGPOS_WORDS):
 // fp32 xyz -- the rig BLAS's vertex stream -- + the skinned vertex's packed normal word
 // (the RT shadow-terminator lift's shading normals, clean_shadow_rt.glsl).
@@ -217,6 +217,8 @@ constexpr uint32_t kRigAllocRetry = 30;
 constexpr uint32_t kRigAllocRetryMax = 600;
 constexpr uint32_t kEvictAge = 8;
 constexpr VkDeviceSize kChunkBytes = 64ull << 20;
+constexpr VkDeviceSize kRigChunkBytes = 32ull << 20;
+constexpr VkDeviceSize kRigDedicatedMin = 16ull << 20;
 // SMOOTH TERRAIN (#211). Level switch distances: MUST match clean_terrain_lod.glsl
 // terrainLevel (LLCleanTerrainSmooth::kLevelDist). Morph bands per vertex class
 // (terrainMorph: 0.125 m, 0.25 m, 0.5 m vertices).
@@ -649,9 +651,10 @@ bool LLCleanRTVK::arenaAlloc(VkDeviceSize size, Alloc& out, bool rig)
         out = Alloc{ci, off, size, guard};
         return true;
     }
-    const bool dedicated = size > kChunkBytes / 2;
+    const VkDeviceSize chunkBytes = rig ? kRigChunkBytes : kChunkBytes;
+    const bool dedicated = size > (rig ? kRigDedicatedMin : kChunkBytes / 2);
     Chunk c;
-    c.size = dedicated ? size : kChunkBytes;
+    c.size = dedicated ? size : chunkBytes;
     c.dedicated = dedicated;
     c.rig = rig;
     // Micromaps (#194) share the arena with the BLAS they belong to.
@@ -901,7 +904,7 @@ void LLCleanRTVK::destroyRetired(Retire& r)
 
 void LLCleanRTVK::shrinkIfOversized(GpuBuffer& b, VkDeviceSize need, uint32_t& over_frames)
 {
-    if (b.buffer && b.size > (16ull << 20) && b.size > std::max<VkDeviceSize>(need, 1) * 4)
+    if (b.buffer && b.size > (16ull << 20) && b.size > std::max<VkDeviceSize>(need, 1) * 2)
     {
         if (++over_frames >= 300) { retireBuf(b); over_frames = 0; }
     }
@@ -917,7 +920,8 @@ bool LLCleanRTVK::ensureBuf(GpuBuffer& b, VkDeviceSize need, VkBufferUsageFlags 
     // Host buffers: HOST_CACHED is a preference (createBuffer falls back) -- the used-slot
     // readback is scanned by the CPU every frame and uncached reads stall.
     // (scratch: +1/8 -- a 1 GB build frame left 1.5 GB of scratch; the window rule shrinks it)
-    b = mCtx->createBuffer(need + (&b == &mScratch ? need / 8 : need / 2), usage,
+    const VkDeviceSize extra = (&b == &mScratch) ? need / 8 : (&b == &mRigPos) ? need / 4 : need / 2;
+    b = mCtx->createBuffer(need + extra, usage,
                            host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                    | ((usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0))
                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, addr);
@@ -1774,14 +1778,52 @@ void LLCleanRTVK::classifyNoSelf()
     bool cadence = true;
 #if defined(LL_HAS_CLEAN_PIPELINE)
     static LLCachedControl<U32> s_rig_gate(gSavedSettings, "RenderVKRigRefitGate", 2);
-    static LLCachedControl<F32> s_rig_far(gSavedSettings, "RenderVKRigRefitFarMeters", 24.f);
-    static LLCachedControl<F32> s_rig_full_px(gSavedSettings, "RenderVKRigRefitFullPx", 200.f);
+    static LLCachedControl<F32> s_rig_far(gSavedSettings, "RenderVKRigRefitFarMeters", 12.f);
+    static LLCachedControl<F32> s_rig_full_px(gSavedSettings, "RenderVKRigRefitFullPx", 360.f);
     static LLCachedControl<U32> s_rig_max_period(gSavedSettings, "RenderVKRigRefitMaxPeriod", 4);
     static LLCachedControl<bool> s_rig_cadence(gSavedSettings, "RenderVKRigRefitCadence", true);
     rig_gate = s_rig_gate; far_m = s_rig_far; full_px = s_rig_full_px;
     max_period = std::clamp<U32>(s_rig_max_period, 1u, kRigForceRefit);
     cadence = s_rig_cadence;
 #endif
+    // Decouple RT refit hero protection from broad raster mesh protection (R.mRigProtect):
+    // pin own avatar plus at most 3 closest visible avatars within 4 m or >= 500 px tall.
+    std::memset(mRtHero, 0, sizeof(mRtHero));
+    {
+        struct HeroCand { uint32_t slot; float dist; float px; };
+        HeroCand top[3];
+        uint32_t topN = 0;
+        for (uint32_t a = 0; a < kAvVisSlots; ++a)
+        {
+            if (R.mRigSelfSlot[a]) { mRtHero[a] = 1u; continue; }
+            if (R.mAvVis[a] == 0u) continue;
+            float d = 0.f;
+            std::memcpy(&d, &R.mAvVis[LLCleanRendererVK::kAvDemBase + 2 * a], 4);
+            const float px = R.mRigAvPx[a];
+            const bool nearHero = std::isfinite(d) && d <= 4.0f;
+            const bool bigHero = std::isfinite(px) && px >= 500.f;
+            if (!nearHero && !bigHero) continue;
+            const float sortD = std::isfinite(d) ? d : 1e9f;
+            HeroCand cand{a, sortD, std::isfinite(px) ? px : 0.f};
+            auto better = [](const HeroCand& x, const HeroCand& y)
+            {
+                return x.dist < y.dist - 0.05f || (std::fabs(x.dist - y.dist) <= 0.05f && x.px > y.px);
+            };
+            if (topN < 3u)
+            {
+                top[topN++] = cand;
+                for (uint32_t k = topN - 1u; k > 0u && better(top[k], top[k - 1u]); --k)
+                    std::swap(top[k], top[k - 1u]);
+            }
+            else if (better(cand, top[2]))
+            {
+                top[2] = cand;
+                for (uint32_t k = 2u; k > 0u && better(top[k], top[k - 1u]); --k)
+                    std::swap(top[k], top[k - 1u]);
+            }
+        }
+        for (uint32_t k = 0; k < topN; ++k) mRtHero[top[k].slot] = 1u;
+    }
     // (#1007 RenderVKRigRefitCadence off: nobody is throttled, so nobody loses self-shadowing.
     // The very-far band -- RenderVKRigRefitVeryFarMeters, period 4 -- lies past FarMeters,
     // so the FarMeters rule below already tags every avatar it throttles.)
@@ -1789,7 +1831,7 @@ void LLCleanRTVK::classifyNoSelf()
     const uint32_t frame = (uint32_t)gFrameCount;
     for (uint32_t a = 0; a < kAvVisSlots; ++a)
     {
-        const bool eligible = on && !R.mRigSelfSlot[a] && !R.mRigProtect[a];
+        const bool eligible = on && !R.mRigSelfSlot[a] && !mRtHero[a];
         bool want = false, keep = false;
         if (eligible)
         {
@@ -1944,7 +1986,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
     bool tlas_refit = true;
     uint32_t tlas_rebuild_n = 8, rig_gate = 2;
     bool rig_force_rebuild = false, no_compact = false;   // #973 A/Bs
-    float rig_far = 24.f, rig_full_px = 0.f;
+    float rig_far = 12.f, rig_full_px = 360.f;
     uint32_t rig_max_period = 4;
     // #1007: cadence on/off (A/B), the very-far band (period 4), the pose skip's threshold
     // (m at <= kPoseRefMeters; 0 = off) and its staleness cap (frames).
@@ -1955,8 +1997,8 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
     static LLCachedControl<bool> s_tlas_refit(gSavedSettings, "RenderVKTLASRefit", true);
     static LLCachedControl<U32> s_tlas_n(gSavedSettings, "RenderVKTLASRebuildFrames", 8);
     static LLCachedControl<U32> s_rig_gate(gSavedSettings, "RenderVKRigRefitGate", 2);
-    static LLCachedControl<F32> s_rig_far(gSavedSettings, "RenderVKRigRefitFarMeters", 24.f);
-    static LLCachedControl<F32> s_rig_full_px(gSavedSettings, "RenderVKRigRefitFullPx", 200.f);
+    static LLCachedControl<F32> s_rig_far(gSavedSettings, "RenderVKRigRefitFarMeters", 12.f);
+    static LLCachedControl<F32> s_rig_full_px(gSavedSettings, "RenderVKRigRefitFullPx", 360.f);
     static LLCachedControl<U32> s_rig_max_period(gSavedSettings, "RenderVKRigRefitMaxPeriod", 4);
     tlas_refit = s_tlas_refit; tlas_rebuild_n = std::max<U32>(s_tlas_n, 1u);
     rig_gate = s_rig_gate; rig_far = s_rig_far;
@@ -3268,7 +3310,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
                 // shadows follow them every frame.
                 // NO-SELF-SHADOW (classifyNoSelf): only an avatar tagged this frame may lag -- its
                 // stale BLAS then never shadows its own surface (rtSelfCandidate).
-                if (rig_gate >= 2 && rig_cadence && !changed && !R.mRigSelfSlot[av] && !R.mRigProtect[av]
+                if (rig_gate >= 2 && rig_cadence && !changed && !R.mRigSelfSlot[av] && !mRtHero[av]
                     && (R.mAvVis[av] & LLCleanRendererVK::kAvVisRtNoSelf))
                 {
                     // DISTANCE BANDS (#1007): every 2nd frame past RenderVKRigRefitFarMeters,
@@ -3738,14 +3780,14 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
                 // the legacy path traced its last refit. Its cut changing still rebuilds it (the keep
                 // also needs the signature). Was: every moving switched avatar rebuilt every frame.
                 // (only an avatar classifyNoSelf tagged this frame: it never self-shadows in RT)
-                if (cl_budget && !still && rig_gate >= 2 && !R.mRigSelfSlot[a] && !R.mRigProtect[a]
+                if (cl_budget && !still && rig_gate >= 2 && !R.mRigSelfSlot[a] && !mRtHero[a]
                     && (R.mAvVis[a] & LLCleanRendererVK::kAvVisRtNoSelf))
                 {
                     ++cl_budget_seen;
                     if (cl_budget_left > 0) { --cl_budget_left; cl_budget_next = (a + 1u) % cl_slots; }
                     else { still = true; ++cl_throttled; }
                 }
-                else if (!cl_budget && !still && rig_gate >= 2 && !R.mRigSelfSlot[a] && !R.mRigProtect[a]
+                else if (!cl_budget && !still && rig_gate >= 2 && !R.mRigSelfSlot[a] && !mRtHero[a]
                     && (R.mAvVis[a] & LLCleanRendererVK::kAvVisRtNoSelf))
                 {
                     uint32_t period = 1;
@@ -3870,10 +3912,38 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         }
     }
     // Scratch plan: bump-allocated, aligned in DEVICE ADDRESS space.
+    // Split large rigged refit/build batches into two scratch-reusing waves to cut mScratch peak ~50%.
     const VkDeviceSize salign = std::max<VkDeviceSize>(mCtx->asScratchAlignment(), 16);
     VkDeviceSize scratch_need = 0;
     for (const StaticBuild& b : sbuilds) scratch_need += alignUp(b.scratch, salign);
-    for (const RigBuild& b : rbuilds)    scratch_need += alignUp(b.scratch, salign);
+    VkDeviceSize rig_scratch_total = 0;
+    uint32_t rig_valid_builds = 0;
+    for (const RigBuild& b : rbuilds)
+    {
+        if (!b.as) continue;
+        rig_scratch_total += alignUp(b.scratch, salign);
+        ++rig_valid_builds;
+    }
+    size_t rig_wave_split = rbuilds.size();
+    VkDeviceSize rig_scratch_need = rig_scratch_total;
+    if (rig_valid_builds >= 4u && rig_scratch_total > (32ull << 20))
+    {
+        VkDeviceSize w0 = 0;
+        VkDeviceSize best_peak = rig_scratch_total;
+        for (size_t i = 0; i < rbuilds.size(); ++i)
+        {
+            if (rbuilds[i].as) w0 += alignUp(rbuilds[i].scratch, salign);
+            const VkDeviceSize w1 = rig_scratch_total - w0;
+            const VkDeviceSize peak = std::max(w0, w1);
+            if (w0 > 0 && w1 > 0 && peak < best_peak)
+            {
+                best_peak = peak;
+                rig_wave_split = i + 1u;
+            }
+        }
+        rig_scratch_need = best_peak;
+    }
+    scratch_need += rig_scratch_need;
     for (const TerrBuild& b : mTerrBuilds) scratch_need += alignUp(b.scratch, salign);
     scratch_need += alignUp(mTlasScratch, salign) + salign;
     scratch_need += alignUp(dummy_scratch, salign);
@@ -4265,29 +4335,59 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         static std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> s_rranges;
         std::vector<VkAccelerationStructureBuildGeometryInfoKHR>& infos = s_rinfos;
         std::vector<const VkAccelerationStructureBuildRangeInfoKHR*>& ranges = s_rranges;
-        infos.clear(); ranges.clear();
-        infos.reserve(rbuilds.size()); ranges.reserve(rbuilds.size());
-        for (RigBuild& b : rbuilds)
+        auto fillRigWave = [&](size_t b0, size_t b1)
         {
-            if (!b.as) continue;
-            VkAccelerationStructureBuildGeometryInfoKHR gi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-            gi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-            gi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-            gi.mode = b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-            gi.srcAccelerationStructure = b.update ? b.as : VK_NULL_HANDLE;
-            gi.dstAccelerationStructure = b.as;
-            gi.geometryCount = b.n; gi.pGeometries = &mRigGeoms[b.e0];
-            gi.scratchData.deviceAddress = takeScratch(b.scratch);
-            infos.push_back(gi);
-            ranges.push_back(&mRigRanges[b.e0]);   // one range per geometry, contiguous
-            if (b.update) ++mRefits; else ++mRigBuilds;
-        }
+            infos.clear(); ranges.clear();
+            infos.reserve(b1 - b0); ranges.reserve(b1 - b0);
+            for (size_t i = b0; i < b1; ++i)
+            {
+                RigBuild& b = rbuilds[i];
+                if (!b.as) continue;
+                VkAccelerationStructureBuildGeometryInfoKHR gi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+                gi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                gi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+                gi.mode = b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+                gi.srcAccelerationStructure = b.update ? b.as : VK_NULL_HANDLE;
+                gi.dstAccelerationStructure = b.as;
+                gi.geometryCount = b.n; gi.pGeometries = &mRigGeoms[b.e0];
+                gi.scratchData.deviceAddress = takeScratch(b.scratch);
+                infos.push_back(gi);
+                ranges.push_back(&mRigRanges[b.e0]);   // one range per geometry, contiguous
+                if (b.update) ++mRefits; else ++mRigBuilds;
+            }
+        };
         R.gpuSubMark(cmd, "c_rig_copy");   // breadcrumb only; copies exclude the following barrier
         fullB(cmd);   // (#889 A/B)
-        if (!infos.empty())
+        const VkDeviceAddress rig_s0 = scur;
+        const bool two_wave = rig_wave_split < rbuilds.size();
+        if (two_wave)
         {
-            LLCleanRendererVK::GpuPassScope refitScope(R, cmd, "c_blas_refit");
-            rt.vkCmdBuildAccelerationStructuresKHR(cmd, (uint32_t)infos.size(), infos.data(), ranges.data());
+            fillRigWave(0, rig_wave_split);
+            if (!infos.empty())
+            {
+                LLCleanRendererVK::GpuPassScope refitScope(R, cmd, "c_blas_refit");
+                rt.vkCmdBuildAccelerationStructuresKHR(cmd, (uint32_t)infos.size(), infos.data(), ranges.data());
+            }
+            // Reuse the same scratch slice for wave 2 after wave 1 completes its AS scratch writes.
+            memBarrier(cmd, kAS, kASW, kAS, kASR | kASW);
+            scur = rig_s0;
+            fillRigWave(rig_wave_split, rbuilds.size());
+            if (!infos.empty())
+            {
+                LLCleanRendererVK::GpuPassScope refitScope(R, cmd, "c_blas_refit");
+                rt.vkCmdBuildAccelerationStructuresKHR(cmd, (uint32_t)infos.size(), infos.data(), ranges.data());
+            }
+            scur = rig_s0 + rig_scratch_need;
+        }
+        else
+        {
+            fillRigWave(0, rbuilds.size());
+            if (!infos.empty())
+            {
+                LLCleanRendererVK::GpuPassScope refitScope(R, cmd, "c_blas_refit");
+                rt.vkCmdBuildAccelerationStructuresKHR(cmd, (uint32_t)infos.size(), infos.data(), ranges.data());
+            }
+            scur = rig_s0 + rig_scratch_need;
         }
         R.gpuSubMark(cmd, "c_blas_refit");
         // The rig builds just READ rig_pos (build input); pass B uses the same pipeline,

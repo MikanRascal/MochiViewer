@@ -3423,10 +3423,24 @@ void vqBudgetOut(uint projK, float sc[RT_SHADE_PROJ_MAXK], uint li[RT_SHADE_PROJ
     g_vq_bn = 0u;
     [[unroll]] for (uint j = 0u; j < RT_SHADE_PROJ_MAXK; ++j)
     {
-        // (the inline loop's: j < projK, up to the first empty slot)
-        if (g_vq_bn == j && j < projK && sc[j] > 0.0) g_vq_bn = j + 1u;
-        g_vq_bl[j] = li[j];
-        g_vq_bs[j] = sh[j];
+        if (j >= projK || !(sc[j] > 0.0)) break;
+        // Merge duplicate light picks into one visibility ray slot (exact visibility sum).
+        bool merged = false;
+        [[unroll]] for (uint k = 0u; k < RT_SHADE_PROJ_MAXK; ++k)
+        {
+            if (k < g_vq_bn && g_vq_bl[k] == li[j])
+            {
+                g_vq_bs[k] += sh[j];
+                merged = true;
+                break;
+            }
+        }
+        if (!merged)
+        {
+            g_vq_bl[g_vq_bn] = li[j];
+            g_vq_bs[g_vq_bn] = sh[j];
+            ++g_vq_bn;
+        }
     }
 }
 #define RT_SHADE_BUDGET_OUT(projK, kScore, kLight, kShare) vqBudgetOut(projK, kScore, kLight, kShare)
@@ -3613,6 +3627,8 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
         RT_SHADE_STAT(2, n);
     }
     vqStore3(m, eb + vqEoSum(K), sum);
+    const float emitL = (s.model == RT_SURF_PBR) ? dot(s.emissive, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+    const float sumL = dot(sum, vec3(0.2126, 0.7152, 0.0722));
 #if DEFER_GI_TRACE
     // GI hit local-light shadow ray gate (bypassed in RenderVKGIDebug 11 GI_DBG_LAMP):
     // skip DeferVisWalk rays whose NEE shadowable share is below the diffuse-bounce visual floor
@@ -3620,9 +3636,9 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
     // Keeping the full share in vqEoK as blocked (VQ_RES_CONST) guarantees zero sealed-room light leaks.
     const bool giGate = isGi && gi.cfg.w != GI_DBG_LAMP;
     const float giHdr = giGate ? max(gi.prm6.w, 1e-6) : 1.0;
-    const float giEmitL = (giGate && s.model == RT_SURF_PBR) ? dot(s.emissive, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
-    const float giSumL = giGate ? dot(sum, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
 #endif
+    // Reflection hit visual-floor gate (probe captures excluded): skip faint <1.5% secondary shadow rays.
+    const bool reflGate = !isGi && !hitConsumerProbe();
     uint lightRays = 0u;
     [[unroll]] for (uint j = 0u; j < VQ_K_MAX; ++j)
     {
@@ -3635,14 +3651,18 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
             const vec3 sh = g_vq_bs[j];
             vqStore3(m, a, sh);
             bool skip = false;
+            const float lSh = dot(sh, vec3(0.2126, 0.7152, 0.0722));
+            const float lGuar = emitL + max(sumL - lSh, 0.0);
 #if DEFER_GI_TRACE
             if (giGate)
             {
-                const float lSh = dot(sh, vec3(0.2126, 0.7152, 0.0722));
-                const float lGuar = giEmitL + max(giSumL - lSh, 0.0);
                 skip = lSh < 0.0025 * giHdr || lSh < 0.02 * lGuar;
             }
 #endif
+            if (reflGate)
+            {
+                skip = lSh < 0.001 || lSh < 0.015 * lGuar;
+            }
             if (skip)
             {
                 m.w[a + 3u] = VQ_RES_CONST;
@@ -14365,23 +14385,29 @@ bool pdnPassMultiRay() { return (g_draw_push.rtr3.z & PDN_PASS_MULTIRAY) != 0u &
 #define PDN_AD_W_MULTI      13u
 #define PDN_AD_W_XRAYS      14u
 #define PDN_AD_W_MASKED_TEX 15u
-// This lane's texel of the listed tile its workgroup runs; false past the listed count or if unmasked in the tile
-bool pdnAdaptTexel(ivec2 D, out ivec2 m)
+// This lane's texel of the listed tile its workgroup runs; false past the listed count or if unmasked in the tile.
+// kCap caps per-texel adaptive rays for single-pass Adaptive=1 on young-history, carry-only, and mid/far mover tiles.
+bool pdnAdaptTexel(ivec2 D, out ivec2 m, out uint kCap)
 {
     m = ivec2(-1);
+    kCap = 16u;
     if (!pdnAdaptOn(D)) return false;
     const uint b = pdnAdaptBase(D), T = pdnAdaptTileCount(D);
     const uint i = gl_WorkGroupID.y * PDN_AD_ROW + gl_WorkGroupID.x;
     if (i >= min(pdn_vis[b], T)) return false;   // (the count clamped to the list: Xid 109 hardening)
     const uint t = pdn_vis[b + PDN_AD_HDR + i];
+    const bool onePass = (t & PDN_AD_ONE_PASS) != 0u;
     // (#6) young-history-only tiles take 1 extra adaptive pass; moving-caster and penumbra tiles take all passes
-    if (pdnPassIdx() > 1u && (t & PDN_AD_ONE_PASS) != 0u) return false;
+    if (pdnPassIdx() > 1u && onePass) return false;
     // (#1608) the tile's row numbers every view's tile rows: its view first (g_pdn_view, before any per-view read)
     const uint tilesY = uint((D.y + 7) / 8), row = (t >> 16u) & 0x7FFFu;
     const uint tx = t & 0xFFFFu;
     const uint tileIdx = row * uint((D.x + 7) / 8) + tx;
-    if (pdnPassIdx() > 2u && (pdn_vis[b + PDN_AD_HDR + T + tileIdx] & PDN_AD_TWO_PASS_FLAG) != 0u)
+    const bool twoPass = (pdn_vis[b + PDN_AD_HDR + T + tileIdx] & PDN_AD_TWO_PASS_FLAG) != 0u;
+    if (pdnPassIdx() > 2u && twoPass)
         return false;
+    if (onePass) kCap = 4u;
+    else if (twoPass) kCap = 6u;
     // Per-texel gate: skip clean texels inside a listed tile so SELECT emits no VIS jobs and SHADE keeps pass 0
     const uint lid = gl_LocalInvocationIndex;
     if ((pdn_vis[pdnAdaptMaskBase(D) + 2u * tileIdx + (lid >> 5u)] & (1u << (lid & 31u))) == 0u)
@@ -14965,7 +14991,9 @@ uint pdnAdaptTexelClass(ivec2 m, ivec2 D, uint par, bool histOk, out uint pen, o
     // lists, also catch large visibility swings (> 0.35) where different lights' rays oscillate.
     const bool exactList = (pdn_sel[pdnSelIndex(m, D)].x & PDN_SEL_EXACT) != 0u;
     const bool penSpread = spread && (exactList || abs(now - prior) > 0.35);
-    const bool pickMix = !exactList && pdnAdaptPicksMixed(m, D);
+    // Gate mixed-pick flagging on temporal disagreement so converged static multi-light texels
+    // do not pin the 30% adaptive tile cap every frame.
+    const bool pickMix = !exactList && pdnAdaptPicksMixed(m, D) && (prior < 0.0 || abs(now - prior) > 0.12);
     pen = (oldPen ? 1u : 0u) | (newPen ? 2u : 0u) | (spread && !mixedNow && !mixedPrior ? 4u : 0u);
     if (mvCarry) return 1u;
     if ((g_draw_push.rtr3.z & PDN_AD_OLD_RULE) == 0u && (penSpread || pickMix)) return 1u;
@@ -15229,7 +15257,8 @@ void DEFER_MAIN()
     const ivec2 D = ivec2(g_draw_push.rtr.xy + 0.5);
     // (RenderVKProjStochasticAdaptive) an adaptive extra pass runs over the MASK's tile list: workgroup i = listed tile i
     ivec2 m = ivec2(gl_GlobalInvocationID.xy);
-    if (pdnPassTiles() && !pdnAdaptTexel(D, m)) return;   // (past the listed count: the whole workgroup)
+    uint pdnAdCap = 16u;
+    if (pdnPassTiles() && !pdnAdaptTexel(D, m, pdnAdCap)) return;   // (past the listed count: the whole workgroup)
     if (any(greaterThanEqual(m, D))) return;
 #if CLEAN_SHADOW_STAGE == SH_STAGE_SHADE
     const uint sdi = pdnSelIndex(m, D);
@@ -15237,7 +15266,8 @@ void DEFER_MAIN()
     if ((sd0.x & PDN_SEL_SURF) == 0u) return;   // (no surface: SELECT stored the empty texel)
 #endif
     const uint ctl = uint(g_draw_push.rtr.w + 0.5);
-    const uint K = pdnSamplesK(ctl, D);
+    const uint Kbase = pdnSamplesK(ctl, D);
+    const uint K = (pdnPassTiles() && pdnPassIdx() != 0u) ? min(Kbase, pdnAdCap) : Kbase;
     const int par = int((ctl >> 4u) & 1u);
     const uint frame = uint(g_draw_push.rtr.z + 0.5);
     const uint opts = pdnOpts();
@@ -16006,7 +16036,7 @@ void DEFER_MAIN()
         // (RenderVKProjStochasticPasses: an extra pass's q3.y is pass 0's weight in the combination, read before the store)
         // (an exact / dense pass-0 list weighs pass 0's K, not this extra pass's: pdnPassK0)
         // (a multi-ray exact list in pass 1: pass 0's exact list weighs its rays, pdnPassBaseWeight)
-        const float rsMw = pdnPassIdx() != 0u ? pdnPassBaseWeight(si, pdnPassK0(ctl, K), exL != 0u) : rsM;
+        const float rsMw = pdnPassIdx() != 0u ? pdnPassBaseWeight(si, pdnPassK0(ctl, Kbase), exL != 0u) : rsM;
         pdn_sel[si] = q0;
         pdn_sel[si + 1u] = uvec4(floatBitsToUint(vec3(sel.f0, sel.f1, sel.f2)), floatBitsToUint(nCand));
         pdn_sel[si + 2u] = uvec4(floatBitsToUint(fMove), li4, (spId.x & 0xFFFFu) | (spId.y << 16u),
@@ -16227,7 +16257,7 @@ void DEFER_MAIN()
         if (radOn && (opts & PDN_OPT_DBG_RS) == 0u)
         {
             const float kx = (sel.exact && sel.nL != 0u && sel.nL < sel.nProj) ? float(sel.nProj) : float(K);
-            const float w0 = rsM > 0.0 && rsM < 1.0e6 ? rsM : float(pdnPassK0(ctl, K));
+            const float w0 = rsM > 0.0 && rsM < 1.0e6 ? rsM : float(pdnPassK0(ctl, Kbase));
             const float t = kx / (w0 + float(pdnPassIdx()) * kx);
             const vec4 v0 = imageLoad(uPdnIn, ivec3(m, PDN_L(0))), v1 = imageLoad(uPdnIn, ivec3(m, PDN_L(1)));
             imageStore(uPdnIn, ivec3(m, PDN_L(0)), vec4(mix(v0.rgb, l0, t), v0.a));
