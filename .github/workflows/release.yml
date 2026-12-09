@@ -78,7 +78,10 @@ jobs:
             --only newui-imagepreview \
             --only newui-nametags \
             --only camera-chat \
+            --only avatar-alpha-depth \
+            --only blend-glow-layers \
             --only blend-split \
+            --only spec-aa \
             --only cloud-field
           python3 scripts/ui/prefs_catalog.py --check
           python3 scripts/ui/settings_tips.py --check
@@ -152,19 +155,42 @@ jobs:
             -BuildId ${{ needs.prepare.outputs.build }} `
             -Package
 
-      - name: Package Windows x64 zip
+      - name: Package Windows x64 installer and portable zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $base = "${{ needs.prepare.outputs.artifact_base }}"
+          $fullVer = "${{ needs.prepare.outputs.full_version }}"
+          $dispVer = "${{ needs.prepare.outputs.label }}"
+          $outDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsisBin = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path $nsisBin)) {
+            Write-Host "Installing NSIS via Chocolatey..."
+            choco install -y nsis --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed with exit code $LASTEXITCODE" }
+          }
+
+          $setupName = "${base}_win64_Setup.exe"
+          $setupPath = Join-Path $outDir $setupName
+          pwsh -NoProfile -File scripts/make_installer.ps1 `
+            -StageDir "build-windows-native\package\Mochi_win64" `
+            -OutFile $setupPath `
+            -FileVersion $fullVer `
+            -DisplayVersion $dispVer `
+            -AppName "Mochi"
+          if ($LASTEXITCODE -ne 0) { throw "make_installer.ps1 failed with exit code $LASTEXITCODE" }
+          $setupHash = (Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Set-Content -Encoding ascii (Join-Path $outDir "$setupName.sha256")
+          Write-Host "$setupHash  $setupName"
+
           $zipName = "${base}_win64.zip"
           $stageRoot = Join-Path $env:RUNNER_TEMP "win-pkg"
           $namedDir = Join-Path $stageRoot "${base}_win64"
           if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
           New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
           Move-Item "build-windows-native\package\Mochi_win64" $namedDir
-          $outDir = Join-Path $PWD "dist"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $zipPath = Join-Path $outDir $zipName
           & 7z a -tzip -mx=5 $zipPath $namedDir
           if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
@@ -172,11 +198,13 @@ jobs:
           "$hash  $zipName" | Set-Content -Encoding ascii (Join-Path $outDir "$zipName.sha256")
           Write-Host "$hash  $zipName"
 
-      - name: Upload Windows artifact
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mochi-windows-x64
           path: |
+            dist/*_win64_Setup.exe
+            dist/*_win64_Setup.exe.sha256
             dist/*_win64.zip
             dist/*_win64.zip.sha256
           if-no-files-found: error
@@ -191,11 +219,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Free Linux runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Install Linux build and runtime packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git python3 python3-venv pkg-config \
+            build-essential ccache cmake ninja-build git python3 python3-venv pkg-config \
             glslc glslang-tools xz-utils libboost-dev \
             libdecor-0-0 libdecor-0-plugin-1-cairo \
             libpulse-dev libunwind-dev libxinerama-dev libxcursor-dev libxfixes-dev \
@@ -213,6 +246,14 @@ jobs:
           restore-keys: |
             linux-3p-
 
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: linux-ccache-${{ github.sha }}
+          restore-keys: |
+            linux-ccache-
+
       - name: Refresh baseline CRLSet
         run: |
           python3 -I scripts/revocation/fetch_crlset.py --cohort full \
@@ -220,12 +261,22 @@ jobs:
             || echo "::warning::CRLSet fetch failed; using committed baseline"
 
       - name: Build Linux x86_64 viewer
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: '1'
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
+          EXTRA_CMAKE_FLAGS: -DGCC_DISABLE_FATAL_WARNINGS=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
         run: |
           set -euo pipefail
+          ccache --zero-stats
           make build \
             VIEWER_CHANNEL="${{ needs.prepare.outputs.channel }}" \
             BUILD_ID="${{ needs.prepare.outputs.build }}" \
+            DEBUG_LEVEL=1 \
             RUN_CHECKS=0
+          ccache --show-stats
+          df -h
 
       - name: Package checks
         run: make check-package GLIBCXX_STRICT=1
@@ -311,7 +362,7 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" "${FLAGS[@]}"
-            gh release upload "$TAG" dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt "${FLAGS[@]}"
+            gh release create "$TAG" dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/SHA256SUMS.txt "${FLAGS[@]}"
           fi

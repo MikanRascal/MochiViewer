@@ -5,7 +5,8 @@ param(
     [int]$Jobs = 0,
     [switch]$ConfigureOnly,
     [switch]$Reconfigure,
-    [switch]$Package
+    [switch]$Package,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = "Stop"
@@ -151,7 +152,7 @@ try {
         throw "Ninja build failed with exit code $LASTEXITCODE"
     }
 
-    if ($Package) {
+    if ($Package -or $Installer) {
         $stageDir = Join-Path $buildDir "package\Mochi_win64"
         if (Test-Path $stageDir) {
             Remove-Item -Recurse -Force $stageDir
@@ -184,6 +185,21 @@ try {
             Pop-Location
         }
         Write-Host "[winbuild] Staged viewer: $(Join-Path $stageDir 'MochiViewer.exe')"
+
+        if ($Installer) {
+            $baseVer = (Get-Content (Join-Path $newviewSrc "VIEWER_VERSION.txt") -Raw).Trim()
+            $fileVer = "$baseVer.$BuildId"
+            $instOut = Join-Path $buildDir "package\Mochi_${baseVer}_win64_Setup.exe"
+            & (Join-Path $PSScriptRoot "make_installer.ps1") `
+                -StageDir $stageDir `
+                -OutFile $instOut `
+                -FileVersion $fileVer `
+                -DisplayVersion $baseVer `
+                -AppName "Mochi"
+            if ($LASTEXITCODE -ne 0) {
+                throw "make_installer.ps1 failed with exit code $LASTEXITCODE"
+            }
+        }
     }
 } finally {
     Pop-Location

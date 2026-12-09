@@ -40,7 +40,10 @@ jobs:
             --only newui-imagepreview \
             --only newui-nametags \
             --only camera-chat \
+            --only avatar-alpha-depth \
+            --only blend-glow-layers \
             --only blend-split \
+            --only spec-aa \
             --only cloud-field
           python3 scripts/ui/prefs_catalog.py --check
           python3 scripts/ui/settings_tips.py --check

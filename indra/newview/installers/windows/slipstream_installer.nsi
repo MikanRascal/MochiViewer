@@ -1,14 +1,14 @@
-; Slipstream Windows installer (NSIS 3, built on Linux by scripts/wincross/make_installer.sh).
+; Mochi Viewer Windows installer (NSIS 3, built by scripts/make_installer.ps1 or scripts/wincross/make_installer.sh).
 ;
-; Per-user install (no admin prompt) to %LOCALAPPDATA%\Programs\Slipstream. Installing a
+; Per-user install (no admin prompt) to %LOCALAPPDATA%\Programs\Mochi. Installing a
 ; newer build over an older one replaces the program files in place. The uninstaller
-; removes exactly the files this installer put there (uninstall_list.nsh, generated from
-; the staged package) and keeps %APPDATA%\SlipstreamViewer (settings, chat logs) unless
+; removes exactly the files this installer put there (uninstall_list.nsh.txt, generated from
+; the staged package) and keeps %APPDATA%\MochiViewer (settings, chat logs) unless
 ; the user ticks the option to remove it.
 ;
-; Defines (makensis -D...): VERSION (e.g. 0.12.0.123), DISPLAY_VERSION (e.g. 0.12.0 Beta 5),
+; Defines (makensis -D... / /D...): VERSION (e.g. 1.7.2.1), DISPLAY_VERSION (e.g. 1.7.2),
 ; SRCDIR (staged package), OUTFILE, ASSETS (this directory), LISTS (dir with the generated
-; install_list.nsh / uninstall_list.nsh), APP_NAME (optional, default Slipstream).
+; install_list.nsh / uninstall_list.txt), APP_NAME (optional, default Mochi).
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -25,7 +25,7 @@ RequestExecutionLevel user
 !define APP_EXE       "MochiViewer.exe"
 !define APP_DATA      "MochiViewer"
 !define PUBLISHER     "ReiWorks"
-!define WEBSITE       ""
+!define WEBSITE       "https://github.com/MikanRascal/MochiViewer"
 !define UNINST_EXE    "Uninstall Mochi.exe"
 !define UNINST_KEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY       "Software\${APP_NAME}"
