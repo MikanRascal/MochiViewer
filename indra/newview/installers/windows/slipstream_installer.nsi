@@ -44,8 +44,8 @@ VIAddVersionKey "FileDescription" "${APP_NAME} installer"
 VIAddVersionKey "CompanyName" "${PUBLISHER}"
 VIAddVersionKey "LegalCopyright" "LGPL 2.1; see licenses.txt"
 
-!define MUI_ICON   "${ASSETS}/install_icon.ico"
-!define MUI_UNICON "${ASSETS}/uninstall_icon.ico"
+!define MUI_ICON   "${ASSETS}\install_icon.ico"
+!define MUI_UNICON "${ASSETS}\uninstall_icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
@@ -89,8 +89,8 @@ Section "${APP_NAME} (required)" SecMain
     ; ours put here, recorded at install time), then lay down the new ones.
     IfFileExists "$INSTDIR\uninstall_list.nsh.txt" 0 +2
         Call RemovePreviousProgramFiles
-    !include "${LISTS}/install_list.nsh"
-    File "/oname=$INSTDIR\uninstall_list.nsh.txt" "${LISTS}/uninstall_list.txt"
+    !include "${LISTS}\install_list.nsh"
+    File "/oname=$INSTDIR\uninstall_list.nsh.txt" "${LISTS}\uninstall_list.txt"
 
     WriteUninstaller "$INSTDIR\${UNINST_EXE}"
     CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0

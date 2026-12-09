@@ -16,6 +16,7 @@ function Find-MakeNsis {
     $cmd = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     foreach ($p in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\NSIS\makensis.exe"),
         "C:\Program Files (x86)\NSIS\makensis.exe",
         "C:\Program Files\NSIS\makensis.exe"
     )) {
