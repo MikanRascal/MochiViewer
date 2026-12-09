@@ -829,10 +829,9 @@ void LLCleanRendererVK::giDecide(uint32_t rw, uint32_t rh)
     if (mGiSplitNow) ++mGiFrame;
     mGiDebug = cfg.debug;
     mGiAtrous = LLCleanDenoiserVK::clampIters(cfg.atrous);
-    // (#870) RAW under DLSS RR (recordGI's dp.raw, the same test): every a-trous iteration only COPIES
-    // the temporal pass's output (dnRawView skips the filter) and the last one writes the consumer's
-    // depth / fill sign -- one iteration does exactly that (the final image then IN: GI_F_FINAL_IN below).
-    if (rrRawSignal(kRrRawGi, mGiDn->width(), mGiDn->height())) mGiAtrous = 1u;
+    // (#870) RAW or DLSS RR: DLSS Ray Reconstruction handles wide spatial filtering, so 1 a-trous
+    // iteration matches PDN (llcleanprojstochvk.cpp) even at half-res / upscaled GI extents.
+    if (dlssRrFrame() || rrRawSignal(kRrRawGi, mGiDn->width(), mGiDn->height())) mGiAtrous = 1u;
     // (#1670, RAW ONLY: the trace writes the final image IN itself, whatever this frame's routing)
     if (mGiDn->rawOnly()) mGiAtrous = 1u;
     const bool res = mGiRes.buffer && mGiResW == w && mGiResH == h;
@@ -1092,8 +1091,13 @@ void LLCleanRendererVK::giWriteHeader(VkCommandBuffer cmd, const float camEye[3]
     if (mGiSnapNow) { giWriteSnapHeader(cmd, camEye); return; }   // (SNAPSHOT GI: an offscreen recording)
     if (!mGiNow || !mGiState.buffer) return;
     const GiCfg cfg = mGiVrNow ? giVrCfg() : giCfg();   // (#1139: a VR GI frame's preset)
+    // On upscaled desktop DLSS RR frames with temporal/spatial ReSTIR GI (mode >= 2), use at least
+    // 2x checkerboard tracing (everyLog >= 1) to halve GI ray/hit-shading cost while keeping native DLAA full-rate.
+    const uint32_t everyLog = (dlssRrFrame() && mScaled && !mGiVrNow && cfg.mode >= 2u)
+                            ? std::max<uint32_t>(cfg.everyLog, 1u)
+                            : cfg.everyLog;
     GiHeader h{};
-    h.cfg[0] = mGiFlags | (cfg.specOcc << 8) | (cfg.everyLog << 10)   // (clean_gi_common.glsl GI_SPECOCC_SHIFT /
+    h.cfg[0] = mGiFlags | (cfg.specOcc << 8) | (everyLog << 10)   // (clean_gi_common.glsl GI_SPECOCC_SHIFT /
              | (cfg.missProbes ? 4096u : 0u) | (cfg.cullBack ? 8192u : 0u)       //  GI_EVERY_SHIFT / GI_F_MISS_PROBES / _CULL_BACK
              | (cfg.celOcc ? 16384u : 0u) | (cfg.specOccRtRes ? 32768u : 0u)     //  / GI_F_CEL_OCC / GI_F_SPECOCC_RT_RES
              | (cfg.hazeOcc ? 4194304u : 0u)                                     //  / GI_F_HAZE_OCC

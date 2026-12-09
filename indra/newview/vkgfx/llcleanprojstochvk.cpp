@@ -448,6 +448,13 @@ void LLCleanRendererVK::pdnFrame(uint32_t rw, uint32_t rh, bool sample)
     mPdnAdapt = std::min<U32>(adapt, 7u);
     mPdnAdaptCap = std::min<U32>(adaptCap, 100u);
     mPdnAdaptHist = adaptHist != 0u;
+    // On upscaled DLSS Ray Reconstruction frames in radiance mode, cap Pass 0 to K=2 (ReSTIR reuse + 1 fresh pick)
+    // and disable adaptive extra passes since RR denoises residual variance; native DLAA keeps full configured rays.
+    if (dlssRrFrame() && mScaled && mPdnRadiance)
+    {
+        mPdnK = std::min<U32>(mPdnK, 2u);
+        mPdnAdapt = 0u;
+    }
     // (7: the ReSTIR view, #869; 8 / 9: the split lights by id / x their visibility -- the denoiser
     //  writes those into layer 0, the lit pass shows layer 0 as view 4)
     mPdnDebug = dbg <= 14u ? dbg : 0u;   // (13: the light-drop view, clean_dn_temporal.comp PDN_DBG_DROP; 14 the mover-exact set)
@@ -813,10 +820,10 @@ void LLCleanRendererVK::dnCombinedFrame(uint32_t rw, uint32_t rh)
 {
     mDnSurfLive = false;
     mDnSurfRecorded = false;
-    bool on = false;
+    bool on = true;
     U32 dbg = 0;
 #if defined(LL_HAS_CLEAN_PIPELINE)
-    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKDenoiseCombined", false);
+    static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKDenoiseCombined", true);
     static LLCachedControl<U32> s_dbg(gSavedSettings, "RenderVKDenoiseCombinedDebug", 0U);
     on = s_on;
     dbg = s_dbg;

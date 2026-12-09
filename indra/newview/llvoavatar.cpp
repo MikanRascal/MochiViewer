@@ -5512,12 +5512,12 @@ void LLVOAvatar::vkAnimRateDebug(U32 fps)
 //-----------------------------------------------------------------------------
 U32 LLVOAvatar::vkLadderAnimRate()
 {
-    static LLCachedControl<F32>  s_full_px(gSavedSettings, "RenderVKAvatarAnimFullPx", 160.f);
+    static LLCachedControl<F32>  s_full_px(gSavedSettings, "RenderVKAvatarAnimFullPx", 380.f);
     static LLCachedControl<bool> s_dist(gSavedSettings, "RenderVKAvatarDistanceAnimRate", true);
-    static LLCachedControl<F32>  s_near(gSavedSettings, "RenderVKAvatarAnimNearM", 50.f);
-    static LLCachedControl<F32>  s_far(gSavedSettings, "RenderVKAvatarAnimFarM", 100.f);
+    static LLCachedControl<F32>  s_near(gSavedSettings, "RenderVKAvatarAnimNearM", 16.f);
+    static LLCachedControl<F32>  s_far(gSavedSettings, "RenderVKAvatarAnimFarM", 36.f);
     static LLCachedControl<bool> s_screen(gSavedSettings, "RenderVKAvatarAnimScreenLOD", true);
-    static LLCachedControl<F32>  s_screen_min(gSavedSettings, "RenderVKAvatarAnimScreenMinM", 10.f);
+    static LLCachedControl<F32>  s_screen_min(gSavedSettings, "RenderVKAvatarAnimScreenMinM", 4.5f);
 
     const LLViewerCamera* cam = LLViewerCamera::getInstance();
     const F32 d2 = dist_vec_squared(getRenderPosition(), cam->getOrigin());
@@ -5593,7 +5593,7 @@ U32 LLVOAvatar::vkLadderAnimRate()
 bool LLVOAvatar::vkSkipAnimEval()
 {
     static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKAvatarAnimLOD", true);
-    static LLCachedControl<F32>  s_full_px(gSavedSettings, "RenderVKAvatarAnimFullPx", 160.f);
+    static LLCachedControl<F32>  s_full_px(gSavedSettings, "RenderVKAvatarAnimFullPx", 380.f);
     mVKDistThrottled = false;
     const U8 prev_reason = mVKAnimReason;
     mVKAnimReason = VKAR_EXEMPT;
@@ -5705,6 +5705,13 @@ bool LLVOAvatar::vkSkipAnimEval()
 // alone, and an update frame's the real pose delta.
 bool LLVOAvatar::vkRateSkipAnim(U32 fps)
 {
+    // Frame-cadence floor staggered by avatar UUID phase so mid/far avatars keep entering
+    // the #632 held-frame skin cache and RT BLAS held_skip even when frame rate dips to 30-50 FPS.
+    const U32 min_period = (fps <= 15u) ? 4u : (fps <= 20u) ? 3u : (fps <= 30u) ? 2u : 1u;
+    if (min_period > 1u && ((gFrameCount + (U32)mID.mData[0]) % min_period) != 0u)
+    {
+        return true;
+    }
     const F64 period = 1.0 / (F64)fps;
     const F64 phase = ((F64)mID.mData[0] + (F64)mID.mData[1] / 256.0) / 256.0 * period;
     const S64 bucket = (S64)floor((gFrameTimeSeconds + phase) / period);

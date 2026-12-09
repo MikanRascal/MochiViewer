@@ -14984,7 +14984,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>160.0</real>
+    <real>380.0</real>
   </map>
   <key>VKLongFrameLogMs</key>
   <map>
@@ -15358,7 +15358,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>0.25</real>
+    <real>0.15</real>
   </map>
   <key>RenderVKRTHangBeacon</key>
   <map>
@@ -15907,7 +15907,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>Boolean</string>
     <key>Value</key>
-    <integer>0</integer>
+    <integer>1</integer>
   </map>
   <key>RenderVKDenoiseCombinedDebug</key>
   <map>
@@ -16237,7 +16237,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>50.0</real>
+    <real>16.0</real>
   </map>
   <key>RenderVKAvatarAnimFarM</key>
   <map>
@@ -16248,7 +16248,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>100.0</real>
+    <real>36.0</real>
   </map>
   <key>RenderVKAvatarAnimScreenLOD</key>
   <map>
@@ -16292,7 +16292,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>10.0</real>
+    <real>4.5</real>
   </map>
   <key>RenderVKBench</key>
   <map>
