@@ -11933,7 +11933,7 @@ void LLCleanRendererVK::computeAvatarVis(const VKCullPush& push, const VKDrawPus
                     const float c = std::clamp(o[k], mn[k], mx[k]) - o[k];
                     pd2 += c * c;
                 }
-                if (pd2 < mProbeFar * mProbeFar) { bits |= kAvVisRtProbe; break; }
+                if (pd2 < mProbeAvFar * mProbeAvFar) { bits |= kAvVisRtProbe; break; }
             }
         }
         // (kAvVisProbeOk on every off-screen avatar: the cull tests it against this frame's
@@ -18561,11 +18561,13 @@ void LLCleanRendererVK::setProbes(const LLVKWorldFrame& wf)
               && mProbeSkyPipe && mProbeFilterPipe && mProbeClusterPipe && (mProbeFmt != 3 || mProbeEncPipe);
     if (mPrbActive && !mPrbDescOk) writePrbDescriptors();
     mPrbActive = mPrbActive && mPrbDescOk;
+    refreshEncloseReach();
 #if defined(LL_HAS_CLEAN_PIPELINE)
     {
         static LLCachedControl<F32> s_probe_far(gSavedSettings, "RenderReflectionProbeDrawDistance", 64.f);
         static LLCachedControl<F32> s_period(gSavedSettings, "RenderDefaultProbeUpdatePeriod", 2.f);
-        mProbeFar = std::clamp((float)(F32)s_probe_far, 8.f, 512.f);
+        mProbeAvFar = std::clamp((float)(F32)s_probe_far, 8.f, 512.f);
+        mProbeFar = std::clamp(std::max(mProbeAvFar, enclosingRayDist()), 8.f, 512.f);
         mPrbPeriod = std::max((float)(F32)s_period, 0.f);
     }
 #endif
@@ -46522,6 +46524,7 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
     if (!mProbeTracePending.empty())
         LL_WARNS_ONCE("Vulkan") << "Raytraced reflection probes: " << mProbeTracePending.size()
                                 << " traced job(s) left unconsumed by the frame's RT split (their faces keep the sky)" << LL_ENDL;
+    refreshEncloseReach();
     mProbeTracePending.clear();
     mProbeTraceBases.clear();
     mProbeWave.armed = false;
@@ -48541,13 +48544,10 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
             std::memcpy(si.atmos, mAtmos, sizeof(si.atmos));
             // Suppress sky-color distance fade when the camera sits inside an enclosing skybox/dome
             // whose far wall reaches into the active fade band (farReach >= far_clip * (1 - frac)).
-            if (mDbgReadback.mapped && si.atmos[7 * 4 + 3] > 0.f)
+            if (mEncloseReach > 0.f && si.atmos[7 * 4 + 3] > 0.f)
             {
-                const uint32_t* d = reinterpret_cast<const uint32_t*>(mDbgReadback.mapped);
-                float encReach = 0.f;
-                std::memcpy(&encReach, &d[kDbgEncloseDist], sizeof(encReach));
                 const float fadeStart = mLightInfoCPU.zinfo[1] * (1.f - si.atmos[7 * 4 + 3]);
-                if (std::isfinite(encReach) && encReach >= fadeStart)
+                if (mEncloseReach >= fadeStart)
                     si.atmos[7 * 4 + 3] = 0.f;
             }
             fillAtmosK(si);   // (#816: the haze's per-frame constants, from si.atmos)
@@ -62999,7 +62999,7 @@ void LLCleanRendererVK::rtReflSettings()
     // 24-31 below.
     if (mGiNow && mDeferSplitNow && mGiCacheSpecRough > 0.f)
         mRtReflRough = std::min(mRtReflRough, std::max(mGiCacheSpecRough, 0.02f));
-    mRtReflMaxDist = llclamp((F32)s_dist, 1.f, 1024.f);
+    mRtReflMaxDist = llclamp(std::max((F32)s_dist, enclosingRayDist()), 1.f, 1024.f);
     mRtReflMaxRecv = llclamp((F32)s_recv, 1.f, 4096.f);
     mRtReflSharp = llclamp((F32)s_sharp, 0.f, mRtReflRough);   // (0: no block keeps full density)
     mRtReflBudget = std::max((F32)s_budget, 0.f);

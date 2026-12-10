@@ -2401,6 +2401,19 @@ private:
     // 28: enclosing skybox/dome reach (float bits; clean_cull.comp R_ENCLOSE_DIST)
     static constexpr uint32_t kDbgEncloseDist = 28;
     static constexpr uint32_t NUM_DBG_REASONS = 29;
+    float     mEncloseReach = 0.f;   // prior frame far-wall reach (m) when inside an enclosing shell
+    void      refreshEncloseReach()
+    {
+        float r = 0.f;
+        if (mDbgReadback.mapped)
+        {
+            const uint32_t* d = reinterpret_cast<const uint32_t*>(mDbgReadback.mapped);
+            std::memcpy(&r, &d[kDbgEncloseDist], sizeof(r));
+        }
+        mEncloseReach = (std::isfinite(r) && r > 0.f) ? std::min(r, 512.f) : 0.f;
+    }
+    float     enclosingRayDist() const { return (mEncloseReach > 0.f) ? std::min(mEncloseReach * 2.f, 512.f) : 0.f; }
+    float     giRayLen(float base) const { return std::clamp(std::max(base, enclosingRayDist()), 1.f, 1024.f); }
     // The host readback holds the reasons + extra words copied from other buffers:
     // kDbgRbCacheUsed = rig_alloc.cache_used (word 4 of mRigAlloc) after the main cull.
     static constexpr uint32_t kDbgRbCacheUsed = NUM_DBG_REASONS;
@@ -7560,7 +7573,8 @@ private:
     uint32_t mProbeRtFacesNow = 0;   // (#1678 rt-plan-4) this frame's realtime faces (setProbes; the probe quota applied)
     uint32_t mProbeRtTraced = 0;   // mProbeCapRT layers whose current face was traced
     uint32_t probeRtFacesPerFrame() const;
-    float    mProbeFar = 64.f;   // capture far clip (RenderReflectionProbeDrawDistance)
+    float    mProbeFar = 64.f;     // capture far clip (RenderReflectionProbeDrawDistance, extended inside enclosing shells)
+    float    mProbeAvFar = 64.f;   // user RenderReflectionProbeDrawDistance (caps off-screen avatar RT probe reach)
     // DYNAMIC captures (LL getIsDynamic: the probe's Dynamic flag, detail >= 1) draw
     // avatars -- rigged meshes from the main cull's pre-skinned buckets (their main
     // counts snapshotted into mProbeRigCounters before the HUD cull resets them; culled

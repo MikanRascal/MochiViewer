@@ -601,7 +601,7 @@ void LLCleanRendererVK::giDecide(uint32_t rw, uint32_t rh)
         }
     }
     GiCfg cfg = giCfg();
-    LLCleanInstanceStore::instance().setGiRadianceCollect(cfg.mode != 0u, cfg.rayLen, mShadowEye);
+    LLCleanInstanceStore::instance().setGiRadianceCollect(cfg.mode != 0u, giRayLen(cfg.rayLen), mShadowEye);
     cfg.scale = rtSignalScale(cfg.scale);   // (RenderVKDlssFullResSignalsMode)
     mGiModeSetting = cfg.mode;
     {
@@ -1107,8 +1107,8 @@ void LLCleanRendererVK::giWriteHeader(VkCommandBuffer cmd, const float camEye[3]
     h.cfg[3] = mGiDebug;
     h.prm[0] = cfg.intensity;
     h.prm[1] = cfg.minAmb;
-    h.prm[2] = cfg.rayLen;
-    h.prm[3] = 0.f;   // (spare: was RenderVKGIHitAmbient -- a GI hit takes the radiance cache, else nothing)
+    h.prm[2] = giRayLen(cfg.rayLen);
+    h.prm[3] = (mEncloseReach > 0.5f * cfg.rayLen) ? 1.f : 0.f;   // 1 = inside enclosing skybox (keep raw blocker occlusion)
     h.prm2[0] = (float)cfg.mcap;
     h.prm2[1] = (float)cfg.taps;
     h.prm2[2] = (float)cfg.radius;
@@ -2179,7 +2179,7 @@ void LLCleanRendererVK::recordGI(VkCommandBuffer cmd, const VKDeferPush& p, uint
     VKRtReflPush rp{};
     rp.d = p;
     rp.d.flags = p.flags & 0x00FFFFFFu;
-    rp.rtr[0] = cfg.rayLen;
+    rp.rtr[0] = giRayLen(cfg.rayLen);
     // rtrOpts: bits 1-3 the hit's projector shadow-ray budget, bit 4 the light grid (built this
     // recording), bit 7 off (no RT reflection cost counters), bits 8-9 0 (raster-parity alpha test)
     rp.rtr[1] = (float)((std::min<U32>(cfg.hitShadow, 4u) << 1) | (mRegirNow ? 16u : 0u));
@@ -2791,7 +2791,7 @@ void LLCleanRendererVK::giDecideVr(uint32_t rw, uint32_t rh)
         return;
     }
     const GiCfg cfg = giVrCfg();
-    LLCleanInstanceStore::instance().setGiRadianceCollect(true, cfg.rayLen, mShadowEye);
+    LLCleanInstanceStore::instance().setGiRadianceCollect(true, giRayLen(cfg.rayLen), mShadowEye);
     mGiModeSetting = cfg.mode;   // (rtConsumerActive: the TLAS has a consumer)
     uint32_t why = 0u;
     if (mOffscreen) why |= 2u;
@@ -2934,7 +2934,7 @@ bool LLCleanRendererVK::recordGIVr(VkCommandBuffer cmd, const VKDeferPush& p, ui
         VKRtReflPush rp{};
         rp.d = p;
         rp.d.flags = p.flags & 0x00FFFFFFu;
-        rp.rtr[0] = cfg.rayLen;
+        rp.rtr[0] = giRayLen(cfg.rayLen);
         // rtrOpts: bits 1-3 the hit's projector shadow-ray budget, bit 4 the light grid (built this recording)
         rp.rtr[1] = (float)((std::min<U32>(cfg.hitShadow, 4u) << 1) | (mRegirNow ? 16u : 0u));
         rp.rtr[2] = 0.f;

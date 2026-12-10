@@ -298,6 +298,7 @@ const float BLEND_HIT_FAR_RAMP = 0.5;
 float blendHitDiffuseVis()
 {
     const float vis = max(g_bh_occ, 0.0);
+    if (gi.prm.w > 0.5) return vis;
     const float L = max(gi.prm.z, 1.0);
     const float open = g_bh_occ_t < 1e29 ? clamp((g_bh_occ_t - BLEND_HIT_FAR_RAMP * L) / ((1.0 - BLEND_HIT_FAR_RAMP) * L), 0.0, 1.0)
                                           : 0.0;

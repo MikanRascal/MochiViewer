@@ -413,9 +413,13 @@ void rfwLayerFinish(uint base, ivec2 hp)
         vqHitOcc(ov, bt);
         ov = clamp(ov, 0.0, 1.0);
         // (#1499) blockers past the GI ray length lie in the probes' far field; near indoor walls stay 0.
-        const float L = max(gi.prm.z, 1.0);
-        const float open = bt < 1e29 ? clamp((bt - 0.5 * L) / (0.5 * L), 0.0, 1.0) : 0.0;
-        ov = ov + (1.0 - ov) * open;
+        // Inside an enclosing skybox (gi.prm.w > 0.5), no ray reaches open outdoor sky: keep raw blocker occlusion.
+        if (gi.prm.w < 0.5)
+        {
+            const float L = max(gi.prm.z, 1.0);
+            const float open = bt < 1e29 ? clamp((bt - 0.5 * L) / (0.5 * L), 0.0, 1.0) : 0.0;
+            ov = ov + (1.0 - ov) * open;
+        }
     }
     const vec4 lv = vec4(sv, ratio, ov, raw.a);
     imageStore(uRtFwd, DS_TEXEL(row), any(isnan(lv)) || any(isinf(lv)) ? vec4(1.0, 1.0, 1.0, 1e-3) : lv);
