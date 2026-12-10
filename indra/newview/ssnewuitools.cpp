@@ -1,6 +1,7 @@
 // #703 The new interface's pin bars (see ssnewuitools.h).
 #include "llviewerprecompiledheaders.h"
 #include "ssnewuitools.h"
+#include "llcallbacklist.h"
 
 #include "llagentcamera.h"
 #include "llcommandindex.h"
@@ -684,7 +685,7 @@ const Tool* toolAt(State* s, int b, int i)
 
 // Runs a pin: a command through its execute function (while enabled), a held one (Speak) toggled when
 // `toggle` (from the top bar or a "more" list), an index entry as the command surface runs it.
-void runTool(const Tool& t, bool toggle)
+void runToolNow(const Tool& t, bool toggle)
 {
     if (LLCommand* c = t.name.empty() ? nullptr : LLCommandManager::instance().getCommand(t.command))
     {
@@ -702,6 +703,13 @@ void runTool(const Tool& t, bool toggle)
             const LLCommandIndex::Entry entry = *e; // running may rebuild the index
             LLCommandIndex::run(entry);
         }
+}
+
+// Pins run at the next idle, never inside the RmlUi click that picked them: a pin that opens a window loads its
+// document, which updates every data model while the click's data-event expression still runs (#1780, #1783).
+void runTool(const Tool& t, bool toggle)
+{
+    doOnIdleOneTime([t, toggle]() { runToolNow(t, toggle); });
 }
 
 void run(int b, int i)

@@ -9,6 +9,7 @@
 #include "llcommandindex.h"
 
 #include "llbuycurrencyhtml.h"
+#include "llcallbacklist.h"
 #include "llfirstuse.h"
 #include "llfloaterreg.h"
 #include "llkeyboard.h"
@@ -1004,9 +1005,8 @@ void showLeft(State* s, int i)
 }
 
 // A command by its id, as the command surface runs it; a classic item the index lacks by itself.
-void runId(const std::string& id, const LLHandle<LLView>& view)
+void runIdNow(const std::string& id, const LLHandle<LLView>& view)
 {
-    SSNewUIMenus::instance().close();
     try
     {
         if (LLCommandIndex* index = SSNewUI::instance().commandIndex())
@@ -1030,6 +1030,16 @@ void runId(const std::string& id, const LLHandle<LLView>& view)
         item->onCommit();
     else
         LL_INFOS("RmlUi") << "New interface: menu item not available now: " << id << LL_ENDL;
+}
+
+// A command chosen in the Menu runs at the next idle, never here: a row is picked from inside its RmlUi click,
+// and a command that opens a window loads its document, which updates every data model -- the Menu's rows,
+// cleared by close() above, are rebuilt and the clicked row's data-event expression is freed while it still
+// runs (#1780, #1783: the crash on opening Outfits from the Menu). As ssNewUIShowProfile / showGroupNow do.
+void runId(const std::string& id, const LLHandle<LLView>& view)
+{
+    SSNewUIMenus::instance().close();
+    doOnIdleOneTime([id, view]() { runIdNow(id, view); });
 }
 
 void askClassic()

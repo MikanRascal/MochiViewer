@@ -1,6 +1,7 @@
 // #703 / #1242 The new interface (see ssnewui.h).
 #include "llviewerprecompiledheaders.h"
 #include "ssnewui.h"
+#include "llcallbacklist.h"
 #include "ssnewuifieldfocus.h" // leaving a field as a click elsewhere does
 #include "ssnewuiwindowkinds.h" // ssNewUIChatFindUnderPointer
 #include "ssnewuimenucatalog.h"
@@ -1359,8 +1360,14 @@ void runRow(size_t i)
             break;
     }
     closePalette();
-    if (!LLCommandIndex::run(entry))
-        LL_WARNS("RmlUi") << "New interface: command not available now: " << entry.label << " (" << entry.path << ")" << LL_ENDL;
+    // at the next idle, never inside the RmlUi event that chose it: a window it opens loads a document, which updates
+    // every data model while the event's data-event expression still runs (#1780, #1783)
+    doOnIdleOneTime([entry]()
+                    {
+                        if (!LLCommandIndex::run(entry))
+                            LL_WARNS("RmlUi") << "New interface: command not available now: " << entry.label << " (" << entry.path << ")"
+                                              << LL_ENDL;
+                    });
 }
 
 // Shift+Enter, or the Pin button: the result pinned to the top bar, or unpinned from it. The
@@ -1937,7 +1944,7 @@ bool SSNewUI::start(Rml::Context* context)
             if (SSNewUITools::instance().clickPointed(id))
                 return; // its panel came out on pointing: the click keeps it
             for(const auto& candidate:gState->pinEntries) if(candidate.id==id)
-            {const auto entry=candidate;LLCommandIndex::run(entry);return;}
+            {const auto entry=candidate;doOnIdleOneTime([entry]() { LLCommandIndex::run(entry); });return;} // (next idle: #1783)
         });
         // A press on a pin: Speak is held as on a pin bar (decision 2); the release comes back to the
         // input view wherever it lands (it takes the mouse while a pin is held).
