@@ -2,35 +2,69 @@
 
 <img src="indra/newview/icons/slipstream/png/slipstream-icon-128.png" width="96" alt="Mochi Viewer">
 
-Mochi Viewer (by ReiWorks) is a third-party viewer for Second Life powered by a GPU-driven Vulkan
-renderer. It is an independent fork of [Slipstream Viewer](https://git.slipstreamviewer.org/sky_line/Slipstream)
-(originally forked from Alchemy Viewer and Linden Lab's Second Life viewer), focused on Vulkan
-GPU/CPU frame-time optimization, native Windows x64 builds, and crowded-scene performance.
+Mochi Viewer (by ReiWorks) is a third-party viewer for Second Life using a GPU-driven Vulkan 1.3
+renderer (legacy OpenGL removed). It is an independent fork of
+[Slipstream Viewer](https://git.slipstreamviewer.org/sky_line/Slipstream) (originally derived from
+Alchemy Viewer and Linden Lab's Second Life viewer) focused on crowded-scene GPU/CPU frame times,
+exposure and transparency accuracy, avatar quality-of-life tools, and native Windows x64 builds.
 
-> This software is not provided or supported by Linden Lab, the makers of Second Life.
-
-> **Status:** beta. Windows x64 and Linux x86_64. See [CHANGELOG.md](CHANGELOG.md) for measured
-> Vulkan performance changes and bug fixes, and report issues on the
+> Not provided or supported by Linden Lab, the makers of Second Life.
+> Beta release for Windows x64 and Linux x86_64. See [CHANGELOG.md](CHANGELOG.md) for measured
+> benchmarks and per-version changes, or report bugs on the
 > [GitHub issue tracker](https://github.com/MikanRascal/MochiViewer/issues).
 
-## Render Engine
+## What Mochi Viewer Adds Over Upstream
 
-The Vulkan renderer owns the scene on the GPU; per-frame CPU work is bounded to streaming deltas
-and recording compute/indirect draw dispatches (legacy OpenGL is removed):
+- **64-bit Visibility Buffer & Compute Material Shading (`RenderVKVisBuf`):**
+  Single-pass `R32G32_UINT` visibility buffer for static and rigged opaque geometry paired with
+  an 8x8 compute material shade pass (`clean_vis_shade.comp`) using analytic perspective-correct
+  barycentrics, `textureGrad`, silhouette-safe 2x2 SpecAA, fused motion vectors, and fused Hanika
+  terminator triangles. Cuts G-buffer + motion + terminator GPU cost by ~5.7x on crowded scenes.
+- **Crowded-Scene Transparency & MBOIT Optimization:**
+  4-moment pipeline specialization (dead-stripping unused 6-moment Hankel paths), hardware
+  bilinear / `textureGather` half-res moments and cutoff, dedicated worn-attachment rigid alpha
+  indirect buffers, early `g_av_alpha_depth` overlapped with async deferred lighting, rigged hair
+  early cutoff, optional UV-space hashed alpha (`RenderVKAvatarHashedAlpha`), and GI sky-miss
+  fallback fixing moving-hair brightness jumps.
+- **Ray Tracing, GI & DLSS Tuning:**
+  Adaptive DLSS Ray Reconstruction spatial pass clamping and checkerboard GI tracing on upscaled
+  desktop frames, stochastic projector shadow budget limits, point-light RT shadows in volumetric
+  fog at all quality tiers, avatar RT BLAS refit cadence throttling, and UUID-staggered frame
+  cadence for mid/far `#632` pelvis-local avatar skin caching.
+- **Highlight-Protected & Dark-Room Auto-Exposure (`RenderVKHighlightProtection`):**
+  14-stop 64-bin log2 surface luminance histogram over the existing 1024 exposure taps. Caps
+  sunlit outdoor highlights (80th-94th percentile) while gating on surface midtones (30th-70th
+  percentile) so bright neon signs in dark indoor venues do not crush scene exposure, plus up to
+  +1.35 stops of bounded dark-room shadow lift.
+- **Six-Tier Bundled Graphics Presets:**
+  Live-switchable presets seeded once without overwriting user edits: `1 - Low Max FPS`,
+  `2 - Mid Fast Raster`, `3 - High RT Daily`, `4 - Ultra Photo`, `5 - Crowd Events`, and
+  `6 - AFK Low Power`, with automatic DLSS-to-FSR 3.1 and RT-to-raster fallbacks.
+- **Multi-Posture Auto Hover Height:**
+  Exact per-vertex skinned standing shoe sole calibration against Havok's contact plane, closed-form
+  structural body ellipsoid calibration for crouch/crawl/kneel/lay/handstand poses (excluding tails,
+  hair, wings, and props), sit reset, `Keep floating poses` clamp, fine-tuning `-` / `+` offset,
+  and AO HUD RLV `@adjustheight` preservation.
+- **Interface & Usability Fixes:**
+  Mochi Dark and Mochi Light themes, online/offline sorting in People, full-resolution zoomable
+  Profile pictures with larger About Me editor, compact Nearby Chat layout, camera-controls layout
+  and minimap dot outline fixes, and nametag visibility/avatar-thumbnail fixes.
 
-- **Persistent GPU scene:** visible faces live in persistent instance, vertex, and index buffers
-  updated only when objects change.
-- **Bindless materials and textures:** descriptor-indexed texture table with async staging,
-  visibility-driven streaming, and VRAM budget enforcement.
-- **Compute culling and multi-draw indirect:** GPU frustum culling, LOD selection, and bucket
-  sorting feeding `vkCmdDrawIndexedIndirectCount`.
-- **Deferred lighting and ray tracing:** hardware ray-traced sun, moon, and projector shadows,
-  global illumination with world-space radiance caching, RT reflections, volumetric fog, and
-  moment-based order-independent transparency (MBOIT) with split transparency lighting.
-- **GPU skinning and animation:** compute pre-skinning, palette evaluation, and rigged vertex
-  welding on the GPU.
-- **Post-processing and upscaling:** HDR tonemapping, bloom, GTAO/SSAO, SSR, DLSS, FSR 3.1,
-  SMAA, and TAA.
+## Core Vulkan Renderer
+
+Inherited from Slipstream and maintained with zero per-object CPU draw loops in world passes:
+
+- **Persistent GPU scene:** visible geometry lives in persistent vertex, index, and instance buffers
+  updated only on scene deltas.
+- **Bindless textures and materials:** descriptor-indexed texture table with async staging,
+  visibility-driven mip streaming, and VRAM budget enforcement.
+- **Compute culling and multi-draw indirect:** GPU frustum/Hi-Z two-phase occlusion culling, LOD
+  selection, and bucket sorting feeding `vkCmdDrawIndexedIndirectCount`.
+- **Deferred lighting and ray tracing:** RT sun, moon, and projector shadows (`VK_KHR_ray_query`),
+  ReSTIR temporal GI with world-space radiance cache, RT reflections, volumetric fog/clouds, and
+  MBOIT / split-volume transparency.
+- **GPU skinning and upscaling:** compute pre-skinning, palette evaluation, rigged vertex welding,
+  HDR tonemapping, bloom, GTAO/RTAO, SSR, DLSS (SR / RR / Frame Generation), FSR 3.1, SMAA, and TAA.
 
 ## Requirements
 
@@ -41,11 +75,12 @@ and recording compute/indirect draw dispatches (legacy OpenGL is removed):
 
 ## Download
 
-Prebuilt packages and SHA-256 checksums are published on
-[GitHub Releases](https://github.com/MikanRascal/MochiViewer/releases).
+Prebuilt Windows installers, portable archives, Linux packages, and SHA-256 checksums are published
+on [GitHub Releases](https://github.com/MikanRascal/MochiViewer/releases).
 
-- **Windows:** unzip `Mochi_<version>_win64.zip` and run `MochiViewer.exe`.
-- User data is stored in `%APPDATA%\MochiViewer` and cache in `%LOCALAPPDATA%\MochiViewer`.
+- **Windows installer:** run `Mochi_<version>_win64_Setup.exe`.
+- **Windows portable:** extract `Mochi_<version>_win64.zip` and run `MochiViewer.exe`.
+- User settings live in `%APPDATA%\MochiViewer` and cache in `%LOCALAPPDATA%\MochiViewer`.
 
 ## Building
 
