@@ -148,6 +148,9 @@ layout(std430, binding = 10) coherent buffer DbgReasons { uint dbg[]; };
 // in the CLOD A/B line.
 #define R_CLSKIP_N      26u
 #define R_CLSKIP_V      27u
+// Enclosing skybox / dome detector (main pass): max far-wall distance from camera (floatBitsToUint)
+// of any 3D opaque static instance (>= 8 m thick on all axes) whose OBB encloses the camera.
+#define R_ENCLOSE_DIST  28u
 
 // RIGGED PRE-SKIN WORK (GPU-driven). For every visible rigged instance the cull
 // reserves a PRIVATE range of skinned vertices (so two instances sharing one mesh
@@ -1453,6 +1456,34 @@ uint cullOne(uint id, out DrawCmd c)
     {
         vec3 wmin, wmax;
         worldAABB(id, wmin, wmax);
+        // Detect enclosing skybox / weather domes (opaque/mask static world whose OBB encloses
+        // the camera, excluding thin slabs < 8 m thick) and report far-wall distance from camera
+        // so the host suppresses sky-color fade whenever the shell reaches into the fade band.
+        if (pc.u_hud_pass == 0u && (_flags & (1u | 2u | 8u | 32u | 512u | 2048u | EXCL_FLAG)) == 0u)
+        {
+            const vec3 cam = pc.u_cam_pos.xyz;
+            if (all(greaterThan(cam, wmin)) && all(lessThan(cam, wmax))
+                && all(greaterThan(wmax - wmin, vec3(8.0))))
+            {
+                const mat4 M = instances[id].model_matrix;
+                const vec3 hc = 0.5 * (instances[id].aabb_min.xyz + instances[id].aabb_max.xyz);
+                const vec3 he = 0.5 * abs(instances[id].aabb_max.xyz - instances[id].aabb_min.xyz);
+                const float sx = length(M[0].xyz), sy = length(M[1].xyz), sz = length(M[2].xyz);
+                const float hx = he.x * sx, hy = he.y * sy, hz = he.z * sz;
+                if (min(hx, min(hy, hz)) >= 4.0)
+                {
+                    const vec3 d = cam - (M * vec4(hc, 1.0)).xyz;
+                    const float dx = abs(dot(d, M[0].xyz)) / max(sx, 1e-6);
+                    const float dy = abs(dot(d, M[1].xyz)) / max(sy, 1e-6);
+                    const float dz = abs(dot(d, M[2].xyz)) / max(sz, 1e-6);
+                    if (dx <= hx && dy <= hy && dz <= hz)
+                    {
+                        const float farReach = max(hx + dx, max(hy + dy, hz + dz));
+                        atomicMax(dbg[R_ENCLOSE_DIST], floatBitsToUint(farReach));
+                    }
+                }
+            }
+        }
         bool _in_view = frustumTest(wmin, wmax);
         demandFromBounds(id, wmin, wmax, _in_view ? 1.0 : 0.25);
         vec3 ext = wmax - wmin;

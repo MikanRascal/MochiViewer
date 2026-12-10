@@ -2398,7 +2398,9 @@ private:
     // 24 / 25: #561 rigged draws at a decimated step / skinned vertices saved (always on)
     // 26 / 27: cluster LOD legacy-skin skip: rigged instances skipped / their skinned vertices
     // (always on; clean_cull.comp R_CLSKIP_*)
-    static constexpr uint32_t NUM_DBG_REASONS = 28;
+    // 28: enclosing skybox/dome reach (float bits; clean_cull.comp R_ENCLOSE_DIST)
+    static constexpr uint32_t kDbgEncloseDist = 28;
+    static constexpr uint32_t NUM_DBG_REASONS = 29;
     // The host readback holds the reasons + extra words copied from other buffers:
     // kDbgRbCacheUsed = rig_alloc.cache_used (word 4 of mRigAlloc) after the main cull.
     static constexpr uint32_t kDbgRbCacheUsed = NUM_DBG_REASONS;

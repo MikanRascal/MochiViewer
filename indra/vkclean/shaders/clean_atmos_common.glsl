@@ -659,7 +659,7 @@ vec3 skyColor(vec3 dir_world)
 float atmosFadeFactor(float view_depth, float far_clip, float frac)
 {
     float x = clamp((view_depth - far_clip * (1.0 - frac)) / max(far_clip * frac, 1e-3), 0.0, 1.0);
-    return pow(x, 1.6);
+    return x * x * x;
 }
 
 // What a fading fragment dissolves into. At or above the horizon the sky is what lies

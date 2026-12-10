@@ -48539,6 +48539,17 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
             }
 #endif
             std::memcpy(si.atmos, mAtmos, sizeof(si.atmos));
+            // Suppress sky-color distance fade when the camera sits inside an enclosing skybox/dome
+            // whose far wall reaches into the active fade band (farReach >= far_clip * (1 - frac)).
+            if (mDbgReadback.mapped && si.atmos[7 * 4 + 3] > 0.f)
+            {
+                const uint32_t* d = reinterpret_cast<const uint32_t*>(mDbgReadback.mapped);
+                float encReach = 0.f;
+                std::memcpy(&encReach, &d[kDbgEncloseDist], sizeof(encReach));
+                const float fadeStart = mLightInfoCPU.zinfo[1] * (1.f - si.atmos[7 * 4 + 3]);
+                if (std::isfinite(encReach) && encReach >= fadeStart)
+                    si.atmos[7 * 4 + 3] = 0.f;
+            }
             fillAtmosK(si);   // (#816: the haze's per-frame constants, from si.atmos)
             // Volumetric fog (#718): its self-contained block (zeros = off: no consumer applies).
             {

@@ -1865,6 +1865,23 @@ Now: [STATUS].
             width="250"
             left="334"
             top="652" />
+          <slider
+            control_name="RenderVKDistanceFade"
+            decimal_digits="2"
+            follows="left|top"
+            height="16"
+            increment="0.05"
+            initial_value="0.15"
+            label="Distance fade:"
+            label_width="95"
+            layout="topleft"
+            min_val="0.0"
+            max_val="0.6"
+            name="DistanceFade"
+            tool_tip="Fraction of draw distance over which far objects fade into the sky at the far clip (0 disables; automatically disabled inside enclosing skyboxes)."
+            width="260"
+            left="334"
+            top="676" />
           <check_box
             control_name="RenderVKVolumetricClouds"
             height="16"
