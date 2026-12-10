@@ -85,6 +85,9 @@ class ViewerManifest(LLManifest):
                 # ... and the default camera position settings
                 self.path("camera")
 
+                # ... and the bundled graphics preset suite
+                self.path("graphic")
+
                 # ... and the entire windlight directory
                 self.path("windlight")
 

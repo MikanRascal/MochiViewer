@@ -102,6 +102,7 @@ static void audit_bundled_looks(const std::vector<std::string>& whitelist)
 LLPresetsManager::LLPresetsManager()
 {
     copyDefaultLooks();
+    copyDefaultGraphics();
 
 #if !LL_RELEASE_FOR_DOWNLOAD
     // Developer check, not a runtime one: it verifies that files in the source
@@ -285,6 +286,71 @@ void LLPresetsManager::copyDefaultLooks()
     }
 }
 
+void LLPresetsManager::copyDefaultGraphics()
+{
+    // Seed each bundled graphics preset once per filename without overwriting
+    // existing user presets. Recorded in SEEDED_GRAPHIC_FILE so user-deleted
+    // presets stay deleted while presets added in later releases still seed.
+    const std::string user_dir = getPresetsDir(PRESETS_GRAPHIC);
+    const std::string app_dir  = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, PRESETS_GRAPHIC);
+    const std::string record   = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, SEEDED_GRAPHIC_FILE);
+
+    LLSD seeded;
+    if (LLFile::isfile(record))
+    {
+        llifstream in(record);
+        if (in.is_open())
+        {
+            LLSDSerialize::fromXML(seeded, in);
+        }
+    }
+    if (!seeded.isMap())
+    {
+        seeded = LLSD::emptyMap();
+    }
+
+    bool        changed = false;
+    std::string file;
+    LLDirIterator app_iter(app_dir, "*.xml");
+    while (app_iter.next(file))
+    {
+        if (seeded.has(file))
+        {
+            continue;
+        }
+
+        const std::string dst = gDirUtilp->add(user_dir, file);
+        if (!LLFile::isfile(dst))
+        {
+            LL_INFOS("Presets") << "Seeding bundled graphics preset '" << file << "'" << LL_ENDL;
+            if (!LLFile::copy(gDirUtilp->add(app_dir, file), dst))
+            {
+                LL_WARNS("Presets") << "Could not seed bundled graphics preset '" << file
+                                    << "'; leaving it for the next run" << LL_ENDL;
+                continue;
+            }
+        }
+
+        seeded.insert(file, true);
+        changed = true;
+    }
+
+    if (changed)
+    {
+        llofstream out(record.c_str());
+        if (out.is_open())
+        {
+            LLPointer<LLSDFormatter> formatter = new LLSDXMLFormatter();
+            formatter->format(seeded, out, LLSDFormatter::OPTIONS_PRETTY);
+            out.close();
+        }
+        else
+        {
+            LL_WARNS("Presets") << "Could not write the seeded-graphics record at " << record << LL_ENDL;
+        }
+    }
+}
+
 void LLPresetsManager::startWatching(const std::string& subdirectory)
 {
     if (PRESETS_CAMERA == subdirectory)
@@ -402,6 +468,7 @@ void LLPresetsManager::loadPresetNamesFromDir(const std::string& subdirectory, p
 
     mPresetNames.clear();
 
+    bool saw_graphic_default = false;
     LLDirIterator dir_iter(dir, "*.xml");
     bool found = true;
     while (found)
@@ -438,25 +505,34 @@ void LLPresetsManager::loadPresetNamesFromDir(const std::string& subdirectory, p
                 }
                 else
                 {
-                    switch (default_option)
-                    {
-                    case DEFAULT_SHOW:
-                        mPresetNames.push_back(LLTrans::getString(PRESETS_DEFAULT));
-                        break;
-
-                    case DEFAULT_TOP:
-                        mPresetNames.push_front(LLTrans::getString(PRESETS_DEFAULT));
-                        break;
-
-                    case DEFAULT_HIDE:
-                    default:
-                        break;
-                    }
+                    saw_graphic_default = true;
                 }
             }
             if (IS_LOOKS)
             {
                 mPresetNames.push_back(name);
+            }
+        }
+    }
+
+    if (IS_GRAPHIC)
+    {
+        mPresetNames.sort(LLStringUtil::precedesDict);
+        if (saw_graphic_default)
+        {
+            switch (default_option)
+            {
+            case DEFAULT_SHOW:
+                mPresetNames.push_back(LLTrans::getString(PRESETS_DEFAULT));
+                break;
+
+            case DEFAULT_TOP:
+                mPresetNames.push_front(LLTrans::getString(PRESETS_DEFAULT));
+                break;
+
+            case DEFAULT_HIDE:
+            default:
+                break;
             }
         }
     }

@@ -1,5 +1,33 @@
 # Mochi Viewer Changelog
 
+## v1.7.5 (2026-12-10)
+
+### Bundled Graphics Preset Suite
+- **Six live-switchable hardware and workload presets (`llpresetsmanager.h/.cpp`, `viewer_manifest.py`, `CMakeLists.txt`, `app_settings/graphic/*.xml`):**
+  - Added once-per-filename preset seeding (`copyDefaultGraphics()`, tracked in `graphic_presets_seeded.xml` so user edits and deletions persist while new presets reach upgrading users) and deterministic alphabetical ordering in `LLPresetsManager::loadPresetNamesFromDir()` while keeping `Default` pinned per `EDefaultOptions`.
+  - Shipped six symmetrical 84-key presets that switch live without restart and leave monitor HDR calibration, VSync, frame generation, VRAM cap, color grading, and rez effects untouched:
+    - `1 - Low Max FPS`: integrated GPUs / 4 GB laptops (pure raster, shadows/SSAO/SSR/volumetrics off, `64 m` draw, `1024 px` BC1/BC3 textures, DLSS/FSR Performance).
+    - `2 - Mid Fast Raster`: mid-range 6-8 GB GPUs (pure raster, sun + projector shadow maps, medium GTAO, SSR, physical sky, `128 m` draw, adaptive BC7/BC1 compression, DLSS/FSR Balanced).
+    - `3 - High RT Daily`: high-end RT GPUs (RT sun + stochastic projector shadows at `0.5x` mask scale / `0.03` softness, ReSTIR temporal GI checkerboard, hybrid RT reflections, DLSS Super Resolution Quality with FSR Quality fallback, low volumetric fog with point-light RT shadows, mirrors, `128 m` draw).
+    - `4 - Ultra Photo`: flagship GPUs and snapshots (native DLAA / FSR Native AA, Auto DLSS Ray Reconstruction, `1.0x` RT shadow mask, full-rate temporal + spatial GI, RTAO, raytraced probes, high volumetric fog + volumetric clouds, CoR skinning, full-res MBOIT, `256 m` draw, BC7 HQ).
+    - `5 - Crowd Events`: packed clubs and shopping events (pure raster, sun-only opaque-avatar shadows, `96 m` draw, 10 full avatars, low-res particles, compact split-blend volume, DLSS/FSR Balanced).
+    - `6 - AFK Low Power`: idle / background (`15 FPS` cap, `48 m` draw, 3 full avatars, `512 px` textures, shadows/reflections/SSAO/water off, DLSS/FSR Ultra Performance).
+  - DLSS upscaler presets (`7-11`) fall back automatically to the matching AMD FSR 3.1 mode (`1-5`) on non-DLSS GPUs, and RT lighting switches fall back to raster shadow maps, probes, and GTAO on non-RT GPUs.
+
+### Exposure & Rendering Fixes
+- **Highlight-protected auto-exposure (`clean_exposure.comp`, `llcleanrenderervk.cpp`, `settings.xml`, `floater_preferences_graphics_advanced.xml`, `ssnewuiprefscatalog.h`):**
+  - Added `RenderVKHighlightProtection` (default on) using a 64-bin log2 surface luminance histogram over the existing 1024 exposure taps; meters the geometric mean of the 80th-94th percentile non-sky surface band (`target = 0.95` linear) so bright signs, sunlit walls, and dark-background neon do not blow out scene exposure.
+- **Visibility-buffer foliage flicker fix (`llcleanrenderervk.cpp`):**
+  - Gated `mVisPipe[4]` in `g_pre_static` on `mBlendGbufNow && !occl2Now` and moved `mVisPipe[4]` (`mCmd[BUCKET_ALPHA]` stream 5 and `mAlphaPost[0]` stream 6) into `g_prepass_p2` after `recordOcclusion2Test` finishes compacting both static alpha command buffers in place, eliminating stale-index white flashes and mis-sampled textures on near-opaque alpha foliage under VisBuf + Occl2.
+- **Off-axis `F_FOLLOW_VELOCITY` particle alignment (`clean_particle.vert`):**
+  - Projected particle velocity orthogonal to the per-particle view ray `normalize(p.pos_age.xyz - pc.u_cam_time.xyz)` on perspective views instead of screen-center `cam_fwd`, fixing diagonally elongated particle fans at steep or off-axis angles.
+
+### Crowded-Scene Transparency Performance
+- **Worn-attachment static alpha split & early `g_av_alpha_depth` (`clean_alpha_sort.comp`, `clean_alpha_sort_large.comp`, `clean_occl2.comp`, `clean_mb_mom_depth.frag`, `clean_draw.frag`, `llcleanalphamboitvk.h/.cpp`, `llcleanrenderervk.h/.cpp`):**
+  - Added dedicated worn-attachment rigid alpha indirect buffers (`mAlphaAvCmd`, slots `19`/`20`, `NUM_COUNTERS = 21`) preserving `gl_DrawID` and filtering water/HUD/invisible draws from `drawMayReflect()`.
+  - Fixed `avDepthEarlyWant` evaluation timing so `g_av_alpha_depth` overlaps async deferred lighting and builds half-res `mMomAvDepth` (`min(2x2)` without `#731` push-back) for hardware Early-Z on `P_MOMENTS_RIG` before MBOIT moments; gated `bsDepthKeep()` discard in `clean_draw.frag` to `CLEAN_BS_PICK`.
+  - Verified on RTX 4080 Laptop (`25` avatars, `74-241` lights, `Daily` preset): frame GPU total dropped from `31.6-36.1 ms` to `24.7 ms`, `g_av_alpha_depth` dropped from `1.32 ms` to `0.80-0.87 ms` running ahead of `g_p2_mb_moments`, and `g_p2_post_static_av` dropped to `0.000 ms`.
+
 ## v1.7.4 (2026-12-10)
 
 ### Bug Fixes

@@ -43,6 +43,9 @@ static const std::string PRESETS_LOOKS = "looks";
 /// deleted stays deleted. Lives in the user settings root and NOT in the looks
 /// directory, because anything named *.xml in there is enumerated as a Look.
 static const std::string SEEDED_LOOKS_FILE = "looks_seeded.xml";
+// Tracks which bundled graphics presets have already been seeded into user_settings.
+// Kept outside presets/graphic so *.xml enumeration does not list it as a preset.
+static const std::string SEEDED_GRAPHIC_FILE = "graphic_presets_seeded.xml";
 static const std::string PRESETS_REAR = "Rear";
 static const std::string PRESETS_FRONT = "Front";
 static const std::string PRESETS_SIDE = "Side";
@@ -122,6 +125,7 @@ public:
     void cameraSettingChanged();
     void looksSettingChanged();
     void copyDefaultLooks();
+    void copyDefaultGraphics();
 
     std::vector<boost::signals2::connection> mGraphicsChangedSignals;
     std::vector<boost::signals2::connection> mCameraChangedSignals;

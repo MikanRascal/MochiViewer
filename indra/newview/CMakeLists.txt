@@ -2968,6 +2968,12 @@ set(viewer_APPSETTINGS_FILES
     app_settings/viewer_presets/firestorm.xml
     app_settings/viewer_presets/secondlife.xml
     app_settings/viewer_presets/slipstream.xml
+    app_settings/graphic/1%20-%20Low%20Max%20FPS.xml
+    app_settings/graphic/2%20-%20Mid%20Fast%20Raster.xml
+    app_settings/graphic/3%20-%20High%20RT%20Daily.xml
+    app_settings/graphic/4%20-%20Ultra%20Photo.xml
+    app_settings/graphic/5%20-%20Crowd%20Events.xml
+    app_settings/graphic/6%20-%20AFK%20Low%20Power.xml
     app_settings/gamecontrollerdb.txt
     app_settings/message.xml
     ${CMAKE_SOURCE_DIR}/../scripts/messages/message_template.msg
