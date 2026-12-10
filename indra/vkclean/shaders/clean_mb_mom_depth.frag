@@ -9,20 +9,31 @@
 #define MB_SET 2
 #include "clean_mboit.glsl"
 layout(set = 0, binding = 40) uniform sampler2DArray uBlendSceneDepth;
+layout(set = 0, binding = 69) uniform sampler2DArray uAvDepth;
 
 void main()
 {
     const ivec2 px = ivec2(gl_FragCoord.xy);
-    const ivec2 res = textureSize(uBlendSceneDepth, 0).xy;
+    const bool avMode = (g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u;
+    const ivec2 res = avMode ? textureSize(uAvDepth, 0).xy : textureSize(uBlendSceneDepth, 0).xy;
     float zO;
     if (mb.sizes.z != 0u)
     {
-        const vec4 z4 = textureGather(uBlendSceneDepth, vec3((vec2(px * 2) + 1.0) / vec2(res), 0.0), 0);
+        const vec3 uv = vec3((vec2(px * 2) + 1.0) / vec2(res), 0.0);
+        const vec4 z4 = avMode ? textureGather(uAvDepth, uv, 0) : textureGather(uBlendSceneDepth, uv, 0);
         zO = min(min(z4.x, z4.y), min(z4.z, z4.w));
     }
     else
     {
-        zO = texelFetch(uBlendSceneDepth, ivec3(clamp(px, ivec2(0), res - 1), 0), 0).r;
+        const ivec3 tc = ivec3(clamp(px, ivec2(0), res - 1), 0);
+        zO = avMode ? texelFetch(uAvDepth, tc, 0).r : texelFetch(uBlendSceneDepth, tc, 0).r;
+    }
+    if (avMode)
+    {
+        // Avatar alpha depth uses exact reversed-Z >= in P_SHADE_RIG (no #731 push-back);
+        // min(2x2) is conservative so no fragment visible in any of the 4 full-res pixels is culled.
+        gl_FragDepth = zO;
+        return;
     }
     float zOut = 0.0;
     if (zO > 0.0)

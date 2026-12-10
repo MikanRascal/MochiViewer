@@ -101,7 +101,16 @@ struct Material {
 };
 layout(std430, binding = 14) readonly buffer Materials { Material materials[]; };
 layout(std430, binding = 15) writeonly buffer CmdAlphaFront { DrawCmd cmd_alpha_front[]; };
+// Avatar-only static alpha lists (2 regions of pc.u_cap: [0] pre static, [1] post static).
+// Preserves gl_DrawID against g_bs_front (instanceCount = 0 on non-avatar draws), while
+// counters[AV_PRE_SLOT / AV_POST_SLOT] stays 0 when no worn rigid alpha draws exist.
+layout(std430, binding = 16) writeonly buffer CmdAlphaAv { DrawCmd cmd_alpha_av[]; };
 const uint SORT_REFL_ONLY = 8u;   // pc.u_pad bit 3 (mode 0): zero matte draws in cmd_alpha_pick / cmd_alpha_front
+
+bool avatarStaticFace(uint flags)
+{
+    return (flags & 8u) == 0u && ((((flags & 1u) != 0u) && (flags & 524288u) == 0u) || (flags & 512u) != 0u);
+}
 
 // Conservative superset of clean_draw.frag bsPickReflects: true if any texel of the material may qualify as reflective.
 // Normal maps only multiply legacy spec_color_gloss.a down, so they never make a zero-gloss material reflective.
@@ -116,8 +125,13 @@ bool matMayReflect(Material m)
 }
 bool drawMayReflect(uint instId)
 {
+    const uint flags = instances[instId].flags;
+    if ((flags & (2048u | 8u)) != 0u) return false;
     const uint mid = instances[instId].material_id;
-    return mid < uint(materials.length()) && matMayReflect(materials[mid]);
+    if (mid >= uint(materials.length())) return false;
+    const Material m = materials[mid];
+    if (m.base_color_factor.a * instances[instId].tint.a < 0.004) return false;
+    return matMayReflect(m);
 }
 bool frontDropRiggedFar(uint instId, uint k0)
 {
@@ -126,8 +140,10 @@ bool frontDropRiggedFar(uint instId, uint k0)
     if ((instances[instId].flags & 8192u) != 0u) return false;
     return (0x7FFFFFFFu - (k0 & 0x7FFFFFFFu)) > (floatBitsToUint(36.0) >> 1u);
 }
-const uint WATER_SLOT = 17u;   // = LLCleanRendererVK::WATER_LIST_SLOT
-const uint EXCL_SLOT  = 18u;   // = LLCleanRendererVK::EXCL_LIST_SLOT
+const uint WATER_SLOT   = 17u;   // = LLCleanRendererVK::WATER_LIST_SLOT
+const uint EXCL_SLOT    = 18u;   // = LLCleanRendererVK::EXCL_LIST_SLOT
+const uint AV_PRE_SLOT  = 19u;   // = LLCleanRendererVK::AV_PRE_SLOT
+const uint AV_POST_SLOT = 20u;   // = LLCleanRendererVK::AV_POST_SLOT
 const uint KEY_WATER  = 0xFFFFFFFEu;   // after every post-water key ...
 const uint KEY_EXCL   = 0xFFFFFFFFu;   // ... (post keys are clamped below these)
 
@@ -230,6 +246,7 @@ shared uint s_pre;
 shared uint s_water;
 shared uint s_nw, s_ne;   // F2 lists: sorted water / exclusion draws
 shared uint s_tw, s_te;   // F2 lists: water / exclusion in the unsorted overflow tail
+shared uint s_av_pre, s_av_post;   // mode 0 static: worn rigid avatar draw counts
 shared uint s_nf;          // mode 4 overflow: the face's entries gathered so far
 shared uint s_sc[1024];    // mode 4: per-thread counts, scanned
 
@@ -690,7 +707,7 @@ void main()
         }
         s_k0[i] = k0; s_k1[i] = k1;
     }
-    if (lid == 0u) { s_pre = 0u; s_water = 0u; s_nw = 0u; s_ne = 0u; s_tw = 0u; s_te = 0u; }
+    if (lid == 0u) { s_pre = 0u; s_water = 0u; s_nw = 0u; s_ne = 0u; s_tw = 0u; s_te = 0u; s_av_pre = 0u; s_av_post = 0u; }
     barrier();
 
     // Bitonic sort, ascending on (k0, k1).
@@ -744,7 +761,18 @@ void main()
         DrawCmd c = cand[s_k1[i]];
         if (i < pre)
         {
-            if (rigged) cmd_r_alpha[i] = c; else cmd_alpha[i] = c;
+            if (rigged) cmd_r_alpha[i] = c;
+            else
+            {
+                cmd_alpha[i] = c;
+                if (pick_out)
+                {
+                    DrawCmd cav = c;
+                    if (avatarStaticFace(instances[c.firstInstance].flags)) atomicAdd(s_av_pre, 1u);
+                    else cav.instanceCount = 0u;
+                    cmd_alpha_av[i] = cav;
+                }
+            }
             if (pick_out)
             {
                 DrawCmd cf = c;
@@ -757,7 +785,18 @@ void main()
         else if (water_out) cmd_water[i - pre] = c;   // mode 3 split: everything past pre is water
         else if (i < wbeg)
         {
-            if (rigged) cmd_r_alpha_post[i - pre] = c; else cmd_alpha_post[i - pre] = c;
+            if (rigged) cmd_r_alpha_post[i - pre] = c;
+            else
+            {
+                cmd_alpha_post[i - pre] = c;
+                if (pick_out)
+                {
+                    DrawCmd cav = c;
+                    if (avatarStaticFace(instances[c.firstInstance].flags)) atomicAdd(s_av_post, 1u);
+                    else cav.instanceCount = 0u;
+                    cmd_alpha_av[pc.u_cap + (i - pre)] = cav;
+                }
+            }
             if (pick_out)
             {
                 DrawCmd cf = c;
@@ -796,7 +835,17 @@ void main()
         DrawCmd c = loadCmd(rigged, i);
         const uint post_idx = (wbeg - pre) + (i - m);
         if (rigged) cmd_r_alpha_post[post_idx] = c;
-        else        cmd_alpha_post[post_idx] = c;
+        else
+        {
+            cmd_alpha_post[post_idx] = c;
+            if (pick_out)
+            {
+                DrawCmd cav = c;
+                if (avatarStaticFace(instances[c.firstInstance].flags)) atomicAdd(s_av_post, 1u);
+                else cav.instanceCount = 0u;
+                cmd_alpha_av[pc.u_cap + post_idx] = cav;
+            }
+        }
         if (pick_out)
         {
             DrawCmd cf = c;
@@ -816,8 +865,14 @@ void main()
     barrier();
     if (lid == 0u)
     {
+        const uint post_total = (wbeg - pre) + (n - m);
         counters[bucket]   = pre;
-        counters[post_ctr] = (wbeg - pre) + (n - m);
+        counters[post_ctr] = post_total;
+        if (pick_out && !rigged)
+        {
+            counters[AV_PRE_SLOT]  = s_av_pre  > 0u ? pre : 0u;
+            counters[AV_POST_SLOT] = s_av_post > 0u ? post_total : 0u;
+        }
         if (lists) { counters[WATER_SLOT] = nw + s_tw; counters[EXCL_SLOT] = ne + s_te; }
     }
 }

@@ -457,6 +457,12 @@ bool LLCleanAlphaMBOITVK::ensureTargets(VkDeviceContext* ctx, uint32_t mode, uin
             ok = mMomDepth.image != VK_NULL_HANDLE;
             if (ok) ctx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mMomDepth.image, "mboitMomentsDepth");
         }
+        if (ok && half)
+        {
+            // Optional half-res avatar depth bound for P_MOMENTS_RIG early-Z (OOM falls back to mMomDepth).
+            mMomAvDepth = ctx->createImage2D(mw, mh, mDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+            if (mMomAvDepth.image) ctx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mMomAvDepth.image, "mboitMomentsAvDepth");
+        }
         if (ok) ok = allocSlot(mSide[0], 0u);
         if (ok && mSide[1].dset && mSide[1].scanSet)
         {
@@ -495,7 +501,7 @@ uint64_t LLCleanAlphaMBOITVK::targetBytes() const
     const uint64_t fnB = mNearFnFormat == VK_FORMAT_R16_UNORM ? 2u : 4u;
     const uint64_t tileB = mSide[0].tiles.buffer ? (16u + (uint64_t)mTilesX * mTilesY * 4u) : 0u;
     const uint64_t slots = mDualSlot ? 2u : 1u;
-    const uint64_t shared = mpx * 4u + px * (8u + 8u + 2u);
+    const uint64_t shared = mpx * (mMomAvDepth.image ? 8u : 4u) + px * (8u + 8u + 2u);
     const uint64_t perSlot = mpx * (16u + (mMode == 2u ? 16u : 8u) + 4u + (mHalf ? 4u : 0u)) + px * (fnB + 4u) + tileB;
     return shared + perSlot * slots;
 }
@@ -619,6 +625,38 @@ void LLCleanAlphaMBOITVK::recordMomentsDepth(VkCommandBuffer cmd)
     mbSubmitBarriers(cmd, nullptr, 0, &post, 1);
 }
 
+void LLCleanAlphaMBOITVK::recordMomentsAvDepth(VkCommandBuffer cmd)
+{
+    if (!mReady || !mLive[P_MOM_DEPTH] || !mMomAvDepth.image || !mSide[0].dset) return;
+    const VkImageMemoryBarrier2 pre = mbImgBarrier(
+        mMomAvDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        kDepthStages, 0,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    mbSubmitBarriers(cmd, nullptr, 0, &pre, 1);
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = mMomAvDepth.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {mMw, mMh}}; ri.layerCount = 1;
+    ri.pDepthAttachment = &da;
+    vkCmdBeginRendering(cmd, &ri);
+    const VkViewport vp{0.f, 0.f, (float)mMw, (float)mMh, 0.f, 1.f};
+    const VkRect2D sc{{0, 0}, {mMw, mMh}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLive[P_MOM_DEPTH]);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLayout, 2, 1, &mSide[0].dset, 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    const VkImageMemoryBarrier2 post = mbImgBarrier(
+        mMomAvDepth.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    mbSubmitBarriers(cmd, nullptr, 0, &post, 1);
+}
+
 void LLCleanAlphaMBOITVK::beginMoments(VkCommandBuffer cmd)
 {
     SideTargets& s = mSide[mCurSlot];
@@ -689,9 +727,10 @@ void LLCleanAlphaMBOITVK::beginMoments(VkCommandBuffer cmd)
     vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
-void LLCleanAlphaMBOITVK::endMoments(VkCommandBuffer cmd)
+void LLCleanAlphaMBOITVK::endMoments(VkCommandBuffer cmd, bool publish)
 {
     vkCmdEndRendering(cmd);
+    if (!publish) return;
     const SideTargets& s = mSide[mCurSlot];
     const VkImageLayout cLayout = colorLayout();
     const VkImageLayout rLayout = readLayout();
@@ -704,6 +743,43 @@ void LLCleanAlphaMBOITVK::endMoments(VkCommandBuffer cmd)
                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     mbSubmitBarriers(cmd, nullptr, 0, ib, 3);
+}
+
+void LLCleanAlphaMBOITVK::resumeMomentsOver(VkCommandBuffer cmd, VkImageView depth, VkImageLayout depthLayout)
+{
+    const SideTargets& s = mSide[mCurSlot];
+    const VkImageLayout cLayout = colorLayout();
+    const VkImage momImgs[3] = {s.momA.image, s.momB.image, s.nearImg.image};
+    const VkImageView momViews[3] = {s.momA.view, s.momB.view, s.nearImg.view};
+    VkImageMemoryBarrier2 ib[3]{};
+    for (uint32_t i = 0; i < 3u; ++i)
+        ib[i] = mbImgBarrier(momImgs[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                             cLayout, cLayout,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+    mbSubmitBarriers(cmd, nullptr, 0, ib, 3);
+    VkRenderingAttachmentInfo ca[3]{};
+    for (uint32_t i = 0; i < 3u; ++i)
+    {
+        ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca[i].imageView = momViews[i];
+        ca[i].imageLayout = cLayout;
+        ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = depth; da.imageLayout = depthLayout;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {mMw, mMh}}; ri.layerCount = 1;
+    ri.colorAttachmentCount = 3; ri.pColorAttachments = ca;
+    ri.pDepthAttachment = &da;
+    vkCmdBeginRendering(cmd, &ri);
+    const VkViewport vp{0.f, 0.f, (float)mMw, (float)mMh, 0.f, 1.f};
+    const VkRect2D sc{{0, 0}, {mMw, mMh}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
 void LLCleanAlphaMBOITVK::recordCutoff(VkCommandBuffer cmd)
@@ -954,6 +1030,7 @@ void LLCleanAlphaMBOITVK::freeTargets()
     for (GpuImage& t : mShade)
         if (t.image) { mCtx->destroyImage(t); t = GpuImage{}; }
     if (mMomDepth.image) { mCtx->destroyImage(mMomDepth); mMomDepth = GpuImage{}; }
+    if (mMomAvDepth.image) { mCtx->destroyImage(mMomAvDepth); mMomAvDepth = GpuImage{}; }
     for (SideTargets& s : mSide) freeSlotTargets(s);
     mMode = 0; mW = mH = mMw = mMh = mTilesX = mTilesY = 0;
     mHalf = false;

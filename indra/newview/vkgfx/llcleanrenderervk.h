@@ -376,7 +376,7 @@ public:
     bool snapAvatarLayerNow() const { return mSnapMatte; }
     // (#1328 diagnostics: the main view's cull counters of the warm-up, logged by snapMatteEnd
     //  beside the last avatar-only recording's)
-    uint32_t mSnapWarmCounts[19] = {};   // (= NUM_COUNTERS: every cull counter slot)
+    uint32_t mSnapWarmCounts[21] = {};   // (= NUM_COUNTERS: every cull counter slot)
     bool     mSnapWarmCountsValid = false;
     static constexpr uint32_t kCullAvatarsOnly = 262144u;
     // False: the layer's pipelines do not exist; no sequence may start (before any allocation).
@@ -2276,13 +2276,16 @@ private:
     // Alpha ordering (clean_alpha_sort.comp): post-water alpha draws (0 static, 1
     // rigged); counters[6]/[7] hold their counts, [2]/[5] the pre-water counts. The
     // double-sided buckets 6..9 count in slots 8..11 (counterSlot, = clean_cull.comp).
-    static constexpr uint32_t NUM_COUNTERS = 19;
+    static constexpr uint32_t NUM_COUNTERS = 21;
     static constexpr uint32_t counterSlot(uint32_t b) { return b < 6 ? b : b + 2; }
     // [F2 waterlists] slots 17 / 18: the alpha sort's dedicated WATER and EXCLUSION
     // (invisiprim) lists (mWaterList / mExclList; clean_alpha_sort*.comp). The cull
     // never writes them (the frame's counter fill zeroes them).
     static constexpr uint32_t WATER_LIST_SLOT = 17;
     static constexpr uint32_t EXCL_LIST_SLOT  = 18;
+    // Avatar-only static alpha counts (slots 19 / 20: 0 when no worn rigid alpha exists, else pre / post count).
+    static constexpr uint32_t AV_PRE_SLOT     = 19;
+    static constexpr uint32_t AV_POST_SLOT    = 20;
     // (the probe counter blocks keep their funnel counts past every counter slot)
     static_assert(NUM_COUNTERS <= 28, "probe counter block: slots 28..30 are the probe funnel counts");
     // REDUCED-DETAIL TIER (#31): the main cull places a no-shadow avatar's rigged draws
@@ -2332,6 +2335,9 @@ private:
     // with instanceCount = 0 on matte draws), emitted at binding 15 by c_alpha_sort / c_alpha_sort_large
     // and compacted for static rows 4/5 at binding 21 by clean_occl2.comp.
     GpuBuffer mAlphaFrontCmd{};
+    // Avatar-only static alpha lists (2 x mBucketCap: [0] pre static, [1] post static) with
+    // instanceCount = 0 on non-avatar draws; skips non-avatar VS work in g_av_alpha_depth and g_p2_*_static_av.
+    GpuBuffer mAlphaAvCmd{};
     // F2 (RenderVKWaterLists): the main sort scatters water and invisiprims out of the
     // static alpha lists into these (alpha-sort bindings 11 / 12, counters
     // WATER_LIST_SLOT / EXCL_LIST_SLOT); the water / exclusion pipes draw only them.
@@ -3330,8 +3336,8 @@ private:
     GpuBuffer        mOccl2Cand{}, mOccl2Meta{}, mOccl2Wg{}, mOccl2List{}, mOccl2Count{}, mOccl2Vis{}, mOccl2Stats{};
     uint32_t         mOccl2Cap = 0;           // bucket capacity the per-row scratch is sized for
     uint32_t         mOccl2InstCap = 0;       // instance capacity of cand / vis
-    VkBuffer         mOccl2Bound[13] = {};
-    uint64_t         mOccl2BoundSerial[13] = {};
+    VkBuffer         mOccl2Bound[14] = {};
+    uint64_t         mOccl2BoundSerial[14] = {};
     VkImageView      mOccl2HizView = VK_NULL_HANDLE;
     uint32_t         mOccl2Stamp = 2;         // this frame's stamp (vis == stamp - 1: visible last frame)
     bool             mOccl2Valid = false;     // last frame ran the test (or a cut-frame seed) with this camera
@@ -6396,6 +6402,7 @@ private:
     // FS for worn rigid attachments via draw set 0 binding 69, the K lists). The main depth -- and
     // every consumer of it: lighting, SSR, haze, DoF, motion, pick, vis reuse -- never sees them.
     static constexpr uint32_t kPushAvDepthPre = 0x40000000u;
+    static constexpr uint32_t kPushMbExactDepth = 0x00800000u;
     GpuImage         mAvDepth{};
     bool             mAvDepthNow = false;      // this recording: mAvDepth is built and the avatar draws test it
     float            mAvDepthT = 2.f;          // this recording's threshold (> 1: off)

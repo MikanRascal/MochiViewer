@@ -121,9 +121,12 @@ public:
     // already in the driver): the renderer parks the module until pipelinesPending() is false.
     // Binds the module's set (set 2 of its layout).
     void bindSet(VkCommandBuffer cmd) const;
-    void recordMomentsDepth(VkCommandBuffer cmd);   // conservative opaque depth bound at moment resolution
+    void recordMomentsDepth(VkCommandBuffer cmd);     // conservative opaque depth bound at moment resolution
+    void recordMomentsAvDepth(VkCommandBuffer cmd);   // conservative avatar depth bound at moment resolution
+    VkImageView momentsAvDepthView() const { return mMomAvDepth.view; }
     void beginMoments(VkCommandBuffer cmd);   // sets viewport / scissor to the moment size
-    void endMoments(VkCommandBuffer cmd);
+    void endMoments(VkCommandBuffer cmd, bool publish = true);
+    void resumeMomentsOver(VkCommandBuffer cmd, VkImageView depth, VkImageLayout depthLayout);
     void recordCutoff(VkCommandBuffer cmd);   // the draw sets 0 / 1 and the main view push are the caller's
     void beginShade(VkCommandBuffer cmd);     // viewport / scissor: the caller's (render size)
     void endShade(VkCommandBuffer cmd, bool publish = true);
@@ -188,6 +191,7 @@ private:
     // conservative opaque depth bound (mMomDepth). Per-side moments/cutoff live in mSide[0..1].
     GpuImage    mShade[kShadeTargets];
     GpuImage    mMomDepth;
+    GpuImage    mMomAvDepth;
     SideTargets mSide[kSlots];
     uint32_t    mCurSlot = 0;
     bool        mDualSlot = false;

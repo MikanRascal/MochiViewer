@@ -1863,7 +1863,10 @@ void main()
     else if (!bsMbRiggedCutoffKeep()) discard;
 #endif
 #else
-    if (!mbDepthKeep()) discard;
+    if ((g_draw_push.pad0 & MB_EXACT_DEPTH_PUSH) == 0u)
+    {
+        if (!mbDepthKeep()) discard;
+    }
 #endif
     const bool blendSaved = false;
 #ifdef CLEAN_MB_MOMENTS
@@ -1873,9 +1876,10 @@ void main()
 #elif defined(CLEAN_BS_FRONT)
     // Split transparency stages B1 / B2 (1x1 rate, no AlphaK): exact 1x1 opaque-depth tolerance without
     // gl_SampleMask or AlphaK atomics so stage B1 (pick) keeps hardware Early-Z / Hi-Z rejection.
-    if (!bsDepthKeep()) discard;
+    // Stage B2 already passed early_fragment_tests EQUAL against B1's mFrontDepth, so bsDepthKeep is B1-only.
     const bool blendSaved = false;
 #ifdef CLEAN_BS_PICK
+    if (!bsDepthKeep()) discard;
     bsPickMain();    // (split transparency stage B1: the nearest qualifying layer's depth)
 #else
     bsFrontMain(materials[v_material_id]);   // (split transparency stage B2: the front surface, no lighting)

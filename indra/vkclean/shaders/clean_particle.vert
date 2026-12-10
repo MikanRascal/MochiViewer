@@ -196,14 +196,24 @@ void main()
         vec3 up    = vec3(pc.u_inv_view_proj[0][1], pc.u_inv_view_proj[1][1], pc.u_inv_view_proj[2][1]);
         if ((flags & F_FOLLOW_VELOCITY) != 0u)
         {
-            // Orient the quad's height along the particle's screen-space
-            // motion so streak particles trail along their velocity.
-            vec3 vel = p.vel_maxage.xyz;
-            vec3 vscreen = vel - dot(vel, cam_fwd) * cam_fwd;
+            // Orient the quad's height along the particle's true screen-space
+            // trajectory: project orthogonal to the per-particle view ray on
+            // perspective views (matching LLVOPartGroup::getGeometry) so off-axis
+            // and steep-angle velocity streaks stay aligned with their motion.
+            vec3 view_dir = cam_fwd;
+            const vec3 vp_row3 = vec3(pc.u_view_proj[0][3], pc.u_view_proj[1][3], pc.u_view_proj[2][3]);
+            if (dot(vp_row3, vp_row3) > 0.25 && pc.u_sun_color.w < 1.5)
+            {
+                const vec3 to_p = p.pos_age.xyz - pc.u_cam_time.xyz;
+                const float d2 = dot(to_p, to_p);
+                if (d2 > 1.0e-8) view_dir = to_p * inversesqrt(d2);
+            }
+            const vec3 vel = p.vel_maxage.xyz;
+            const vec3 vscreen = vel - dot(vel, view_dir) * view_dir;
             if (dot(vscreen, vscreen) > 1.0e-8)
             {
                 up    = normalize(vscreen);
-                right = normalize(cross(up, cam_fwd));
+                right = normalize(cross(up, view_dir));
             }
         }
         wpos = p.pos_age.xyz + right * (c.x * scl.x) + up * (c.y * scl.y);

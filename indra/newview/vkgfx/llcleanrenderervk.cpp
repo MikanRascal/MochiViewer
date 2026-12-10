@@ -3403,7 +3403,7 @@ void LLCleanRendererVK::logMemory()
     cull += B(mTexDemand);
     for (const GpuBuffer& b : mTexDemandRb) cull += B(b);
     for (const GpuBuffer& b : mAlphaPost) cull += B(b);
-    cull += B(mAlphaPickCmd) + B(mAlphaFrontCmd);
+    cull += B(mAlphaPickCmd) + B(mAlphaFrontCmd) + B(mAlphaAvCmd);
     cull += B(mWaterList) + B(mExclList) + B(mTerrList);
     for (const GpuBuffer& b : mSelCmds) cull += B(b);
     // Occlusion (Hi-Z + one- / two-phase scratch) and cull-side buffers kept out of "cull"
@@ -10236,6 +10236,7 @@ bool LLCleanRendererVK::makeCullLists(uint32_t n, bool soft)
     for (GpuBuffer& ap : mAlphaPost) if (ap.buffer) ctx.destroyBuffer(ap);
     if (mAlphaPickCmd.buffer) ctx.destroyBuffer(mAlphaPickCmd);
     if (mAlphaFrontCmd.buffer) ctx.destroyBuffer(mAlphaFrontCmd);
+    if (mAlphaAvCmd.buffer) ctx.destroyBuffer(mAlphaAvCmd);
     for (GpuBuffer* lb : {&mWaterList, &mExclList}) if (lb->buffer) ctx.destroyBuffer(*lb);
     if (mTerrList.buffer) ctx.destroyBuffer(mTerrList);
     bool ok = true;
@@ -10263,6 +10264,11 @@ bool LLCleanRendererVK::makeCullLists(uint32_t n, bool soft)
     {
         mAlphaFrontCmd = ctx.createBuffer(4u * bytes, li, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         ok = mAlphaFrontCmd.buffer != VK_NULL_HANDLE;
+    }
+    if (ok)
+    {
+        mAlphaAvCmd = ctx.createBuffer(2u * bytes, li, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        ok = mAlphaAvCmd.buffer != VK_NULL_HANDLE;
     }
     // F2: the water / exclusion lists (maxDrawCount = mBucketCap, as every list).
     for (GpuBuffer* lb : {&mWaterList, &mExclList}) make(*lb, li);
@@ -12281,7 +12287,7 @@ void LLCleanRendererVK::writeAlphaSortDescriptors()
     mProbeSortPWritten = false;   // (re)set below once the private probe pair is written
     if (mDsetAlphaSort == VK_NULL_HANDLE || !mInstanceSSBO.buffer || !mCounters.buffer ||
         !mCmd[2].buffer || !mCmd[5].buffer || !mAlphaPost[0].buffer || !mAlphaPost[1].buffer ||
-        !mAlphaPickCmd.buffer || !mAlphaFrontCmd.buffer || !mMaterialSSBO.buffer ||
+        !mAlphaPickCmd.buffer || !mAlphaFrontCmd.buffer || !mAlphaAvCmd.buffer || !mMaterialSSBO.buffer ||
         !mWaterList.buffer || !mExclList.buffer ||
         !mCand.buffer || !mSkinVbo.buffer || !jointTable().buffer)
         return;
@@ -12311,17 +12317,18 @@ void LLCleanRendererVK::writeAlphaSortDescriptors()
     // on every set of this layout (the probe sets: the mode-3 water split's list; 12..15 are never written there).
     auto writeLists = [&](VkDescriptorSet set, VkBuffer water)
     {
-        const VkDescriptorBufferInfo lb[5] = {{water, 0, VK_WHOLE_SIZE}, {mExclList.buffer, 0, VK_WHOLE_SIZE},
+        const VkDescriptorBufferInfo lb[6] = {{water, 0, VK_WHOLE_SIZE}, {mExclList.buffer, 0, VK_WHOLE_SIZE},
                                               {mAlphaPickCmd.buffer, 0, VK_WHOLE_SIZE},
                                               {mMaterialSSBO.buffer, 0, VK_WHOLE_SIZE},
-                                              {mAlphaFrontCmd.buffer, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet lw[5]{};
-        for (int i = 0; i < 5; ++i)
+                                              {mAlphaFrontCmd.buffer, 0, VK_WHOLE_SIZE},
+                                              {mAlphaAvCmd.buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet lw[6]{};
+        for (int i = 0; i < 6; ++i)
         {
             lw[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; lw[i].dstSet=set; lw[i].dstBinding=11 + i;
             lw[i].descriptorCount=1; lw[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; lw[i].pBufferInfo=&lb[i];
         }
-        vkUpdateDescriptorSets(mCtx->device(), 5, lw, 0, nullptr);
+        vkUpdateDescriptorSets(mCtx->device(), 6, lw, 0, nullptr);
     };
     writeLists(mDsetAlphaSort, mWaterList.buffer);
     if (mAlphaSortKeys.buffer)   // B9 key scratch (main-view set only)
@@ -25619,7 +25626,8 @@ uint32_t LLCleanRendererVK::mdiMaxSlot(uint32_t slot) const
 {
     const uint32_t s = slot % kMvCtrStride;   // (probe counter blocks repeat the layout per view)
     if (s < 6u) return mdiMaxBucket(s);
-    if (s == 6u || s == WATER_LIST_SLOT || s == EXCL_LIST_SLOT) return mdiMaxBucket(2u);   // static alpha: post-water / scattered
+    if (s == 6u || s == WATER_LIST_SLOT || s == EXCL_LIST_SLOT || s == AV_PRE_SLOT || s == AV_POST_SLOT)
+        return mdiMaxBucket(2u);   // static alpha: post-water / scattered / avatar-only
     if (s == 7u) return mdiMaxBucket(5u);                                                    // rigged alpha post-water
     if (s >= 8u && s <= 11u) return mdiMaxBucket(s - 2u);
     if (s >= 12u && s <= 16u)
@@ -39970,14 +39978,16 @@ bool LLCleanRendererVK::ensureOcclusion2()
     const uint32_t groups = (mBucketCap + 63) / 64;
     const bool buf_ok  = mOccl2List.buffer && mOccl2Meta.buffer && mOccl2Wg.buffer && mOccl2Cap == mBucketCap;
     const bool inst_ok = mOccl2Vis.buffer && mOccl2Cand.buffer && mOccl2InstCap == mInstanceBufCap;
-    const VkBuffer bound[13] = {mInstanceSSBO.buffer, mSlotSSBO.buffer, mLodGroupSSBO.buffer,
+    const VkBuffer bound[14] = {mInstanceSSBO.buffer, mSlotSSBO.buffer, mLodGroupSSBO.buffer,
                                 mCmd[0].buffer, mCmd[1].buffer, mCmd[6].buffer, mCmd[7].buffer,
                                 mCmd[2].buffer, mAlphaPost[0].buffer, mCounters.buffer,
-                                mAlphaPickCmd.buffer, mMaterialSSBO.buffer, mAlphaFrontCmd.buffer};
-    const uint64_t bound_serial[13] = {mInstanceSSBO.serial, mSlotSSBO.serial, mLodGroupSSBO.serial,
+                                mAlphaPickCmd.buffer, mMaterialSSBO.buffer, mAlphaFrontCmd.buffer,
+                                mAlphaAvCmd.buffer};
+    const uint64_t bound_serial[14] = {mInstanceSSBO.serial, mSlotSSBO.serial, mLodGroupSSBO.serial,
                                        mCmd[0].serial, mCmd[1].serial, mCmd[6].serial, mCmd[7].serial,
                                        mCmd[2].serial, mAlphaPost[0].serial, mCounters.serial,
-                                       mAlphaPickCmd.serial, mMaterialSSBO.serial, mAlphaFrontCmd.serial};
+                                       mAlphaPickCmd.serial, mMaterialSSBO.serial, mAlphaFrontCmd.serial,
+                                       mAlphaAvCmd.serial};
     const bool sets_ok = mDsetOccl2 && mOccl2HizView == mHiz.view && mOccl2HizGen == mHizImageGen && mOccl2Gen == mTargetGen
                       && std::memcmp(bound, mOccl2Bound, sizeof(bound)) == 0
                       && std::memcmp(bound_serial, mOccl2BoundSerial, sizeof(bound_serial)) == 0;
@@ -40057,8 +40067,9 @@ bool LLCleanRendererVK::ensureOcclusion2()
     const VkDescriptorBufferInfo pickBi{bound[10], 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo matBi{bound[11], 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo frontBi{bound[12], 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[22]{};
-    for (int i = 0; i < 22; ++i)
+    const VkDescriptorBufferInfo avBi{bound[13], 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[23]{};
+    for (int i = 0; i < 23; ++i)
     {
         w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet=mDsetOccl2;
         w[i].dstBinding=i; w[i].descriptorCount=1;
@@ -40067,9 +40078,10 @@ bool LLCleanRendererVK::ensureOcclusion2()
         else if (i == 19) { w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo=&pickBi; }
         else if (i == 20) { w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo=&matBi; }
         else if (i == 21) { w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo=&frontBi; }
+        else if (i == 22) { w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo=&avBi; }
         else              { w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo=&bi[i]; }
     }
-    vkUpdateDescriptorSets(dev, 22, w, 0, nullptr);
+    vkUpdateDescriptorSets(dev, 23, w, 0, nullptr);
     std::memcpy(mOccl2Bound, bound, sizeof(bound));
     std::memcpy(mOccl2BoundSerial, bound_serial, sizeof(bound_serial));
     mOccl2HizView = mHiz.view;
@@ -41675,15 +41687,15 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
         // 10 the large sort's key scratch (B9; only clean_alpha_sort_large.comp uses it,
         // written on mDsetAlphaSort once it exists), 11 / 12 the water / exclusion lists (F2),
         // 13 the front-to-back pick lists (g_bs_pick), 14 materials SSBO, 15 normal-order
-        // reflective-only front lists (g_bs_front, RenderVKBlendSplitFront 2).
-        VkDescriptorSetLayoutBinding ab[16]{};
-        for (int i = 0; i < 16; ++i)
+        // reflective-only front lists (g_bs_front, RenderVKBlendSplitFront 2), 16 avatar-only static alpha lists.
+        VkDescriptorSetLayoutBinding ab[17]{};
+        for (int i = 0; i < 17; ++i)
         {
             ab[i].binding=i; ab[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             ab[i].descriptorCount=1; ab[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;
         }
         VkDescriptorSetLayoutCreateInfo al{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        al.bindingCount=16; al.pBindings=ab;
+        al.bindingCount=17; al.pBindings=ab;
         VK_CHECK(vkdCreateSetLayout(dev, &al, &mDslAlphaSort, "mDslAlphaSort"));
     }
     // Probe-face avatar cull set: 13 storage buffers (clean_probe_rigcull.comp; 12 = the
@@ -44055,16 +44067,16 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
             // Two-phase occlusion (RenderVKOcclusion2Phase): 17 storage buffers + the Hi-Z. (#1608 LAYERED STEREO:
             // + b18 the frame info -- each view's camera for the either-view test; read only at N > 1, the existing
             // device-local UBO: no new memory; + b19 mAlphaPickCmd front-to-back pick lists for g_bs_pick;
-            // + b20 mMaterialSSBO + b21 mAlphaFrontCmd for reflective-only g_bs_front)
-            VkDescriptorSetLayoutBinding o2b[22]{};
-            for (int i = 0; i < 22; ++i)
+            // + b20 mMaterialSSBO + b21 mAlphaFrontCmd for reflective-only g_bs_front + b22 mAlphaAvCmd)
+            VkDescriptorSetLayoutBinding o2b[23]{};
+            for (int i = 0; i < 23; ++i)
             {
                 o2b[i].binding=i; o2b[i].descriptorCount=1; o2b[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;
                 o2b[i].descriptorType = i == 17 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                       : i == 18 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             }
             VkDescriptorSetLayoutCreateInfo o2l{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            o2l.bindingCount=22; o2l.pBindings=o2b;
+            o2l.bindingCount=23; o2l.pBindings=o2b;
             VK_CHECK(vkdCreateSetLayout(dev, &o2l, &mDslOccl2, "mDslOccl2"));
             VkPushConstantRange o2pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 116};
             VkPipelineLayoutCreateInfo o2li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -45863,6 +45875,7 @@ void LLCleanRendererVK::shutdown()
     for (int p = 0; p < 2; ++p) if (mAlphaPost[p].buffer) mCtx->destroyBuffer(mAlphaPost[p]);
     if (mAlphaPickCmd.buffer) mCtx->destroyBuffer(mAlphaPickCmd);
     if (mAlphaFrontCmd.buffer) mCtx->destroyBuffer(mAlphaFrontCmd);
+    if (mAlphaAvCmd.buffer) mCtx->destroyBuffer(mAlphaAvCmd);
     if (mWaterList.buffer) mCtx->destroyBuffer(mWaterList);
     if (mExclList.buffer) mCtx->destroyBuffer(mExclList);
     if (mTerrList.buffer) mCtx->destroyBuffer(mTerrList);
@@ -49606,6 +49619,7 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
         mk(mAlphaPost[0].buffer); mk(mAlphaPost[1].buffer);
         if (mAlphaPickCmd.buffer) mk(mAlphaPickCmd.buffer);
         if (mAlphaFrontCmd.buffer) mk(mAlphaFrontCmd.buffer);
+        if (mAlphaAvCmd.buffer) mk(mAlphaAvCmd.buffer);
         if (mWaterList.buffer) mk(mWaterList.buffer);   // F2 lists
         if (mExclList.buffer) mk(mExclList.buffer);
         if (mTerrList.buffer) mk(mTerrList.buffer);     // G-buffer terrain list
@@ -50492,13 +50506,18 @@ gbufRigScope.end();
     bool depthRoHeld = false;   // depth is DEPTH_READ_ONLY on behalf of an async segment (restore after the join)
     bool avDepthCopied = false;
     bool avDepthEarlyDone = false;
+    bool avDepthReadOnly = false;
     bool avDepthLateCopied = false;
-    const bool avDepthEarlyWant = mAvDepthNow && mBlendGbufNow && asyncLayoutsGfx && !mSnapMatteSeq && !stereoActive()
-                               && mAvPreBlendPipe[0] && (!do_rigged || mAvPreBlendPipe[1])
+    bool mbMomAvDepthDone = false;
+    auto avDepthEarlyWant = [&]() -> bool
+    {
+        return mAvDepthNow && mBlendGbufNow && asyncLayoutsGfx && !mSnapMatteSeq && !stereoActive()
+            && mAvPreBlendPipe[0] && (!do_rigged || mAvPreBlendPipe[1])
 #if defined(LL_HAS_CLEAN_PIPELINE)
-                               && !(mCluster && clusterLodOn() && mCluster->alphaReady(CLPASS_ALPHA_DEPTH))
+            && !(mCluster && clusterLodOn() && mCluster->alphaReady(CLPASS_ALPHA_DEPTH))
 #endif
-                               ;
+            ;
+    };
     auto copyDepthToAvAndReadOnlyGfx = [&](VkCommandBuffer c)
     {
         VkImageMemoryBarrier2 t[2]{};
@@ -51075,7 +51094,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     pushVisPad(2u); drawBucket(mVisPipe[2], BUCKET_MASK);
                     pushVisPad(4u); drawBucket(mVisPipe[3], 7);
                 }
-                if (mBlendGbufNow)
+                if (mBlendGbufNow && !occl2Now)
                 {
                     pushDrawViewIndex(cmd, mDrawLayout, preViewIdx, 4u);
                     bindGraphicsPipeline(cmd, mVisPipe[4]);
@@ -51086,6 +51105,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     bucketDraw(cmd, mAlphaPost[0].buffer, 0, mCounters.buffer,
                                6 * sizeof(uint32_t), mdiMaxSlot(6), sizeof(DrawCmd));
                     pushDrawViewIndex(cmd, mDrawLayout, preViewIdx, 0u);
+                    pushVisPad(0u);
                 }
                 else
                 {
@@ -51183,6 +51203,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         bucketDraw(cmd, mAlphaPost[1].buffer, 0, mCounters.buffer,
                                    7 * sizeof(uint32_t), mdiMaxSlot(7), sizeof(DrawCmd));
                         pushDrawViewIndex(cmd, mDrawLayout, rigPreViewIdx, 0u);
+                        pushVisPad(0u);
                     }
                     else
                     {
@@ -51276,7 +51297,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                 else if (split1a) begin1a(false);
                 else              beginPass1(false, false);   // (clears pass 1's colour again: P1 wrote none)
                 bindDrawSets(cmd, dsets);
-                pushMainView(cmd, mDrawLayout, drawPush);
+                const uint32_t p2ViewIdx = pushMainView(cmd, mDrawLayout, drawPush);
                 vkCmdBindVertexBuffers(cmd,0,1,&mVbo.buffer,&off);
                 vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
                 if (visBufNow)
@@ -51286,6 +51307,27 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     drawPList(mVisPipe[1], 2, "g_prepass_p2");
                     drawPList(mVisPipe[2], 1, "g_prepass_p2");
                     drawPList(mVisPipe[3], 3, "g_prepass_p2");
+                    // Draw near-opaque static alpha after recordOcclusion2Test has compacted
+                    // mCmd[BUCKET_ALPHA] and mAlphaPost[0] in place, so VisBuf gl_DrawID
+                    // indices match vis_cmds[5..6] during c_vis_shade.
+                    if (mBlendGbufNow)
+                    {
+                        pushDrawViewIndex(cmd, mDrawLayout, p2ViewIdx, 4u);
+                        bindGraphicsPipeline(cmd, mVisPipe[4]);
+                        pushVisPad(5u);
+                        {
+                            GpuPassScope s(*this, cmd, "g_prepass_p2");
+                            bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer,
+                                       BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
+                        }
+                        pushVisPad(6u);
+                        {
+                            GpuPassScope s(*this, cmd, "g_prepass_p2");
+                            bucketDraw(cmd, mAlphaPost[0].buffer, 0, mCounters.buffer,
+                                       6 * sizeof(uint32_t), mdiMaxSlot(6), sizeof(DrawCmd));
+                        }
+                        pushDrawViewIndex(cmd, mDrawLayout, p2ViewIdx, 0u);
+                    }
                     pushVisPad(0u);
                 }
                 else
@@ -51921,7 +51963,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         // #845 / #917: depth -> READ_ONLY here on graphics, not inside the compute segment.
         if (asyncLayoutsGfx)
         {
-            if (avDepthEarlyWant && !avDepthCopied) copyDepthToAvAndReadOnlyGfx(cmd);
+            if (avDepthEarlyWant() && !avDepthCopied) copyDepthToAvAndReadOnlyGfx(cmd);
             else depthToReadOnlyGfx(cmd);
         }
         VkCommandBuffer mc = asyncFork(cmd, "q_mask_ao");
@@ -52507,6 +52549,17 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             mAlphaMB->recordMomentsDepth(cmd);
             mbMomDepthDone = true;
         }
+        const bool rigMomentsOverAv = (rigDoPre || rigDoSide) && mAvDepthNow && avDepthReadOnly && mAvDepth.view
+                                   && (!mAlphaMB->half() || mAlphaMB->momentsAvDepthView() != VK_NULL_HANDLE);
+        if (rigMomentsOverAv && mAlphaMB->half() && !mbMomAvDepthDone)
+        {
+            bindDrawSets(cmd, dsets);
+            pushMainView(cmd, mDrawLayout, drawPush);
+            pushPad0(kPushAvDepthPre);
+            mAlphaMB->recordMomentsAvDepth(cmd);
+            pushPad0(0u);
+            mbMomAvDepthDone = true;
+        }
         {
             LLCleanRendererVK::GpuPassScope scope(*this, cmd, post ? "g_p2_mb_moments_post" : "g_p2_mb_moments");
             mAlphaMB->beginMoments(cmd);
@@ -52520,11 +52573,28 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             if (merged)
                 bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer, (uint32_t)BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
             bucketDraw(cmd, buf, 0, mCounters.buffer, ctr * sizeof(uint32_t), mdiMaxSlot(ctr), sizeof(DrawCmd));
-            if (rigDoPre)
-                rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
-            if (rigDoSide)
-                rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, rbuf, rctr);
-            mAlphaMB->endMoments(cmd);
+            if (rigMomentsOverAv)
+            {
+                mAlphaMB->endMoments(cmd, false);
+                const VkImageView avMomView = mAlphaMB->half() ? mAlphaMB->momentsAvDepthView() : mAvDepth.view;
+                mAlphaMB->resumeMomentsOver(cmd, avMomView, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+                bindDrawSets(cmd, dsets);
+                mAlphaMB->bindSet(cmd);
+                const uint32_t rigMomPad = (mBlendGbufNow ? kPushBlendGbuf : 0u) | kPushMbExactDepth;
+                if (rigDoPre)
+                    rigDrawBufM(mAlphaMB->momentsRigPipe(), rigMomPad, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
+                if (rigDoSide)
+                    rigDrawBufM(mAlphaMB->momentsRigPipe(), rigMomPad, rbuf, rctr);
+                mAlphaMB->endMoments(cmd, true);
+            }
+            else
+            {
+                if (rigDoPre)
+                    rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
+                if (rigDoSide)
+                    rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, rbuf, rctr);
+                mAlphaMB->endMoments(cmd, true);
+            }
         }
         gpuSubMark(cmd, post ? "g_p2_mb_moments_post" : "g_p2_mb_moments");
         {
@@ -52677,7 +52747,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                 deferOutsToGeneralGfx(cmd);
                 if (depthHere)
                 {
-                    if (avDepthEarlyWant && !avDepthCopied) copyDepthToAvAndReadOnlyGfx(cmd);
+                    if (avDepthEarlyWant() && !avDepthCopied) copyDepthToAvAndReadOnlyGfx(cmd);
                     else depthToReadOnlyGfx(cmd);
                 }
             }
@@ -52761,15 +52831,21 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         vkCmdBindVertexBuffers(cmd, 0, 1, &mVbo.buffer, &off);
                         vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
                         bindGraphicsPipeline(cmd, mAvPreBlendPipe[0]);
+                        const bool avListOk = mAlphaAvCmd.buffer != VK_NULL_HANDLE && mAlphaSortPipe != VK_NULL_HANDLE
+                                           && mDsetAlphaSort != VK_NULL_HANDLE;
+                        const VkDeviceSize avRegBytes = (VkDeviceSize)mBucketCap * sizeof(DrawCmd);
                         {
                             LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_av_alpha_depth");
-                            bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer,
-                                       BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
+                            bucketDraw(cmd, avListOk ? mAlphaAvCmd.buffer : mCmd[BUCKET_ALPHA].buffer, 0,
+                                       mCounters.buffer, (avListOk ? AV_PRE_SLOT : (uint32_t)BUCKET_ALPHA) * sizeof(uint32_t),
+                                       mdiMaxSlot(avListOk ? AV_PRE_SLOT : BUCKET_ALPHA), sizeof(DrawCmd));
                         }
                         {
                             LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_av_alpha_depth");
-                            bucketDraw(cmd, mAlphaPost[0].buffer, 0, mCounters.buffer,
-                                       6 * sizeof(uint32_t), mdiMaxSlot(6), sizeof(DrawCmd));
+                            bucketDraw(cmd, avListOk ? mAlphaAvCmd.buffer : mAlphaPost[0].buffer,
+                                       avListOk ? avRegBytes : 0, mCounters.buffer,
+                                       (avListOk ? AV_POST_SLOT : 6u) * sizeof(uint32_t),
+                                       mdiMaxSlot(avListOk ? AV_POST_SLOT : 6u), sizeof(DrawCmd));
                         }
                         if (do_rigged)
                         {
@@ -52796,6 +52872,23 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                         endRenderingViews(cmd);
                         gpuSubMark(cmd, "g_av_alpha_depth");
                         avDepthEarlyDone = true;
+                        // Publish mAvDepth to DEPTH_READ_ONLY_OPTIMAL immediately so early MBOIT rigged moments
+                        // (mMomAvDepth) and pass 2 can sample/test it without waiting for the Pass 1b barrier.
+                        {
+                            VkImageMemoryBarrier2 ab{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                            ab.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                            ab.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                            ab.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                            ab.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                            ab.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                            ab.newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+                            ab.image = mAvDepth.image;
+                            ab.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+                            VkDependencyInfo adep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                            adep.imageMemoryBarrierCount = 1; adep.pImageMemoryBarriers = &ab;
+                            vkCmdPipelineBarrier2(cmd, &adep);
+                            avDepthReadOnly = true;
+                        }
                     }
                     // Overlap MBOIT moments + cutoff with async deferred lighting while mDepth
                     // is DEPTH_READ_ONLY_OPTIMAL and final (mBlendGbufNow guarantees g_alpha_depth skips mDepth).
@@ -53250,15 +53343,20 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         vkCmdBindVertexBuffers(cmd,0,1,&mVbo.buffer,&off);
         vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
         bindGraphicsPipeline(cmd, mPreBlendPipe[0]);
+        const bool avListOk = mAlphaAvCmd.buffer != VK_NULL_HANDLE && mAlphaSortPipe != VK_NULL_HANDLE
+                           && mDsetAlphaSort != VK_NULL_HANDLE;
+        const VkDeviceSize avRegBytes = (VkDeviceSize)mBucketCap * sizeof(DrawCmd);
         {
             LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_av_alpha_depth");
-            bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer,
-                   BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
+            bucketDraw(cmd, avListOk ? mAlphaAvCmd.buffer : mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer,
+                   (avListOk ? AV_PRE_SLOT : (uint32_t)BUCKET_ALPHA) * sizeof(uint32_t),
+                   mdiMaxSlot(avListOk ? AV_PRE_SLOT : BUCKET_ALPHA), sizeof(DrawCmd));
         }
         {
             LLCleanRendererVK::GpuPassScope scope(*this, cmd, "g_av_alpha_depth");
-            bucketDraw(cmd, mAlphaPost[0].buffer, 0, mCounters.buffer,
-                   6 * sizeof(uint32_t), mdiMaxSlot(6), sizeof(DrawCmd));
+            bucketDraw(cmd, avListOk ? mAlphaAvCmd.buffer : mAlphaPost[0].buffer, avListOk ? avRegBytes : 0, mCounters.buffer,
+                   (avListOk ? AV_POST_SLOT : 6u) * sizeof(uint32_t),
+                   mdiMaxSlot(avListOk ? AV_POST_SLOT : 6u), sizeof(DrawCmd));
         }
         if (do_rigged)
         {
@@ -53311,6 +53409,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         d[0].oldLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL; d[0].newLayout=VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
         d[0].image=mDepth.image; d[0].subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,VK_REMAINING_ARRAY_LAYERS};
         d[1] = d[0];
+        const bool needAvTrans = mAvDepthNow && !avDepthReadOnly;
         if (mAvDepthNow)
         {
             if (avDepthLateCopied)
@@ -53323,8 +53422,9 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
 
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount=1; dep.pMemoryBarriers=&cbar;
-        dep.imageMemoryBarrierCount=mAvDepthNow ? 2u : 1u; dep.pImageMemoryBarriers=d;
+        dep.imageMemoryBarrierCount=needAvTrans ? 2u : 1u; dep.pImageMemoryBarriers=d;
         vkCmdPipelineBarrier2(cmd,&dep);
+        if (mAvDepthNow) avDepthReadOnly = true;
     }
 
     // Phase 2: the particle compute's release to its draws (pass 2a / 2b) goes here,
@@ -53513,22 +53613,22 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         vkCmdPushConstants(cmd, mDrawLayout, VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
                            (uint32_t)offsetof(VKDrawViewPush, f8), sizeof(uint32_t), &m);
     };
-    auto drawListBlend = [&](VkPipeline pipe, VkBuffer buf, uint32_t counter, const char* timerName){
+    auto drawListBlend = [&](VkPipeline pipe, VkBuffer buf, uint32_t counter, const char* timerName, VkDeviceSize bufOff = 0){
         GpuPassScope scope(*this, cmd, timerName);
         bindGraphicsPipeline(cmd, pipe);
         if (!pipelineHasDynamicRaster(pipe))
         {
-            bucketDraw(cmd, buf, 0, mCounters.buffer, counter*sizeof(uint32_t),
+            bucketDraw(cmd, buf, bufOff, mCounters.buffer, counter*sizeof(uint32_t),
                                           mdiMaxSlot(counter), sizeof(DrawCmd));
             return;
         }
         vkCmdSetCullMode(cmd, VK_CULL_MODE_FRONT_BIT);
         if (alphaCollapse) setAlphaCollapse(1.f);
-        bucketDraw(cmd, buf, 0, mCounters.buffer, counter*sizeof(uint32_t),
+        bucketDraw(cmd, buf, bufOff, mCounters.buffer, counter*sizeof(uint32_t),
                                       mdiMaxSlot(counter), sizeof(DrawCmd));
         vkCmdSetCullMode(cmd, VK_CULL_MODE_BACK_BIT);
         if (alphaCollapse) setAlphaCollapse(2.f);
-        bucketDraw(cmd, buf, 0, mCounters.buffer, counter*sizeof(uint32_t),
+        bucketDraw(cmd, buf, bufOff, mCounters.buffer, counter*sizeof(uint32_t),
                                       mdiMaxSlot(counter), sizeof(DrawCmd));
         if (alphaCollapse) setAlphaCollapse(0.f);
     };
@@ -53601,13 +53701,18 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             pushMainView(cmd, mDrawLayout, drawPush);
             pushPad0(padStatic | kPushAvDepthPre);
             if (mBsNow && post) pushPad0(padStatic | kPushAvDepthPre | kPushBsPost);   // (split: the front identity's side)
+            const bool avListOk = mAlphaAvCmd.buffer != VK_NULL_HANDLE && mAlphaSortPipe != VK_NULL_HANDLE
+                               && mDsetAlphaSort != VK_NULL_HANDLE;
+            const VkBuffer avStatBuf = avListOk ? mAlphaAvCmd.buffer : stat;
+            const VkDeviceSize avStatOff = (avListOk && post) ? (VkDeviceSize)mBucketCap * sizeof(DrawCmd) : 0u;
+            const uint32_t avStatCtr = avListOk ? (post ? AV_POST_SLOT : AV_PRE_SLOT) : stat_ctr;
             if (mBsNow && mBlendSplit->blendPipe())
             {   // (split transparency: the avatar faces lit as every other static layer)
                 mBlendSplit->bindSet(cmd);
-                drawListBlend(mBlendSplit->blendPipe(), stat, stat_ctr, post ? "g_p2_post_static_av" : "g_p2_pre_static_av");
+                drawListBlend(mBlendSplit->blendPipe(), avStatBuf, avStatCtr, post ? "g_p2_post_static_av" : "g_p2_pre_static_av", avStatOff);
                 bindDrawSets(cmd, dsets);
             }
-            else drawListBlend(mAlphaPipe, stat, stat_ctr, post ? "g_p2_post_static_av" : "g_p2_pre_static_av");
+            else drawListBlend(mAlphaPipe, avStatBuf, avStatCtr, post ? "g_p2_post_static_av" : "g_p2_pre_static_av", avStatOff);
             pushMainView(cmd, mDrawLayout, drawPush);   // (pad0 back to 0)
         }
         else if (mBsNow && mBlendSplit->blendPipe())
@@ -54004,7 +54109,6 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     mAlphaMB->endShade(cmd, false);
                     mAlphaMB->resumeShadeOver(cmd, mAvDepth.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
                     vkCmdSetViewport(cmd, 0, 1, &vp); vkCmdSetScissor(cmd, 0, 1, &sc);
-                    constexpr uint32_t kPushMbExactDepth = 0x00800000u;
                     padMbPre |= kPushMbExactDepth;
                     padMb |= kPushMbExactDepth;
                 }
