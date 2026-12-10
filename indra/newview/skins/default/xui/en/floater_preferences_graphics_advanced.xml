@@ -3410,6 +3410,17 @@ Now: [STATUS].
             enabled_control="RenderHDREnabled"
             left="30"
             top="254" />
+          <check_box
+            control_name="RenderVKHighlightProtection"
+            height="16"
+            label="Highlight protection"
+            layout="topleft"
+            name="HighlightProtection"
+            tool_tip="Cap automatic exposure so sunlit surfaces do not clip to pure white in high-contrast views. Ignores the sky dome and small lights."
+            width="185"
+            enabled_control="RenderDynamicExposureEnabled"
+            left="375"
+            top="279" />
           <slider
             control_name="RenderExposure"
             decimal_digits="1"

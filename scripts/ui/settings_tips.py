@@ -133,6 +133,7 @@ TIPS = {
  'RenderClassicGlow': T('The older glow effect instead of modern bloom. Your bloom setting comes back when this is off.', cost='Costs GPU time.'),
  'RenderSkyAutoAdjustLegacy': T('Older skies made before HDR get the same modern lighting as new ones. Off shows them the old way, brighter and flatter.'),
  'RenderDynamicExposureEnabled': T('Adjusts brightness to the scene, like an eye adapting to light and dark.', cost='Costs GPU time.'),
+ 'RenderVKHighlightProtection': T('Caps automatic exposure so bright sunlit surfaces keep detail instead of blowing out to white.'),
  'SlipstreamRenderTonemapType': T('How bright light is turned into colours your screen can show. Each one gives a different look.'),
  'RenderTonemapMix': T('How much tone mapping is applied, blended with the plain colours.', low='Plain colours', high='Fully tone mapped'),
  'RenderEnvironmentDynamics': T('How far bright scenes go past the classic look: bloom from bright light and extra highlight range on HDR displays.', low='Classic look', high='Full look'),

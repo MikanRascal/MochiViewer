@@ -40,13 +40,19 @@ layout(push_constant) uniform Push {
     vec4 params3;   // diffuse luminance scale, sky detect (1 = depth bound), bloom weight,
                     // per-tap luminance cap at night (0 = none; the moon's HDR disc)
     vec4 params4;   // night eye: adaptation (0 = off), knee (stops), deep adaptation, max lift (stops)
+    vec4 params5;   // highlight protection: weight (0 = off), target p80-p94 surface luminance, 0, 0
 } pc;
 
 shared float s_lum[256];
+shared uint  s_hist[64];
+shared uint  s_surf_count;
 
 void main()
 {
     uint li = gl_LocalInvocationIndex;
+    if (li < 64u) s_hist[li] = 0u;
+    if (li == 0u) s_surf_count = 0u;
+    barrier();
     float acc = 0.0;
     for (uint k = 0u; k < 4u; ++k)
     {
@@ -58,7 +64,18 @@ void main()
         vec3 c = textureLod(uHdr, vec3(tc, 0.0), 0.0).rgb;
         // Reversed-Z: the sky dome sits at ~1e-5 (clean_flarestate.frag); 2e-5 keeps
         // surfaces out to ~2 km counted as surfaces (farther ones read as sky).
-        if (pc.params3.y > 0.5 && textureLod(uDepth, tc, 0.0).r > 2e-5)
+        const bool is_surface = !(pc.params3.y > 0.5) || (textureLod(uDepth, tc, 0.0).r > 2e-5);
+        if (pc.params5.x > 0.0 && is_surface)
+        {
+            const float lum_raw = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            if (!isnan(lum_raw) && !isinf(lum_raw) && lum_raw >= 0.0)
+            {
+                const float lb = clamp((log2(max(lum_raw, 1e-6)) + 4.0) * (63.0 / 8.0), 0.0, 63.0);
+                atomicAdd(s_hist[uint(lb + 0.5)], 1u);
+                atomicAdd(s_surf_count, 1u);
+            }
+        }
+        if (pc.params3.y > 0.5 && is_surface)
             c *= pc.params3.x;   // a surface, not the sky
         if (pc.params3.z > 0.0)
             c += textureLod(uBloom, tc, 0.0).rgb * pc.params3.z;
@@ -76,6 +93,53 @@ void main()
         barrier();
     }
     if (li != 0u) return;
+
+    // Highlight-weighted ceiling from the 80th-94th percentile surface band (in log2 bins).
+    // Excludes the sky dome and the top 6% of surface taps (lamps, speculars, small glints),
+    // while preventing dark ground/shadows from pushing sunlit surfaces past display white.
+    // Stored in dead s_lum[1..2] slots so the scalar tail stays compatible with test_interior_exposure.cpp.
+    float hl_cap = 0.0;
+    float hl_weight = 0.0;
+    if (pc.params5.x > 0.0 && s_surf_count >= 32u)
+    {
+        const float N = float(s_surf_count);
+        const float r0 = 0.80 * N;
+        const float r1 = 0.94 * N;
+        float cum = 0.0;
+        float acc_w = 0.0;
+        float acc_bin = 0.0;
+        for (uint b = 0u; b < 64u; ++b)
+        {
+            const float cnt = float(s_hist[b]);
+            if (cnt > 0.0)
+            {
+                const float a = max(cum, r0);
+                const float e = min(cum + cnt, r1);
+                if (e > a)
+                {
+                    const float w = e - a;
+                    acc_w += w;
+                    acc_bin += w * float(b);
+                }
+                cum += cnt;
+            }
+        }
+        if (acc_w > 0.0)
+        {
+            const float avg_bin = acc_bin / acc_w;
+            const float L_hi = exp2(avg_bin * (8.0 / 63.0) - 4.0);
+            const float target = max(pc.params5.y, 0.1);
+            const float surf_w = smoothstep(32.0, 128.0, N);
+            const float w = clamp(pc.params5.x, 0.0, 1.0) * surf_w;
+            if (w > 0.0 && L_hi > 1e-4)
+            {
+                hl_cap = target / L_hi;
+                hl_weight = w;
+            }
+        }
+    }
+    s_lum[1] = hl_cap;
+    s_lum[2] = hl_weight;
 
     float L = s_lum[0] / 256.0;
     const float L_avg = L;   // (night eye)
@@ -97,6 +161,11 @@ void main()
         const float bounded = mix(min(s, 1.0), s, key_weight);
         s = mix(s, bounded, clamp(pc.params2.w, 0.0, 1.0));
     }
+    if (s_lum[1] > 0.0 && !night_eye)
+    {
+        const float hl_w = clamp(s_lum[2], 0.0, 1.0);
+        s = mix(s, min(s, s_lum[1]), hl_w);
+    }
     if (night_eye)
     {
         const float x = max(log2(max_L * 0.25 / max(L_avg, 1e-8)), 0.0);   // stops below the night start
@@ -106,7 +175,9 @@ void main()
         s *= exp2(min(lift, night_cap));
     }
     // The adapted value always stays inside [exp_min, exp_max] (or 1 when those are bad).
-    const float lo = min(pc.params.y, pc.params.z), hi = max(pc.params.y, pc.params.z) * exp2(night_cap);   // (+ the night lift)
+    const float base_lo = min(pc.params.y, pc.params.z);
+    const float lo = (s_lum[1] > 0.0 && !night_eye) ? min(base_lo, 0.25) : base_lo;
+    const float hi = max(pc.params.y, pc.params.z) * exp2(night_cap);   // (+ the night lift)
     const bool range_ok = !(isnan(lo) || isinf(lo) || isnan(hi) || isinf(hi)) && hi > 0.0;
     float prev = imageLoad(uExposure, ivec2(0)).r;
     // A non-finite / non-positive previous value can't be eased from: snap.

@@ -35026,8 +35026,9 @@ void LLCleanRendererVK::recordTonemap(VkCommandBuffer cmd, VkImageView colorView
             VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dep.imageMemoryBarrierCount=1; dep.pImageMemoryBarriers=&bb;
             vkCmdPipelineBarrier2(cmd,&dep);
         }
-        float ep[16] = { p14[0], p14[1], p14[2], p14[3], p15[0], p15[1], mExposureReset ? 1.f : 0.f, 0.f,
+        float ep[20] = { p14[0], p14[1], p14[2], p14[3], p15[0], p15[1], mExposureReset ? 1.f : 0.f, 0.f,
                          diffuse_scale, sky_test ? 1.f : 0.f, bloom_w, 0.f,
+                         0.f, 0.f, 0.f, 0.f,
                          0.f, 0.f, 0.f, 0.f };
 #if defined(LL_HAS_CLEAN_PIPELINE)
         {   // Physical night's night eye (slnighteyevk.h; GunMetal-DX port): the night exposure curve
@@ -35050,6 +35051,10 @@ void LLCleanRendererVK::recordTonemap(VkCommandBuffer cmd, VkImageView colorView
             // adapted history so switching the A/B eases at the existing speed.
             ep[7] = slInteriorExposureWeight(s_interior, s_sky_range, p15[3] > 0.5f,
                                             nl.on && nl.night > 0.f, mAtmos[10 * 4 + 2]);
+            static LLCachedControl<bool> s_hl_prot(gSavedSettings, "RenderVKHighlightProtection", true);
+            const bool hl_ok = s_hl_prot && !s_sky_range && !(p15[3] > 0.5f) && !(nl.on && nl.night > 0.f);
+            ep[16] = hl_ok ? 1.f : 0.f;
+            ep[17] = 0.95f;   // target linear luminance for the 80th-94th percentile surface band
         }
 #endif
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mExposurePipe);
@@ -44263,7 +44268,7 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
             VK_CHECK(mExposureAuxPool.allocate(mDslExposureAux, &mDsetExposureAux));
             mExpAuxDepthView = mExpAuxBloomView = VK_NULL_HANDLE;
             const VkDescriptorSetLayout esl[2] = {mDslPost, mDslExposureAux};
-            VkPushConstantRange epcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};   // (48 -> 64: params4, physical night's night eye)
+            VkPushConstantRange epcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};   // (params..params5: 5 x vec4)
             VkPipelineLayoutCreateInfo eli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             eli.setLayoutCount=2; eli.pSetLayouts=esl;
             eli.pushConstantRangeCount=1; eli.pPushConstantRanges=&epcr;

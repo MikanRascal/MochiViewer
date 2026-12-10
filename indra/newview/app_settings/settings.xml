@@ -24307,6 +24307,17 @@ newui:upload</string></map>
     <key>Value</key>
     <integer>0</integer>
   </map>
+  <key>RenderVKHighlightProtection</key>
+  <map>
+    <key>Comment</key>
+    <string>Cap automatic exposure from the 80th-94th percentile surface luminance band in the metering window so bright sunlit surfaces do not blow out when dark shadows share the frame. Ignores the sky dome and the top 6 percent of surface taps (lamps, speculars), and bypasses physical night, no-post, and authored EEP exposure ranges.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
   <key>RenderVKDebugView</key>
   <map>
     <key>Comment</key>
