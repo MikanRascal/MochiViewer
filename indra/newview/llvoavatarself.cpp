@@ -57,8 +57,13 @@
 #include "llviewertexlayer.h"
 #include "llviewerwearable.h"
 #include "llappearancemgr.h"
+#include "llanimationstates.h"
 #include "llmeshrepository.h"
+#include "llskinningutil.h"
+#include "llgltfmaterial.h"
+#include "llsurface.h"
 #include "llvovolume.h"
+#include "llworld.h"
 #include "llsdutil.h"
 #include "llstartup.h"
 #include "llsdserialize.h"
@@ -253,13 +258,14 @@ void LLVOAvatarSelf::initInstance()
 
 void LLVOAvatarSelf::setHoverIfRegionEnabled()
 {
-    if (getRegion() && getRegion()->simulatorFeaturesReceived())
+    if (getRegion() && (getRegion()->simulatorFeaturesReceived() || getRegion()->avatarHoverHeightEnabled()))
     {
         if (getRegion()->avatarHoverHeightEnabled())
         {
             F32 hover_z = gSavedPerAccountSettings.getF32("AvatarHoverOffsetZ");
             setHoverOffset(LLVector3(0.0, 0.0, llclamp(hover_z,MIN_HOVER_Z,MAX_HOVER_Z)));
             LL_INFOS("Avatar") << avString() << " set hover height from debug setting " << hover_z << LL_ENDL;
+            requestAutoHoverRecalc();
         }
         else
         {
@@ -818,7 +824,9 @@ bool LLVOAvatarSelf::updateCharacter(LLAgent &agent)
         }
     }
 
-    return LLVOAvatar::updateCharacter(agent);
+    const bool visible = LLVOAvatar::updateCharacter(agent);
+    updateAutoHover();
+    return visible;
 }
 
 // virtual
@@ -1354,6 +1362,10 @@ const LLViewerJointAttachment *LLVOAvatarSelf::attachObject(LLViewerObject *view
     if (attachment->isObjectAttached(viewer_object))
     {
         updateLODRiggedAttachments();
+        if (!attachment->getIsHUDAttachment())
+        {
+            requestAutoHoverRecalc();
+        }
 
         // Client-only objects (e.g. local mesh previews) have no inventory item
         // and never participate in COF or RLV state. Do the rigged-render refresh
@@ -1415,6 +1427,10 @@ bool LLVOAvatarSelf::detachObject(LLViewerObject *viewer_object)
 
     if ( LLVOAvatar::detachObject(viewer_object) )
     {
+        if (!viewer_object->isHUDAttachment())
+        {
+            requestAutoHoverRecalc();
+        }
         // the simulator should automatically handle permission revocation
 
         stopMotionFromSource(attachment_id);
@@ -3027,6 +3043,1140 @@ void LLVOAvatarSelf::setHoverOffset(const LLVector3& hover_offset, bool send_upd
         LL_INFOS("Avatar") << avString() << " sending hover due to change " << hover_offset[2] << LL_ENDL;
         sendHoverHeight();
     }
+}
+
+void LLVOAvatarSelf::requestAutoHoverRecalc()
+{
+    mAutoHoverDirty = true;
+    mAutoHoverCalibrated = false;
+    mAutoHoverLastEvalTime = 0.0;
+}
+
+void LLVOAvatarSelf::noteExternalHoverChange(F32 hover_z)
+{
+    if (mApplyingAutoHover)
+    {
+        return;
+    }
+    if (gSavedPerAccountSettings.getBOOL("AvatarAutoHoverDisableOnManual")
+        && gSavedPerAccountSettings.getBOOL("AvatarAutoHoverHeight"))
+    {
+        gSavedPerAccountSettings.setBOOL("AvatarAutoHoverHeight", false);
+    }
+    mAutoHoverPendingSend = false;
+    if (gSavedPerAccountSettings.getBOOL("AvatarAutoHoverDisableOnManual"))
+    {
+        mAutoHoverCalibrated = false;
+    }
+    if (!isSitting())
+    {
+        gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", llclamp(hover_z, MIN_HOVER_Z, MAX_HOVER_Z));
+    }
+}
+
+bool LLVOAvatarSelf::resolveAutoHoverFloor(F32& out_floor_z, LLVector3& out_normal) const
+{
+    const F32 scale_z = getScale().mV[VZ];
+    const F32 capsule_z = (scale_z >= 0.1f) ? scale_z : mBodySize.mV[VZ];
+    if (capsule_z < 0.1f)
+    {
+        return false;
+    }
+
+    const LLVector3 pos_agent = getRenderPosition();
+    const F32 capsule_bottom_z = pos_agent.mV[VZ] - 0.5f * capsule_z;
+    // Havok holds the avatar collision capsule ~0.15 m above the physical contact surface
+    // (0.10 m above mFootPlane, and mFootPlane itself sits +0.05 m above the surface;
+    // see LLWorld::resolveStepHeightGlobal in llworld.cpp).
+    F32 best_z = capsule_bottom_z - 0.15f;
+    LLVector3 best_n = LLVector3::z_axis;
+    bool have_surface = false;
+
+    if (!mFootPlane.isExactlyClear() && mFootPlane.mV[VZ] > 0.5f)
+    {
+        const LLVector3 pos_reg = getPositionRegion();
+        const F32 origin_z = getRegion() ? getRegion()->getOriginAgent().mV[VZ] : 0.0f;
+        const F32 fp_z = origin_z
+            + (mFootPlane.mV[VW] - pos_reg.mV[VX] * mFootPlane.mV[VX] - pos_reg.mV[VY] * mFootPlane.mV[VY]) / mFootPlane.mV[VZ]
+            - 0.05f;
+        if (std::isfinite(fp_z) && fp_z <= capsule_bottom_z + 0.15f && fp_z >= capsule_bottom_z - 0.45f)
+        {
+            best_z = fp_z;
+            best_n.setVec(mFootPlane.mV[VX], mFootPlane.mV[VY], mFootPlane.mV[VZ]);
+            best_n.normalize();
+            have_surface = true;
+        }
+    }
+
+    if (LLViewerRegion* region = getRegion())
+    {
+        const LLVector3 pos_reg = getPositionRegion();
+        const F32 land_z = region->getOriginAgent().mV[VZ] + region->getLand().resolveHeightRegion(pos_reg);
+        if (std::isfinite(land_z) && land_z <= capsule_bottom_z + 0.15f && land_z >= capsule_bottom_z - 0.45f)
+        {
+            if (!have_surface || land_z > best_z)
+            {
+                best_z = land_z;
+                best_n = region->getLand().resolveNormalGlobal(getPositionGlobal());
+                have_surface = true;
+            }
+        }
+    }
+
+    out_floor_z = best_z;
+    out_normal = best_n;
+    return std::isfinite(out_floor_z);
+}
+
+bool LLVOAvatarSelf::computeLowestFootSoleZ(F32& out_sole_z, bool& out_used_opaque)
+{
+    // Skeletal foot/ankle/toe/hind-foot bones and fitted-mesh foot collision volumes.
+    static const char* const kFootJointNames[] = {
+        "mAnkleLeft", "mAnkleRight",
+        "mFootLeft", "mFootRight",
+        "mToeLeft", "mToeRight",
+        "L_FOOT", "R_FOOT",
+        "mHindLimb3Left", "mHindLimb3Right",
+        "mHindLimb4Left", "mHindLimb4Right",
+    };
+
+    struct FootJointInfo
+    {
+        const LLJoint* joint = nullptr;
+        S32 num = -1;
+        LLMatrix4a world_mat;
+    };
+
+    FootJointInfo foot_joints[LL_ARRAY_SIZE(kFootJointNames)];
+    U32 foot_joint_count = 0;
+    bool foot_joint_mask[LL_CHARACTER_MAX_ANIMATED_JOINTS] = {};
+    for (const char* joint_name : kFootJointNames)
+    {
+        LLJoint* jp = getJoint(joint_name);
+        if (!jp)
+        {
+            continue;
+        }
+        const S32 jnum = jp->getJointNum();
+        if (jnum < 0 || jnum >= LL_CHARACTER_MAX_ANIMATED_JOINTS)
+        {
+            continue;
+        }
+        FootJointInfo& info = foot_joints[foot_joint_count++];
+        info.joint = jp;
+        info.num = jnum;
+        info.world_mat = jp->getWorldMatrix4a();
+        foot_joint_mask[jnum] = true;
+    }
+
+    if (foot_joint_count == 0)
+    {
+        return false;
+    }
+
+    auto is_foot_joint = [&](const LLJoint* jp) -> bool
+    {
+        if (!jp)
+        {
+            return false;
+        }
+        for (U32 i = 0; i < foot_joint_count; ++i)
+        {
+            if (foot_joints[i].joint == jp)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Classify each face: skip hidden/invisible faces, and distinguish solid opaque faces
+    // (boots/shoes/solid paws) from alpha-blended/masked faces (hidden alternate mesh-body
+    // foot states and BoM alpha-masked legs/feet).
+    enum class FaceVis { Hidden, Alpha, Opaque };
+    auto classify_face = [](const LLVOVolume* vol, S32 face_idx) -> FaceVis
+    {
+        const LLTextureEntry* te = vol->getTE(face_idx);
+        if (!te)
+        {
+            return FaceVis::Hidden;
+        }
+        const F32 alpha = te->getColor().mV[3];
+        if (alpha < 0.05f)
+        {
+            return FaceVis::Hidden;
+        }
+        const LLUUID& tex_id = te->getID();
+        if (tex_id == IMG_INVISIBLE || tex_id == IMG_TRANSPARENT)
+        {
+            return FaceVis::Hidden;
+        }
+        if (vol->getIsLight() && alpha < 0.25f)
+        {
+            return FaceVis::Hidden;
+        }
+        if (const LLGLTFMaterial* gm = te->getGLTFMaterial())
+        {
+            if (gm->mBaseColor.mV[3] < 0.05f)
+            {
+                return FaceVis::Hidden;
+            }
+            return (gm->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_OPAQUE) ? FaceVis::Opaque : FaceVis::Alpha;
+        }
+
+        LLViewerTexture* tex = vol->getTEImage(face_idx);
+        bool is_alpha = (LLPipeline::getPoolTypeFromTE(te, tex) == LLDrawPool::POOL_ALPHA) || (alpha < 0.999f);
+        if (const LLMaterial* lm = te->getMaterialParams().get())
+        {
+            const U8 mode = lm->getDiffuseAlphaMode();
+            if (mode == LLMaterial::DIFFUSE_ALPHA_MODE_BLEND || mode == LLMaterial::DIFFUSE_ALPHA_MODE_MASK)
+            {
+                is_alpha = true;
+            }
+            else if (mode == LLMaterial::DIFFUSE_ALPHA_MODE_NONE || mode == LLMaterial::DIFFUSE_ALPHA_MODE_EMISSIVE)
+            {
+                is_alpha = (alpha < 0.999f);
+            }
+        }
+        return is_alpha ? FaceVis::Alpha : FaceVis::Opaque;
+    };
+
+    const F32 pelvis_z = mPelvisp ? mPelvisp->getWorldPosition().mV[VZ] : getRenderPosition().mV[VZ];
+    if (!std::isfinite(pelvis_z) || fabsf(pelvis_z - getRenderPosition().mV[VZ]) > 2.5f)
+    {
+        return false;
+    }
+    const F32 z_min_valid = pelvis_z - llmax(mPelvisToFoot + 0.85f, 1.4f);
+    const F32 z_max_valid = pelvis_z + 0.5f;
+
+    F32 min_opaque_z = FLT_MAX;
+    F32 min_any_z = FLT_MAX;
+    bool found_opaque = false;
+    bool found_any = false;
+    std::string win_opaque_src;
+    std::string win_any_src;
+    bool win_opaque_exact = false;
+    bool win_any_exact = false;
+
+    auto record_z = [&](F32 z, FaceVis vis, bool exact_verts, const char* attach_name, S32 face_idx)
+    {
+        if (!std::isfinite(z) || z < z_min_valid || z > z_max_valid)
+        {
+            return;
+        }
+        if (!found_any || z < min_any_z)
+        {
+            min_any_z = z;
+            found_any = true;
+            win_any_exact = exact_verts;
+            win_any_src = llformat("%s:f%d", attach_name ? attach_name : "?", face_idx);
+        }
+        if (vis == FaceVis::Opaque && (!found_opaque || z < min_opaque_z))
+        {
+            min_opaque_z = z;
+            found_opaque = true;
+            win_opaque_exact = exact_verts;
+            win_opaque_src = llformat("%s:f%d", attach_name ? attach_name : "?", face_idx);
+        }
+    };
+
+    auto scan_volume = [&](LLViewerObject* obj, bool rigid_foot_point, const char* attach_name)
+    {
+        if (!obj || obj->isDead() || obj->getPCode() != LL_PCODE_VOLUME)
+        {
+            return;
+        }
+        LLVOVolume* vol = static_cast<LLVOVolume*>(obj);
+        LLVolume* volume = vol->getVolume();
+        if (!volume)
+        {
+            return;
+        }
+        const S32 num_faces = volume->getNumVolumeFaces();
+        if (num_faces <= 0)
+        {
+            return;
+        }
+
+        if (vol->isRiggedMesh())
+        {
+            const LLMeshSkinInfo* skin = vol->getSkinInfo();
+            if (!skin)
+            {
+                return;
+            }
+
+            const U32 jcount = LLSkinningUtil::getMeshJointCount(skin);
+            if (jcount == 0 || jcount > LL_MAX_JOINTS_PER_MESH_OBJECT)
+            {
+                return;
+            }
+            LLSkinningUtil::initJointNums(const_cast<LLMeshSkinInfo*>(skin), this);
+
+            // Check skin->mJointNums directly (never released, even if vf.mJointRiggingInfoTab
+            // was cleared by a prior rehydrate + release cycle).
+            bool is_foot_skin_idx[LL_MAX_JOINTS_PER_MESH_OBJECT] = {};
+            bool skin_has_foot = false;
+            for (U32 k = 0; k < jcount; ++k)
+            {
+                const S32 jnum = skin->mJointNums[k];
+                if (jnum >= 0 && jnum < LL_CHARACTER_MAX_ANIMATED_JOINTS && foot_joint_mask[jnum])
+                {
+                    is_foot_skin_idx[k] = true;
+                    skin_has_foot = true;
+                }
+            }
+            if (!skin_has_foot)
+            {
+                return;
+            }
+
+            // Identify visible faces that may touch foot joints.
+            bool face_check[32];
+            FaceVis face_vis[32];
+            const S32 scan_faces = llmin(num_faces, (S32)LL_ARRAY_SIZE(face_check));
+            bool any_foot_face = false;
+            bool need_rehydrate = false;
+            for (S32 f = 0; f < scan_faces; ++f)
+            {
+                face_check[f] = false;
+                face_vis[f] = classify_face(vol, f);
+                if (face_vis[f] == FaceVis::Hidden)
+                {
+                    continue;
+                }
+                LLVolumeFace& vf = volume->getVolumeFace(f);
+                if (vf.mJointRiggingInfoTab.needsUpdate())
+                {
+                    LLSkinningUtil::updateRiggingInfo(skin, this, vf);
+                }
+                const S32 tab_sz = vf.mJointRiggingInfoTab.size();
+                bool rigged_to_foot = false;
+                if (tab_sz > 0)
+                {
+                    for (U32 j = 0; j < foot_joint_count; ++j)
+                    {
+                        const S32 jnum = foot_joints[j].num;
+                        if (jnum < tab_sz && vf.mJointRiggingInfoTab[jnum].isRiggedTo())
+                        {
+                            rigged_to_foot = true;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    // Rigging tab is empty (e.g. cleared by copyVolumeFaces before re-release);
+                    // rehydrate and check vertices directly.
+                    rigged_to_foot = true;
+                }
+                if (rigged_to_foot)
+                {
+                    face_check[f] = true;
+                    any_foot_face = true;
+                    if (vf.isGeometryReleased() || !vf.mPositions || !vf.mWeights)
+                    {
+                        need_rehydrate = true;
+                    }
+                }
+            }
+
+            if (!any_foot_face)
+            {
+                return;
+            }
+
+            if (need_rehydrate && gMeshRepo.rehydrateReleasedVolume(volume))
+            {
+                // LLVolume::copyVolumeFaces replaces mVolumeFaces with empty rigging tabs;
+                // rebuild them immediately so the next release cycle preserves them.
+                for (S32 f = 0; f < num_faces; ++f)
+                {
+                    LLVolumeFace& vf = volume->getVolumeFace(f);
+                    if (vf.mJointRiggingInfoTab.needsUpdate())
+                    {
+                        LLSkinningUtil::updateRiggingInfo(skin, this, vf);
+                    }
+                }
+            }
+
+            // Evaluate exact skinned vertex Z (matches clean_skin_palette.comp / clean_preskin.comp)
+            // instead of rotating joint AABBs, which inflate by 15-20 cm on pitched high-heel boots.
+            bool palette_ready = false;
+            F32 zcol[LL_MAX_JOINTS_PER_MESH_OBJECT][4];
+            if (skin->mInvBindMatrix.size() >= jcount)
+            {
+                LLMatrix4a palette[LL_MAX_JOINTS_PER_MESH_OBJECT];
+                LLSkinningUtil::initSkinningMatrixPalette(palette, (S32)jcount, skin, this);
+                for (U32 k = 0; k < jcount; ++k)
+                {
+                    LLMatrix4a full_mat;
+                    matMul(skin->mBindShapeMatrix, palette[k], full_mat);
+                    const F32* fm = full_mat.getF32ptr();
+                    zcol[k][0] = fm[2];
+                    zcol[k][1] = fm[6];
+                    zcol[k][2] = fm[10];
+                    zcol[k][3] = fm[14];
+                }
+                palette_ready = true;
+            }
+
+            for (S32 f = 0; f < scan_faces; ++f)
+            {
+                if (!face_check[f])
+                {
+                    continue;
+                }
+                LLVolumeFace& vf = volume->getVolumeFace(f);
+                if (palette_ready && vf.mNumVertices > 0 && vf.mPositions && vf.mWeights)
+                {
+                    F32 face_min_z = FLT_MAX;
+                    bool face_hit = false;
+                    const S32 nv = vf.mNumVertices;
+                    const S32 max_ji = (S32)jcount - 1;
+                    for (S32 v = 0; v < nv; ++v)
+                    {
+                        const F32* wf = vf.mWeights[v].getF32ptr();
+                        S32 idx[4];
+                        F32 w[4];
+                        F32 wsum = 0.0f;
+                        F32 foot_w = 0.0f;
+                        for (U32 k = 0; k < 4; ++k)
+                        {
+                            const F32 raw = wf[k];
+                            const F32 fl = floorf(raw);
+                            const S32 ji = llclamp((S32)fl, (S32)0, max_ji);
+                            const F32 jw = raw - fl;
+                            idx[k] = ji;
+                            w[k] = jw;
+                            wsum += jw;
+                            if (jw > 0.0f && is_foot_skin_idx[ji])
+                            {
+                                foot_w += jw;
+                            }
+                        }
+                        if (wsum <= 0.0f)
+                        {
+                            w[0] = 1.0f;
+                            w[1] = w[2] = w[3] = 0.0f;
+                            wsum = 1.0f;
+                            foot_w = is_foot_skin_idx[idx[0]] ? 1.0f : 0.0f;
+                        }
+                        if (foot_w < 0.1f * wsum)
+                        {
+                            continue;
+                        }
+                        const F32 inv_wsum = 1.0f / wsum;
+                        const F32* p = vf.mPositions[v].getF32ptr();
+                        const F32 px = p[0];
+                        const F32 py = p[1];
+                        const F32 pz = p[2];
+                        F32 wz = 0.0f;
+                        for (U32 k = 0; k < 4; ++k)
+                        {
+                            const F32 wk = w[k] * inv_wsum;
+                            if (wk > 0.0f)
+                            {
+                                const F32* zr = zcol[idx[k]];
+                                wz += wk * (px * zr[0] + py * zr[1] + pz * zr[2] + zr[3]);
+                            }
+                        }
+                        if (std::isfinite(wz) && wz >= z_min_valid && wz <= z_max_valid)
+                        {
+                            face_min_z = llmin(face_min_z, wz);
+                            face_hit = true;
+                        }
+                    }
+                    if (face_hit)
+                    {
+                        record_z(face_min_z, face_vis[f], true, attach_name, f);
+                        continue;
+                    }
+                }
+
+                // Fallback to joint rigged AABB only if raw mesh bytes were evicted.
+                const S32 tab_sz = vf.mJointRiggingInfoTab.size();
+                for (U32 j = 0; j < foot_joint_count; ++j)
+                {
+                    const FootJointInfo& fj = foot_joints[j];
+                    if (fj.num < tab_sz && vf.mJointRiggingInfoTab[fj.num].isRiggedTo())
+                    {
+                        LLVector4a world_extents[2];
+                        matMulBoundBox(fj.world_mat, vf.mJointRiggingInfoTab[fj.num].getRiggedExtents(), world_extents);
+                        record_z(world_extents[0][VZ], face_vis[f], false, attach_name, f);
+                    }
+                }
+            }
+        }
+        else if (rigid_foot_point)
+        {
+            LLMatrix4 world_m;
+            world_m.initAll(vol->getScale(), vol->getRenderRotation(), vol->getRenderPosition());
+            LLMatrix4a world_m4a;
+            world_m4a.loadu(world_m);
+            const F32* wm = world_m4a.getF32ptr();
+            const F32 zx = wm[2], zy = wm[6], zz = wm[10], zw = wm[14];
+            bool tried_rehydrate = false;
+            for (S32 f = 0; f < num_faces; ++f)
+            {
+                const FaceVis vis = classify_face(vol, f);
+                if (vis == FaceVis::Hidden)
+                {
+                    continue;
+                }
+                const LLVolumeFace& vf = volume->getVolumeFace(f);
+                if (vf.mNumVertices <= 0)
+                {
+                    continue;
+                }
+                if (!vf.mPositions && vf.isGeometryReleased() && !tried_rehydrate)
+                {
+                    tried_rehydrate = true;
+                    gMeshRepo.rehydrateReleasedVolume(volume);
+                }
+                if (vf.mPositions)
+                {
+                    F32 face_min_z = FLT_MAX;
+                    bool face_hit = false;
+                    for (S32 v = 0; v < vf.mNumVertices; ++v)
+                    {
+                        const F32* p = vf.mPositions[v].getF32ptr();
+                        const F32 wz = p[0] * zx + p[1] * zy + p[2] * zz + zw;
+                        if (std::isfinite(wz) && wz >= z_min_valid && wz <= z_max_valid)
+                        {
+                            face_min_z = llmin(face_min_z, wz);
+                            face_hit = true;
+                        }
+                    }
+                    if (face_hit)
+                    {
+                        record_z(face_min_z, vis, true, attach_name, f);
+                        continue;
+                    }
+                }
+                LLVector4a world_extents[2];
+                matMulBoundBox(world_m4a, vf.mExtents, world_extents);
+                record_z(world_extents[0][VZ], vis, false, attach_name, f);
+            }
+        }
+    };
+
+    for (const auto& kvp : mAttachmentPoints)
+    {
+        LLViewerJointAttachment* attach = kvp.second;
+        if (!attach || attach->getIsHUDAttachment() || attach->mAttachedObjects.empty())
+        {
+            continue;
+        }
+        const bool rigid_foot_point = is_foot_joint(attach->getParent());
+        const char* attach_name = attach->getName().c_str();
+        for (const auto& obj_ptr : attach->mAttachedObjects)
+        {
+            LLViewerObject* root_obj = obj_ptr.get();
+            if (!root_obj || root_obj->isDead())
+            {
+                continue;
+            }
+            scan_volume(root_obj, rigid_foot_point, attach_name);
+            for (LLViewerObject* child_obj : root_obj->getChildren())
+            {
+                scan_volume(child_obj, rigid_foot_point, attach_name);
+            }
+        }
+    }
+
+    if (!found_any)
+    {
+        return false;
+    }
+
+    const F32 chosen_z = found_opaque ? min_opaque_z : min_any_z;
+    if (!std::isfinite(chosen_z))
+    {
+        return false;
+    }
+
+    const std::string& win_src = found_opaque ? win_opaque_src : win_any_src;
+    const bool win_exact = found_opaque ? win_opaque_exact : win_any_exact;
+    LL_DEBUGS("AutoHover") << "sole winner=" << win_src << " exact=" << (win_exact ? 1 : 0)
+                           << " opaque=" << (found_opaque ? 1 : 0) << " z=" << chosen_z << LL_ENDL;
+
+    out_sole_z = chosen_z;
+    out_used_opaque = found_opaque;
+    return true;
+}
+
+void LLVOAvatarSelf::updateAutoHover()
+{
+    if (!isBuilt() || !getRegion() || !getRegion()->avatarHoverHeightEnabled() || isDead())
+    {
+        return;
+    }
+
+    static LLCachedControl<bool> s_auto_hover(gSavedPerAccountSettings, "AvatarAutoHoverHeight", false);
+    static LLCachedControl<bool> s_reset_sit(gSavedPerAccountSettings, "AvatarAutoHoverResetOnSit", false);
+    static LLCachedControl<F32> s_bias_z(gSavedPerAccountSettings, "AvatarAutoHoverBias", 0.0f);
+    static LLCachedControl<bool> s_ground_poses(gSavedPerAccountSettings, "AvatarAutoHoverGroundPoses", true);
+    static LLCachedControl<bool> s_keep_floating(gSavedPerAccountSettings, "AvatarAutoHoverKeepFloating", false);
+
+    enum class PostureMode : U8 { Unknown, Standing, GroundPose, Sitting, Airborne };
+
+    static const LLVOAvatarSelf* s_owner = nullptr;
+    static PostureMode s_mode = PostureMode::Unknown;
+    static bool s_has_stand_base = false;
+    static F32 s_stand_base_z = 0.0f;
+    static bool s_has_ground_base = false;
+    static F32 s_ground_base_z = 0.0f;
+    static F32 s_last_body_z = 0.0f;
+    static F32 s_last_bias_z = 0.0f;
+    static F64 s_mode_enter_time = 0.0;
+    static F64 s_ground_eval_time = 0.0;
+
+    if (s_owner != this || !mAutoHoverInit)
+    {
+        s_owner = this;
+        s_mode = PostureMode::Unknown;
+        s_has_stand_base = false;
+        s_stand_base_z = 0.0f;
+        s_has_ground_base = false;
+        s_ground_base_z = 0.0f;
+        s_last_body_z = 0.0f;
+        s_last_bias_z = llclamp((F32)s_bias_z, -0.5f, 0.5f);
+        s_mode_enter_time = 0.0;
+        s_ground_eval_time = 0.0;
+    }
+
+    const bool sitting = isSitting();
+    if (!s_auto_hover && !s_reset_sit)
+    {
+        mAutoHoverWasSitting = sitting;
+        mAutoHoverInit = true;
+        mAutoHoverCalibrated = false;
+        mAutoHoverPendingSend = false;
+        s_mode = PostureMode::Unknown;
+        s_has_stand_base = false;
+        s_has_ground_base = false;
+        return;
+    }
+
+    const F64 now = LLFrameTimer::getElapsedSeconds();
+    const F32 bias_z = llclamp((F32)s_bias_z, -0.5f, 0.5f);
+    auto apply_hover = [&](F32 z, bool send_now)
+    {
+        z = llclamp(std::round(z * 1000.0f) * 0.001f, MIN_HOVER_Z, MAX_HOVER_Z);
+        mApplyingAutoHover = true;
+        gSavedPerAccountSettings.setF32("AvatarHoverOffsetZ", z);
+        setHoverOffset(LLVector3(0.0f, 0.0f, z), send_now);
+        mApplyingAutoHover = false;
+        if (send_now)
+        {
+            mAutoHoverLastSendTime = now;
+        }
+    };
+
+    if (!mAutoHoverInit)
+    {
+        mAutoHoverInit = true;
+        mAutoHoverWasSitting = sitting;
+        if (!sitting && s_reset_sit)
+        {
+            gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", getHoverOffset().mV[VZ]);
+        }
+        else if (sitting && s_reset_sit && fabsf(getHoverOffset().mV[VZ]) > 0.001f)
+        {
+            apply_hover(0.0f, true);
+            s_mode = PostureMode::Sitting;
+            return;
+        }
+    }
+
+    if (!mAutoHoverWasSitting && sitting)
+    {
+        mAutoHoverWasSitting = true;
+        mAutoHoverPendingSend = false;
+        s_mode = PostureMode::Sitting;
+        s_has_ground_base = false;
+        if (s_reset_sit)
+        {
+            const F32 cur_z = getHoverOffset().mV[VZ];
+            const F32 save_z = s_has_stand_base ? llclamp(s_stand_base_z + bias_z, MIN_HOVER_Z, MAX_HOVER_Z) : cur_z;
+            gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", save_z);
+            if (fabsf(cur_z) > 0.001f)
+            {
+                apply_hover(0.0f, true);
+            }
+        }
+        return;
+    }
+
+    if (mAutoHoverWasSitting && !sitting)
+    {
+        mAutoHoverWasSitting = false;
+        mAutoHoverStandStillTimer.reset();
+        s_mode = PostureMode::Unknown;
+        s_has_ground_base = false;
+        if (s_reset_sit)
+        {
+            const F32 saved_z = llclamp(gSavedPerAccountSettings.getF32("AvatarAutoHoverStandingZ"), MIN_HOVER_Z, MAX_HOVER_Z);
+            if (fabsf(saved_z - getHoverOffset().mV[VZ]) > 0.001f)
+            {
+                apply_hover(saved_z, true);
+            }
+        }
+        if (s_auto_hover && !s_has_stand_base)
+        {
+            mAutoHoverDirty = true;
+            mAutoHoverCalibrated = false;
+        }
+        return;
+    }
+
+    if (sitting)
+    {
+        s_mode = PostureMode::Sitting;
+        if (s_reset_sit && mAutoHoverDirty)
+        {
+            mAutoHoverDirty = false;
+            const F32 cur_z = getHoverOffset().mV[VZ];
+            if (fabsf(cur_z) > 0.001f)
+            {
+                const F32 save_z = s_has_stand_base ? llclamp(s_stand_base_z + bias_z, MIN_HOVER_Z, MAX_HOVER_Z) : cur_z;
+                gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", save_z);
+                apply_hover(0.0f, true);
+            }
+        }
+        return;
+    }
+
+    if (mAutoHoverPendingSend && (now - mAutoHoverLastSendTime) >= 0.6)
+    {
+        mAutoHoverPendingSend = false;
+        mAutoHoverLastSendTime = now;
+        setHoverOffset(getHoverOffset(), true);
+    }
+
+    if (!s_auto_hover)
+    {
+        s_has_stand_base = false;
+        s_has_ground_base = false;
+        s_mode = PostureMode::Unknown;
+        return;
+    }
+
+    // Shape / height edits invalidate the cached standing shoe base offset.
+    if (s_has_stand_base && fabsf(mBodySize.mV[VZ] - s_last_body_z) > 0.005f)
+    {
+        s_has_stand_base = false;
+        s_has_ground_base = false;
+        mAutoHoverCalibrated = false;
+        mAutoHoverDirty = true;
+    }
+
+    // Bias-only adjustment (+/- fine tune): apply immediately on top of the active
+    // posture's locked base offset without re-sampling mid-animation.
+    if (fabsf(bias_z - s_last_bias_z) > 0.0005f)
+    {
+        s_last_bias_z = bias_z;
+        const bool have_active_base = (s_mode == PostureMode::GroundPose) ? s_has_ground_base : (s_has_stand_base && mAutoHoverCalibrated);
+        if (have_active_base)
+        {
+            const F32 active_base = (s_mode == PostureMode::GroundPose) ? s_ground_base_z : s_stand_base_z;
+            mAutoHoverDirty = false;
+            const F32 cur_z = getHoverOffset().mV[VZ];
+            F32 target_z = llclamp(active_base + bias_z, MIN_HOVER_Z, MAX_HOVER_Z);
+            target_z = std::round(target_z * 1000.0f) * 0.001f;
+            if (fabsf(target_z - cur_z) >= 0.001f)
+            {
+                LL_INFOS("AutoHover") << "bias adjust mode=" << (S32)s_mode
+                                      << " base_z=" << active_base << " bias_z=" << bias_z
+                                      << " hover " << cur_z << " -> " << target_z << LL_ENDL;
+                if (s_mode != PostureMode::GroundPose)
+                {
+                    gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", target_z);
+                }
+                const bool can_send = (now - mAutoHoverLastSendTime) >= 0.6;
+                apply_hover(target_z, can_send);
+                mAutoHoverPendingSend = !can_send;
+            }
+            return;
+        }
+    }
+
+    auto has_anim = [&](const LLUUID& anim_id) -> bool
+    {
+        auto it = mSignaledAnimations.find(anim_id);
+        return (it != mSignaledAnimations.end() && it->second > 0);
+    };
+
+    // Classify live posture (O(1), ~50 ns/frame): Airborne vs Standing vs GroundPose
+    // (crouch, crawl, kneel, belly-lay, handstand). Walking/running stays Standing.
+    const bool airborne = gAgent.getFlying() || mInAir
+        || has_anim(ANIM_AGENT_FLY) || has_anim(ANIM_AGENT_FLYSLOW)
+        || has_anim(ANIM_AGENT_HOVER) || has_anim(ANIM_AGENT_HOVER_UP) || has_anim(ANIM_AGENT_HOVER_DOWN)
+        || has_anim(ANIM_AGENT_JUMP) || has_anim(ANIM_AGENT_PRE_JUMP) || has_anim(ANIM_AGENT_FALLDOWN);
+    if (airborne)
+    {
+        if (s_mode != PostureMode::Airborne)
+        {
+            s_mode = PostureMode::Airborne;
+            s_mode_enter_time = now;
+        }
+        mAutoHoverStandStillTimer.reset();
+        return;
+    }
+
+    auto is_upright_posture = [&]() -> bool
+    {
+        if (gAgent.getControlFlags() & AGENT_CONTROL_UP_NEG)
+        {
+            return false;
+        }
+        if (has_anim(ANIM_AGENT_CROUCH) || has_anim(ANIM_AGENT_CROUCHWALK)
+            || has_anim(ANIM_AGENT_SIT_GROUND) || has_anim(ANIM_AGENT_SIT_GROUND_CONSTRAINED)
+            || has_anim(ANIM_AGENT_STANDUP) || has_anim(ANIM_AGENT_SIT_TO_STAND))
+        {
+            return false;
+        }
+        if (!mPelvisp || !mHeadp || !mKneeLeftp || !mKneeRightp || !mAnkleLeftp || !mAnkleRightp)
+        {
+            return true;
+        }
+        if (mBodySize.mV[VZ] < 0.1f || mPelvisToFoot < 0.1f)
+        {
+            return true;
+        }
+        const F32 pelvis_z = mPelvisp->getWorldPosition().mV[VZ];
+        const F32 head_z = mHeadp->getWorldPosition().mV[VZ];
+        const F32 lk_z = mKneeLeftp->getWorldPosition().mV[VZ];
+        const F32 rk_z = mKneeRightp->getWorldPosition().mV[VZ];
+        const F32 la_z = mAnkleLeftp->getWorldPosition().mV[VZ];
+        const F32 ra_z = mAnkleRightp->getWorldPosition().mV[VZ];
+        const F32 min_ankle_z = llmin(la_z, ra_z);
+        const F32 max_shin_drop = llmax(lk_z - la_z, rk_z - ra_z);
+        if ((head_z - pelvis_z) < 0.22f * mBodySize.mV[VZ])
+        {
+            return false;
+        }
+        if ((pelvis_z - min_ankle_z) < 0.58f * mPelvisToFoot)
+        {
+            return false;
+        }
+        if (max_shin_drop < 0.20f * mPelvisToFoot)
+        {
+            return false;
+        }
+        return true;
+    };
+
+    const PostureMode next_mode = is_upright_posture() ? PostureMode::Standing : PostureMode::GroundPose;
+    const bool mode_changed = (next_mode != s_mode);
+    if (mode_changed)
+    {
+        const PostureMode prev_mode = s_mode;
+        s_mode = next_mode;
+        s_mode_enter_time = now;
+        if (next_mode == PostureMode::Standing)
+        {
+            s_has_ground_base = false;
+            mAutoHoverStandStillTimer.reset();
+            // Returning from crouch/crawl/kneel/lay to upright standing: restore the locked
+            // standing shoe hover immediately without waiting for re-measurement.
+            if (prev_mode == PostureMode::GroundPose && s_has_stand_base && !mAutoHoverDirty)
+            {
+                const F32 cur_z = getHoverOffset().mV[VZ];
+                F32 target_z = llclamp(s_stand_base_z + bias_z, MIN_HOVER_Z, MAX_HOVER_Z);
+                target_z = std::round(target_z * 1000.0f) * 0.001f;
+                if (fabsf(target_z - cur_z) >= 0.004f)
+                {
+                    LL_INFOS("AutoHover") << "stand restore base_z=" << s_stand_base_z
+                                          << " bias_z=" << bias_z
+                                          << " hover " << cur_z << " -> " << target_z << LL_ENDL;
+                    gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", target_z);
+                    const bool can_send = (now - mAutoHoverLastSendTime) >= 0.6;
+                    apply_hover(target_z, can_send);
+                    mAutoHoverPendingSend = !can_send;
+                }
+                return;
+            }
+        }
+        else if (next_mode == PostureMode::GroundPose)
+        {
+            s_has_ground_base = false;
+            s_ground_eval_time = 0.0;
+        }
+    }
+
+    // ---- GROUND POSE (crouch, crawl, kneel, belly-lay, handstand) ----
+    // Calibrates using the lowest weight-bearing contact surface across structural body
+    // ellipsoids (knees, shins, hands, forearms, elbows, pelvis, butt, belly, chest, head)
+    // and exact shoe/foot soles, excluding tails, hair, wings, skirts, and props.
+    if (s_mode == PostureMode::GroundPose)
+    {
+        if (!s_ground_poses)
+        {
+            // Ground-pose calibration disabled: restore standing shoe hover if we previously
+            // modified hover for a ground pose, then hold steady.
+            if (s_has_ground_base)
+            {
+                s_has_ground_base = false;
+                if (s_has_stand_base)
+                {
+                    const F32 cur_z = getHoverOffset().mV[VZ];
+                    const F32 clamped_stand = s_keep_floating ? llmax(s_stand_base_z, 0.0f) : s_stand_base_z;
+                    F32 target_z = llclamp(clamped_stand + bias_z, MIN_HOVER_Z, MAX_HOVER_Z);
+                    target_z = std::round(target_z * 1000.0f) * 0.001f;
+                    if (fabsf(target_z - cur_z) >= 0.004f)
+                    {
+                        const bool can_send = (now - mAutoHoverLastSendTime) >= 0.6;
+                        apply_hover(target_z, can_send);
+                        mAutoHoverPendingSend = !can_send;
+                    }
+                }
+            }
+            return;
+        }
+        // Let crouch/crawl transition blend briefly before sampling; allow horizontal crawl motion.
+        if ((now - s_mode_enter_time) < 0.14)
+        {
+            return;
+        }
+        if (fabsf(getVelocity().mV[VZ]) > 0.35f)
+        {
+            return;
+        }
+        const F64 min_interval = s_has_ground_base ? 0.50 : 0.10;
+        if ((now - s_ground_eval_time) < min_interval)
+        {
+            return;
+        }
+        s_ground_eval_time = now;
+
+        F32 floor_z = 0.0f;
+        LLVector3 floor_norm;
+        if (!resolveAutoHoverFloor(floor_z, floor_norm))
+        {
+            return;
+        }
+
+        const F32 pelvis_z = mPelvisp ? mPelvisp->getWorldPosition().mV[VZ] : getRenderPosition().mV[VZ];
+        const F32 z_min_valid = pelvis_z - llmax(mPelvisToFoot + 0.85f, 1.4f);
+        const F32 z_max_valid = pelvis_z + 0.6f;
+        const F32 body_scale = llclamp(mBodySize.mV[VZ] / 1.75f, 0.5f, 1.5f);
+
+        F32 support_z = FLT_MAX;
+        bool have_support = false;
+
+        // Analytical lowest Z of each oriented structural collision ellipsoid:
+        // min_z(||u|| <= 1) = M[3][2] - scale * sqrt(M[0][2]^2 + M[1][2]^2 + M[2][2]^2).
+        struct CollEllipsoid { const char* name; F32 pad_scale; };
+        static const CollEllipsoid kSupportVolumes[] = {
+            { "PELVIS",      0.85f },
+            { "BUTT",        0.85f },
+            { "BELLY",       0.85f },
+            { "CHEST",       0.85f },
+            { "HEAD",        0.90f },
+            { "L_LOWER_LEG", 0.85f },
+            { "R_LOWER_LEG", 0.85f },
+            { "L_LOWER_ARM", 0.85f },
+            { "R_LOWER_ARM", 0.85f },
+            { "L_HAND",      0.85f },
+            { "R_HAND",      0.85f },
+        };
+        for (const CollEllipsoid& cv : kSupportVolumes)
+        {
+            LLJoint* jp = getJoint(cv.name);
+            if (!jp)
+            {
+                continue;
+            }
+            const F32* fm = jp->getWorldMatrix4a().getF32ptr();
+            const F32 r_z = cv.pad_scale * sqrtf(fm[2] * fm[2] + fm[6] * fm[6] + fm[10] * fm[10]);
+            const F32 bot_z = fm[14] - r_z;
+            if (std::isfinite(bot_z) && bot_z >= z_min_valid && bot_z <= z_max_valid)
+            {
+                support_z = llmin(support_z, bot_z);
+                have_support = true;
+            }
+        }
+
+        struct JointRadius { const char* name; F32 radius; };
+        static const JointRadius kSupportJoints[] = {
+            { "mKneeLeft",         0.055f },
+            { "mKneeRight",        0.055f },
+            { "mElbowLeft",        0.045f },
+            { "mElbowRight",       0.045f },
+            { "mWristLeft",        0.032f },
+            { "mWristRight",       0.032f },
+            { "mHandMiddle1Left",  0.025f },
+            { "mHandMiddle1Right", 0.025f },
+            { "mSkull",            0.060f },
+        };
+        for (const JointRadius& jr : kSupportJoints)
+        {
+            LLJoint* jp = getJoint(jr.name);
+            if (!jp)
+            {
+                continue;
+            }
+            const F32 bot_z = jp->getWorldPosition().mV[VZ] - jr.radius * body_scale;
+            if (std::isfinite(bot_z) && bot_z >= z_min_valid && bot_z <= z_max_valid)
+            {
+                support_z = llmin(support_z, bot_z);
+                have_support = true;
+            }
+        }
+
+        // Only evaluate exact shoe/foot vertices if ankles are low enough that feet could
+        // beat the knees/hands/torso (e.g. squatting crouch vs hands-and-knees crawl).
+        F32 contact_z = support_z;
+        bool have_contact = have_support;
+        bool used_feet = false;
+        const F32 min_ankle_z = (mAnkleLeftp && mAnkleRightp)
+            ? llmin(mAnkleLeftp->getWorldPosition().mV[VZ], mAnkleRightp->getWorldPosition().mV[VZ])
+            : -FLT_MAX;
+        if (!have_support || (min_ankle_z - 0.35f) < support_z)
+        {
+            F32 sole_z = 0.0f;
+            bool used_opaque = false;
+            if (computeLowestFootSoleZ(sole_z, used_opaque) && (!have_contact || sole_z < contact_z))
+            {
+                contact_z = sole_z;
+                have_contact = true;
+                used_feet = true;
+            }
+        }
+
+        if (!have_contact)
+        {
+            return;
+        }
+
+        const F32 cur_z = getHoverOffset().mV[VZ];
+        F32 ground_base = llclamp(cur_z + (floor_z - contact_z), MIN_HOVER_Z, MAX_HOVER_Z);
+        if (s_keep_floating)
+        {
+            ground_base = llmax(ground_base, 0.0f);
+        }
+        F32 target_z = llclamp(ground_base + bias_z, MIN_HOVER_Z, MAX_HOVER_Z);
+        target_z = std::round(target_z * 1000.0f) * 0.001f;
+
+        const bool first_ground = !s_has_ground_base;
+        const F32 deadband = first_ground ? 0.008f : 0.035f;
+        if (fabsf(target_z - cur_z) < deadband)
+        {
+            if (first_ground)
+            {
+                s_ground_base_z = ground_base;
+                s_has_ground_base = true;
+            }
+            return;
+        }
+
+        s_ground_base_z = ground_base;
+        s_has_ground_base = true;
+        LL_INFOS("AutoHover") << "ground_pose floor_z=" << floor_z << " contact_z=" << contact_z
+                              << " feet=" << (used_feet ? 1 : 0) << " base_z=" << ground_base
+                              << " bias_z=" << bias_z << " hover " << cur_z << " -> " << target_z << LL_ENDL;
+        const bool can_send = (now - mAutoHoverLastSendTime) >= 0.6;
+        apply_hover(target_z, can_send);
+        mAutoHoverPendingSend = !can_send;
+        return;
+    }
+
+    // ---- UPRIGHT STANDING ----
+    // Once calibrated for the current worn shoes and shape, hold steady (0.000 ms).
+    if (mAutoHoverCalibrated && s_has_stand_base && !mAutoHoverDirty)
+    {
+        return;
+    }
+
+    if (getVelocity().lengthSquared() > 0.01f)
+    {
+        mAutoHoverStandStillTimer.reset();
+        return;
+    }
+
+    if (mAutoHoverStandStillTimer.getElapsedTimeF32() < 0.35f)
+    {
+        return;
+    }
+
+    if ((now - mAutoHoverLastEvalTime) < 0.25)
+    {
+        return;
+    }
+
+    F32 floor_z = 0.0f;
+    LLVector3 floor_norm;
+    if (!resolveAutoHoverFloor(floor_z, floor_norm))
+    {
+        return;
+    }
+
+    mAutoHoverLastEvalTime = now;
+    const bool was_dirty = mAutoHoverDirty;
+
+    F32 sole_z = 0.0f;
+    bool used_opaque = false;
+    if (!computeLowestFootSoleZ(sole_z, used_opaque))
+    {
+        if (was_dirty)
+        {
+            LL_INFOS("AutoHover") << "no visible foot/shoe geometry found yet (floor_z=" << floor_z
+                                  << " scale_z=" << getScale().mV[VZ]
+                                  << " body_z=" << mBodySize.mV[VZ] << ")" << LL_ENDL;
+        }
+        return;
+    }
+
+    const F32 cur_z = getHoverOffset().mV[VZ];
+    F32 base_z = llclamp(cur_z + (floor_z - sole_z), MIN_HOVER_Z, MAX_HOVER_Z);
+    if (s_keep_floating)
+    {
+        base_z = llmax(base_z, 0.0f);
+    }
+    F32 target_z = llclamp(base_z + bias_z, MIN_HOVER_Z, MAX_HOVER_Z);
+    target_z = std::round(target_z * 1000.0f) * 0.001f;
+
+    s_stand_base_z = base_z;
+    s_has_stand_base = true;
+    s_last_body_z = mBodySize.mV[VZ];
+    s_last_bias_z = bias_z;
+    mAutoHoverDirty = false;
+    mAutoHoverCalibrated = true;
+    mAutoHoverLastCalibPos = getRenderPosition();
+    mAutoHoverLastCalibFloorZ = floor_z;
+
+    F32 foot_plane_z = NAN;
+    if (!mFootPlane.isExactlyClear() && mFootPlane.mV[VZ] > 0.5f)
+    {
+        const LLVector3 pos_reg = getPositionRegion();
+        const F32 origin_z = getRegion() ? getRegion()->getOriginAgent().mV[VZ] : 0.0f;
+        foot_plane_z = origin_z + (mFootPlane.mV[VW] - pos_reg.mV[VX] * mFootPlane.mV[VX] - pos_reg.mV[VY] * mFootPlane.mV[VY]) / mFootPlane.mV[VZ];
+    }
+
+    if (fabsf(target_z - cur_z) < 0.004f)
+    {
+        LL_INFOS("AutoHover") << "calibrated floor_z=" << floor_z << " sole_z=" << sole_z
+                              << " base_z=" << base_z << " bias_z=" << bias_z
+                              << " scale_z=" << getScale().mV[VZ]
+                              << " body_z=" << mBodySize.mV[VZ] << " fp_z=" << foot_plane_z
+                              << " opaque=" << (used_opaque ? 1 : 0)
+                              << " cur=" << cur_z << " target=" << target_z << LL_ENDL;
+        return;
+    }
+
+    LL_INFOS("AutoHover") << "calibrated floor_z=" << floor_z << " sole_z=" << sole_z
+                          << " base_z=" << base_z << " bias_z=" << bias_z
+                          << " scale_z=" << getScale().mV[VZ]
+                          << " body_z=" << mBodySize.mV[VZ] << " fp_z=" << foot_plane_z
+                          << " opaque=" << (used_opaque ? 1 : 0)
+                          << " hover " << cur_z << " -> " << target_z << LL_ENDL;
+
+    gSavedPerAccountSettings.setF32("AvatarAutoHoverStandingZ", target_z);
+    const bool can_send = (now - mAutoHoverLastSendTime) >= 0.6;
+    apply_hover(target_z, can_send);
+    mAutoHoverPendingSend = !can_send;
 }
 
 //------------------------------------------------------------------------

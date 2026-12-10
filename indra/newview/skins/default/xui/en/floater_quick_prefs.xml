@@ -7,7 +7,7 @@
  can_minimize="true"
  can_close="true"
  can_resize="false"
- height="526"
+ height="592"
  width="320"
  layout="topleft"
  name="quick_prefs"
@@ -65,6 +65,93 @@
      tool_tip="Set hover height back to 0"
      top_delta="-2"
      width="60"/>
+  <check_box
+     follows="left|top"
+     height="15"
+     label="Auto hover (shoes)"
+     layout="topleft"
+     left="10"
+     name="AutoHoverCheck"
+     tool_tip="Estimate standing hover height from worn shoes and feet."
+     top_pad="6"
+     width="150"/>
+  <check_box
+     follows="left|top"
+     height="15"
+     label="Reset when sitting"
+     layout="topleft"
+     left_pad="6"
+     name="AutoHoverSitResetCheck"
+     tool_tip="Set hover height to 0 while sitting and restore standing hover when you stand up."
+     top_delta="0"
+     width="144"/>
+  <check_box
+     follows="left|top"
+     height="15"
+     label="Auto crouch / crawl"
+     layout="topleft"
+     left="10"
+     name="AutoHoverGroundPosesCheck"
+     tool_tip="Also adjust hover height during crouch, crawl, kneel, lay, and handstand poses."
+     top_pad="6"
+     width="150"/>
+  <check_box
+     follows="left|top"
+     height="15"
+     label="Keep floating poses"
+     layout="topleft"
+     left_pad="6"
+     name="AutoHoverKeepFloatingCheck"
+     tool_tip="Do not pull hover negative so floating or levitating poses stay elevated above the floor."
+     top_delta="0"
+     width="144"/>
+  <slider
+     decimal_digits="3"
+     follows="left|top"
+     height="15"
+     increment="0.001"
+     initial_value="0.0"
+     label="Auto offset"
+     label_width="72"
+     layout="topleft"
+     left="10"
+     max_val="0.25"
+     min_val="-0.25"
+     name="AutoHoverBiasSlider"
+     tool_tip="Additional fine-tuning offset in meters applied on top of Auto hover (shoes)."
+     top_pad="6"
+     width="224"
+     can_edit_text="true"/>
+  <button
+     follows="left|top"
+     height="18"
+     label="-"
+     layout="topleft"
+     left_pad="4"
+     name="AutoHoverBiasDownBtn"
+     tool_tip="Lower auto hover by 0.005 m"
+     top_delta="-2"
+     width="22"/>
+  <button
+     follows="left|top"
+     height="18"
+     label="+"
+     layout="topleft"
+     left_pad="2"
+     name="AutoHoverBiasUpBtn"
+     tool_tip="Raise auto hover by 0.005 m"
+     top_delta="0"
+     width="22"/>
+  <button
+     follows="left|top"
+     height="18"
+     label="0"
+     layout="topleft"
+     left_pad="2"
+     name="AutoHoverBiasResetBtn"
+     tool_tip="Reset auto hover offset to 0"
+     top_delta="0"
+     width="22"/>
   <view_border
      bevel_style="none"
      follows="left|top"

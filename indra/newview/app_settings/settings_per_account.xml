@@ -148,6 +148,83 @@
       <key>Value</key>
         <real>0.05</real>
     </map>
+    <key>AvatarAutoHoverHeight</key>
+    <map>
+      <key>Comment</key>
+      <string>Automatically adjust standing hover offset from worn shoes and feet to the floor surface. Disabled automatically if hover height is changed manually.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+        <integer>0</integer>
+    </map>
+    <key>AvatarAutoHoverResetOnSit</key>
+    <map>
+      <key>Comment</key>
+      <string>Reset avatar hover offset to 0 while sitting and restore the saved standing hover offset when standing up.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+        <integer>0</integer>
+    </map>
+    <key>AvatarAutoHoverStandingZ</key>
+    <map>
+      <key>Comment</key>
+      <string>Last standing hover offset saved before sitting so standing up restores it.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>AvatarAutoHoverBias</key>
+    <map>
+      <key>Comment</key>
+      <string>Fine-tuning height adjustment in meters added on top of Auto hover (shoes).</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>F32</string>
+      <key>Value</key>
+        <real>0.0</real>
+    </map>
+    <key>AvatarAutoHoverGroundPoses</key>
+    <map>
+      <key>Comment</key>
+      <string>Also auto-adjust hover height during crouching, crawling, kneeling, lying, and handstand poses.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+        <integer>1</integer>
+    </map>
+    <key>AvatarAutoHoverKeepFloating</key>
+    <map>
+      <key>Comment</key>
+      <string>Prevent Auto hover from pulling hover negative so floating and levitating poses stay elevated.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+        <integer>0</integer>
+    </map>
+    <key>AvatarAutoHoverDisableOnManual</key>
+    <map>
+      <key>Comment</key>
+      <string>Automatically turn off Auto hover (shoes) when hover height is changed manually. Leave off to keep Auto hover enabled across AO set changes and manual slider tweaks.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+        <integer>0</integer>
+    </map>
     <key>DoNotDisturbResponseChanged</key>
         <map>
         <key>Comment</key>

@@ -39,18 +39,32 @@ public:
 
     void onFinalCommit();
     void onResetButtonClicked();
+    void onAutoHoverToggled();
+    void onAutoHoverSitResetToggled();
+    void onAutoHoverGroundPosesToggled();
+    void onAutoHoverKeepFloatingToggled();
+    void onAutoHoverBiasChanged();
+    void onAutoHoverBiasNudge(F32 delta);
+    void onAutoHoverBiasReset();
 
     static void syncFromPreferenceSetting(void *user_data, bool update_offset = true);
+    void syncAutoHoverChecks();
 
     void onRegionChanged();
     void onSimulatorFeaturesReceived(const LLUUID &region_id);
     void updateEditEnabled();
 
-    /*virtual*/ void onClose(bool app_quitting);
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void onClose(bool app_quitting) override;
     boost::signals2::connection mRegionChangedSlot;
     // AvatarHoverOffsetZ commit -> slider; scoped so a destroyed floater (this one
     // or Quick Preferences, which reuses the class) never gets called back.
     boost::signals2::scoped_connection mHoverPrefConn;
+    boost::signals2::scoped_connection mAutoHoverPrefConn;
+    boost::signals2::scoped_connection mAutoHoverSitPrefConn;
+    boost::signals2::scoped_connection mAutoHoverGroundPrefConn;
+    boost::signals2::scoped_connection mAutoHoverFloatPrefConn;
+    boost::signals2::scoped_connection mAutoHoverBiasPrefConn;
 };
 
 #endif

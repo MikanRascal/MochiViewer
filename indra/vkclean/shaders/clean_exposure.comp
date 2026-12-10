@@ -70,7 +70,9 @@ void main()
             const float lum_raw = dot(c, vec3(0.2126, 0.7152, 0.0722));
             if (!isnan(lum_raw) && !isinf(lum_raw) && lum_raw >= 0.0)
             {
-                const float lb = clamp((log2(max(lum_raw, 1e-6)) + 4.0) * (63.0 / 8.0), 0.0, 63.0);
+                // 14-stop log2 histogram covering [-10, +4] EV (0.001..16.0 linear) so both
+                // dark indoor rooms and bright sunlit surfaces resolve accurately.
+                const float lb = clamp((log2(max(lum_raw, 1e-6)) + 10.0) * (63.0 / 14.0), 0.0, 63.0);
                 atomicAdd(s_hist[uint(lb + 0.5)], 1u);
                 atomicAdd(s_surf_count, 1u);
             }
@@ -94,18 +96,30 @@ void main()
     }
     if (li != 0u) return;
 
-    // Highlight-weighted ceiling from the 80th-94th percentile surface band (in log2 bins).
-    // Excludes the sky dome and the top 6% of surface taps (lamps, speculars, small glints),
-    // while preventing dark ground/shadows from pushing sunlit surfaces past display white.
-    // Stored in dead s_lum[1..2] slots so the scalar tail stays compatible with test_interior_exposure.cpp.
+    // Surface histogram analysis (64 log2 bins over [-10, +4] EV, sky dome excluded):
+    //   - L_mid (30th-70th percentile): room/subject midtone luminance, immune to neon signs.
+    //   - L_hi  (80th-94th percentile): bright sunlit surfaces (excluding top 6% lamps/glints).
+    // In bright scenes (L_mid >= 0.24), highlight protection caps exposure at target / L_hi.
+    // In dark rooms with bright neon/signs (L_mid <= 0.06), highlight protection backs off,
+    // metered luminance uses the midtone band instead of the highlight-poisoned linear mean,
+    // and a bounded dark-room shadow lift (up to +1.35 stops above exp_max) keeps dark indoor
+    // spaces readable without washing out empty black sky/void.
+    // Stored in dead s_lum[1..5] slots so the scalar tail stays compatible with test_interior_exposure.cpp.
     float hl_cap = 0.0;
     float hl_weight = 0.0;
+    float dark_w = 0.0;
+    float dark_L_eff = 0.0;
+    float dark_lift_stops = 0.0;
     if (pc.params5.x > 0.0 && s_surf_count >= 32u)
     {
         const float N = float(s_surf_count);
+        const float m0 = 0.30 * N;
+        const float m1 = 0.70 * N;
         const float r0 = 0.80 * N;
         const float r1 = 0.94 * N;
         float cum = 0.0;
+        float mid_w = 0.0;
+        float mid_bin = 0.0;
         float acc_w = 0.0;
         float acc_bin = 0.0;
         for (uint b = 0u; b < 64u; ++b)
@@ -113,6 +127,14 @@ void main()
             const float cnt = float(s_hist[b]);
             if (cnt > 0.0)
             {
+                const float ma = max(cum, m0);
+                const float me = min(cum + cnt, m1);
+                if (me > ma)
+                {
+                    const float wm = me - ma;
+                    mid_w += wm;
+                    mid_bin += wm * float(b);
+                }
                 const float a = max(cum, r0);
                 const float e = min(cum + cnt, r1);
                 if (e > a)
@@ -124,31 +146,56 @@ void main()
                 cum += cnt;
             }
         }
-        if (acc_w > 0.0)
+        const float surf_w = smoothstep(32.0, 128.0, N);
+        const float base_w = clamp(pc.params5.x, 0.0, 1.0) * surf_w;
+        const float L_mid = (mid_w > 0.0) ? exp2((mid_bin / mid_w) * (14.0 / 63.0) - 10.0) : 0.25;
+
+        // Gate highlight ceiling by scene midtone brightness so bright neon signs in a dark
+        // room never crush the rest of the room to black.
+        const float mid_bright = smoothstep(0.06, 0.24, L_mid);
+        if (acc_w > 0.0 && mid_bright > 0.0)
         {
             const float avg_bin = acc_bin / acc_w;
-            const float L_hi = exp2(avg_bin * (8.0 / 63.0) - 4.0);
+            const float L_hi = exp2(avg_bin * (14.0 / 63.0) - 10.0);
             const float target = max(pc.params5.y, 0.1);
-            const float surf_w = smoothstep(32.0, 128.0, N);
-            const float w = clamp(pc.params5.x, 0.0, 1.0) * surf_w;
+            const float w = base_w * mid_bright;
             if (w > 0.0 && L_hi > 1e-4)
             {
                 hl_cap = target / L_hi;
                 hl_weight = w;
             }
         }
+
+        // Dark-room metering: prevent small bright emissives/signs from poisoning the linear
+        // mean, and add a bounded dark-room shadow lift (bypassed on empty black void).
+        const float dw = (1.0 - smoothstep(0.05, 0.16, L_mid)) * base_w;
+        if (dw > 0.0)
+        {
+            dark_w = dw;
+            dark_L_eff = L_mid * ((pc.params3.y > 0.5) ? pc.params3.x : 1.0);
+            const float non_void = smoothstep(0.0004, 0.0025, L_mid);
+            const float dark_stops = max(log2(0.06 / max(L_mid, 0.0005)), 0.0);
+            dark_lift_stops = min(0.55 * dark_stops, 1.35) * non_void * dw;
+        }
     }
     s_lum[1] = hl_cap;
     s_lum[2] = hl_weight;
+    s_lum[3] = dark_w;
+    s_lum[4] = dark_L_eff;
+    s_lum[5] = dark_lift_stops;
 
     float L = s_lum[0] / 256.0;
     const float L_avg = L;   // (night eye)
+    const bool night_eye = pc.params4.x > 0.0;
+    if (s_lum[3] > 0.0 && pc.params2.w <= 0.0 && !night_eye)
+    {
+        L = mix(L, min(L, s_lum[4]), clamp(s_lum[3], 0.0, 1.0));
+    }
     float max_L = max(pc.params.x, 1e-4);
     L = clamp(L, 0.0, max_L) / max_L;
     L = L * L;
     float s = mix(pc.params.z, pc.params.y, L);
     // Night eye: extra lift in the stops below a quarter of the coefficient.
-    const bool night_eye = pc.params4.x > 0.0;
     const float night_cap = night_eye ? clamp(pc.params4.w, 0.0, 12.0) : 0.0;
     if (pc.params2.w > 0.0 && !night_eye)
     {
@@ -166,6 +213,11 @@ void main()
         const float hl_w = clamp(s_lum[2], 0.0, 1.0);
         s = mix(s, min(s, s_lum[1]), hl_w);
     }
+    const float dark_cap = (s_lum[5] > 0.0 && pc.params2.w <= 0.0 && !night_eye) ? clamp(s_lum[5], 0.0, 2.0) : 0.0;
+    if (dark_cap > 0.0)
+    {
+        s *= exp2(dark_cap);
+    }
     if (night_eye)
     {
         const float x = max(log2(max_L * 0.25 / max(L_avg, 1e-8)), 0.0);   // stops below the night start
@@ -177,7 +229,7 @@ void main()
     // The adapted value always stays inside [exp_min, exp_max] (or 1 when those are bad).
     const float base_lo = min(pc.params.y, pc.params.z);
     const float lo = (s_lum[1] > 0.0 && !night_eye) ? min(base_lo, 0.25) : base_lo;
-    const float hi = max(pc.params.y, pc.params.z) * exp2(night_cap);   // (+ the night lift)
+    const float hi = max(pc.params.y, pc.params.z) * exp2(max(night_cap, dark_cap));   // (+ night / dark lift)
     const bool range_ok = !(isnan(lo) || isinf(lo) || isnan(hi) || isinf(hi)) && hi > 0.0;
     float prev = imageLoad(uExposure, ivec2(0)).r;
     // A non-finite / non-positive previous value can't be eased from: snap.

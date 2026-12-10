@@ -340,9 +340,26 @@ public:
     void            setHoverIfRegionEnabled();
     void            sendHoverHeight() const;
     /*virtual*/ void setHoverOffset(const LLVector3& hover_offset, bool send_update=true);
+    void            updateAutoHover();
+    void            requestAutoHoverRecalc();
+    void            noteExternalHoverChange(F32 hover_z);
+    bool            isApplyingAutoHover() const { return mApplyingAutoHover; }
 
 private:
+    bool            computeLowestFootSoleZ(F32& out_sole_z, bool& out_used_opaque);
+    bool            resolveAutoHoverFloor(F32& out_floor_z, LLVector3& out_normal) const;
     mutable LLVector3 mLastHoverOffsetSent;
+    LLFrameTimer    mAutoHoverStandStillTimer;
+    LLVector3       mAutoHoverLastCalibPos;
+    F32             mAutoHoverLastCalibFloorZ = 0.0f;
+    F64             mAutoHoverLastEvalTime = 0.0;
+    F64             mAutoHoverLastSendTime = 0.0;
+    bool            mAutoHoverInit = false;
+    bool            mAutoHoverCalibrated = false;
+    bool            mAutoHoverWasSitting = false;
+    bool            mAutoHoverDirty = false;
+    bool            mAutoHoverPendingSend = false;
+    bool            mApplyingAutoHover = false;
 
 /**                    Appearance
  **                                                                            **

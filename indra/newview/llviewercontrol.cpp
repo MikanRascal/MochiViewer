@@ -184,7 +184,21 @@ static bool handleAvatarHoverOffsetChanged(const LLSD& newvalue)
 {
     if (isAgentAvatarValid())
     {
+        if (gAgentAvatarp->isApplyingAutoHover())
+        {
+            return true;
+        }
+        gAgentAvatarp->noteExternalHoverChange((F32)newvalue.asReal());
         gAgentAvatarp->setHoverIfRegionEnabled();
+    }
+    return true;
+}
+
+static bool handleAvatarAutoHoverChanged(const LLSD& newvalue)
+{
+    if (isAgentAvatarValid())
+    {
+        gAgentAvatarp->requestAutoHoverRecalc();
     }
     return true;
 }
@@ -999,6 +1013,11 @@ void settings_setup_listeners()
     }
 
     setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarHoverOffsetZ", handleAvatarHoverOffsetChanged);
+    setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarAutoHoverHeight", handleAvatarAutoHoverChanged);
+    setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarAutoHoverResetOnSit", handleAvatarAutoHoverChanged);
+    setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarAutoHoverBias", handleAvatarAutoHoverChanged);
+    setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarAutoHoverGroundPoses", handleAvatarAutoHoverChanged);
+    setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarAutoHoverKeepFloating", handleAvatarAutoHoverChanged);
     // #703 Mark friends with an icon: the name tags again (the new interface's documents follow it in ssnewui.cpp)
     setting_setup_signal_listener(gSavedSettings, "SLFriendIcon", [](const LLSD&) { LLVOAvatar::invalidateNameTags(); });
 // [RLVa:KB] - Checked: 2015-12-27 (RLVa-1.5.0)

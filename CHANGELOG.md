@@ -1,5 +1,20 @@
 # Mochi Viewer Changelog
 
+## v1.7.6 (2026-12-10)
+
+### Multi-Posture Auto Hover Height
+- **Vertex-skinned standing & structural ground-pose auto hover (`llvoavatarself.h/.cpp`, `llviewercontrol.cpp`, `llviewerregion.cpp`, `rlvhandler.cpp`, `slaoengine.cpp`, `llfloaterhoverheight.h/.cpp`, `settings_per_account.xml`, `floater_edit_hover_height.xml`, `floater_quick_prefs.xml`):**
+  - Added per-account `AvatarAutoHoverHeight` (`Auto hover (shoes)`), `AvatarAutoHoverResetOnSit` (`Reset when sitting`), `AvatarAutoHoverGroundPoses` (`Auto crouch / crawl`, default on), `AvatarAutoHoverKeepFloating` (`Keep floating poses`, default off), `AvatarAutoHoverBias` (`Auto offset`, `-0.250` to `+0.250 m` slider with `-0.005 m` / `+0.005 m` / `0` buttons), `AvatarAutoHoverStandingZ`, and `AvatarAutoHoverDisableOnManual` (default off) in Hover Height and Quick Preferences.
+  - Standing calibration evaluates exact per-vertex skinned Z (`mBindShapeMatrix * mInvBindMatrix * jointWorld`) on opaque foot/shoe faces against Havok's contact surface (`mFootPlane - 0.05 m` / terrain / capsule fallback), rehydrating released foot volumes once and rebuilding `mJointRiggingInfoTab`, then locks `stand_base_z` until attachments or shape height change (`0.000 ms` GPU, `~50 ns/frame` idle).
+  - Non-upright ground poses (crouch, crawl, kneel, lay, handstand) compute closed-form minimum Z across structural body ellipsoids (`PELVIS`, `BUTT`, `BELLY`, `CHEST`, `HEAD`, `L/R_LOWER_LEG`, `L/R_LOWER_ARM`, `L/R_HAND`) plus knee/elbow/wrist/hand/skull joints and shoe soles, excluding tails, hair, wings, skirts, and props.
+  - Preserved Auto Hover across AO HUD RLV `@adjustheight` and built-in `SLAOEngine::selectSet()` changes (re-calibrating instead of disabling), fixed `LLFloaterHoverHeight::onOpen()` reconnecting `mRegionChangedSlot`, and added `AgentPreferences` capability fallback in `LLViewerRegion::avatarHoverHeightEnabled()` when transient login HTTP 503 exhausts `SimulatorFeatures` retries.
+
+### Exposure & Rendering Fixes
+- **Dark-room highlight-aware auto-exposure (`clean_exposure.comp`):**
+  - Expanded the existing 64-bin log2 surface histogram from `[-4, +4]` EV to `[-10, +4]` EV (`0.001` to `16.0` linear) and computed the 30th-70th percentile surface midtone (`L_mid`) alongside `L_hi` (80th-94th percentile).
+  - Gated `RenderVKHighlightProtection` by `smoothstep(0.06, 0.24, L_mid)` so sunlit outdoor scenes keep full highlight capping while bright neon signs or emissive screens in dark rooms no longer crush room exposure.
+  - In dark rooms (`L_mid < 0.16`), blended highlight-poisoned linear mean toward `L_mid` and applied up to `+1.35` stops of bounded dark-room lift above `exp_max` (bypassed on empty black sky/void, physical night, and `RenderVKInteriorExposure`).
+
 ## v1.7.5 (2026-12-10)
 
 ### Bundled Graphics Preset Suite

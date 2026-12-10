@@ -370,6 +370,10 @@ void SLAOEngine::selectSet(const LLUUID& set_id)
     SLAOSets::instance().updateSnapshot(set_id);
     preloadSet();
     update();
+    if (isAgentAvatarValid())
+    {
+        gAgentAvatarp->requestAutoHoverRecalc();
+    }
     notifyChanged();
 }
 

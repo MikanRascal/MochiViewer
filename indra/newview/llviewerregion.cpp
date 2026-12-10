@@ -4474,8 +4474,14 @@ bool LLViewerRegion::dynamicPathfindingEnabled() const
 
 bool LLViewerRegion::avatarHoverHeightEnabled() const
 {
-    return ( mSimulatorFeatures.has("AvatarHoverHeightEnabled") &&
-             mSimulatorFeatures["AvatarHoverHeightEnabled"].asBoolean());
+    if (mSimulatorFeaturesReceived)
+    {
+        return ( mSimulatorFeatures.has("AvatarHoverHeightEnabled") &&
+                 mSimulatorFeatures["AvatarHoverHeightEnabled"].asBoolean());
+    }
+    // Fallback when SimulatorFeatures fails transiently (e.g. login HTTP 503)
+    // after seed capabilities have already granted AgentPreferences.
+    return !getCapability("AgentPreferences").empty();
 }
 
 bool LLViewerRegion::gameControlEnabled() const
