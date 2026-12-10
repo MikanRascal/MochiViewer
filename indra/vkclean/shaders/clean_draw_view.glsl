@@ -74,6 +74,10 @@ layout(push_constant) uniform DrawPush {
 // clean_prepass_blend.frag tests the avatar threshold. Clear of BLEND_GBUF_PUSH (31), the VISR_* /
 // #1147 bits (0-12) and the cluster draws' view index.
 const uint AVD_PREPASS_PUSH = 0x40000000u;
+// MBOIT rigged shade over mAvDepth (which is >= opaque depth): hardware early-Z already enforces
+// exact opaque depth without #731 tolerance, so CLEAN_MB_SHADE skips mbDepthKeep() and applies
+// the conservative uMbHalfCut cutoff before decodeSurface().
+const uint MB_EXACT_DEPTH_PUSH = 0x00800000u;
 // AN AVATAR FACE, for the avatar alpha depth: a GPU-rigged mesh (bit 0) that is not a flexi chain
 // (bit 19: world flexi; a worn flexi chain is not told apart from it and stays world-like), or a worn
 // rigid attachment (bit 9). Never a HUD face (bit 3: its own pass).

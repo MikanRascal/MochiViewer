@@ -43,7 +43,7 @@ void main()
         // the moments at this pixel (half resolution: the texel it lies in)
         const ivec2 mp = mb.sizes.z != 0u ? px / 2 : px;
         const vec4 B = texelFetch(uMbMomB, mp, 0);
-        const float raster = mb.sizes.w == 2u ? B.w : B.y;
+        const float raster = mbActiveMode() == 2u ? B.w : B.y;
         const float shaded = G.a;
         const float k = ssr.atmos[6].y;   // (atmosHdrScale)
         vec3 d;

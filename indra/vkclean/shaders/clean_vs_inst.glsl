@@ -34,7 +34,9 @@ struct VsInst {
 const uint VSI_SPIN              = 0x80000000u;
 const uint VSI_DYNAMIC           = 0x40000000u; // worn / spin / moved / texanim / media (needs per-vertex motion prepass)
 const uint VSI_BLEND_OPAQUE_SKIP = 0x20000000u; // base_color_factor.a * tint.a < 0.99 (never passes blendDepthKeeps)
-const uint VSI_AV_STOCHASTIC     = 0x10000000u; // non-glass, non-glow, non-glare avatar alpha-blend eligible for hashed alpha
+const uint VSI_AV_STOCHASTIC       = 0x10000000u; // non-glass, non-glow, non-glare avatar alpha-blend eligible for hashed alpha
+const uint VSI_BLEND_INVISIBLE     = 0x08000000u; // alpha-blend faceA < 1/255, not glowing/glare/water/invisiprim/HUD
+const uint VSI_BLEND_OPAQUE_ALWAYS = 0x04000000u; // untextured alpha-blend faceA >= 0.995, no cutoff/rezfx/water/invisiprim/HUD
 
 mat4 vsiModel(const VsInst s)
 {

@@ -48,6 +48,7 @@ void main()
             zOut = max((1.0 / (vO + tol) - i33) / kz, 0.0);
         }
     }
+    const uint mode = mbActiveMode();
     const bool doCut = mb.flags.y != 0u && (mb.flags.x & MBD_NOCUT) == 0u && mb.flags.z == 0u && abs(kz) >= 1e-12;
     if (mb.sizes.z == 0u)
     {
@@ -55,7 +56,7 @@ void main()
         // (no A/Near fetch, no Hankel work: a single layer has T = 1 and nothing behind it to cut).
         const vec4 B = texelFetch(uMbMomB, px, 0);
         const float b0 = B.x;
-        const float cnt = (mb.sizes.w == 2u) ? B.w : B.y;
+        const float cnt = (mode == 2u) ? B.w : B.y;
         if (!(b0 > 1e-7) || !(cnt > 1.5))
         {
             outMbNearFn = 0.0;
@@ -71,7 +72,7 @@ void main()
         float nearFn = 0.0;
         // Factor the Hankel LDL^T once and reuse it for both the cutoff bisection (eta = 0) and Fn (zn, eta)
         // through a single evaluation site (keeps SPIR-V / SASS compact while matching exact fp32 results).
-        if (mb.sizes.w == 2u)
+        if (mode == 2u)
         {
             const MbHankel6 h = mbFactor6(A * ib, B.yz * ib, bk);
             mbCutoffAndNear6(h, b0, zn, doCut, mb.knobs.x, true, eta, zc, nearFn);
@@ -93,38 +94,56 @@ void main()
         return;
     }
     // Half-resolution moments: read the 4 precomputed half-res cutoffs from uMbHalfCut (R32F, L1-cached;
-    // 3.0 = empty, 2.0 = active without cutoff, [-1, 1] = conservative warped cutoff depth). Empty pixels
-    // exit immediately with zero MomA/MomB/Near fetches and zero Hankel math; active pixels reuse zc
-    // directly without repeating the 4x14-step cutoff bisection and evaluate mbNearFraction once.
+    // 3.0 = empty, 2.5 = single-layer, 2.0 = active without cutoff, [-1, 1] = conservative warped cutoff depth).
     const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
-    const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
-    const ivec2 b = ivec2(floor(u));
-    const ivec2 t0 = clamp(b, ivec2(0), ms - 1);
-    const ivec2 t1 = clamp(b + ivec2(1, 0), ivec2(0), ms - 1);
-    const ivec2 t2 = clamp(b + ivec2(0, 1), ivec2(0), ms - 1);
-    const ivec2 t3 = clamp(b + ivec2(1, 1), ivec2(0), ms - 1);
-    const float c0 = texelFetch(uMbHalfCut, t0, 0).r;
-    const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
-    const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
-    const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
-    if (min(min(c0, c1), min(c2, c3)) >= 2.25)
-    {
-        outMbNearFn = 0.0;
-        gl_FragDepth = zOut;
-        return;
-    }
-    const vec2 f = u - vec2(b);
-    const float zc = max(max(c0, c1), max(c2, c3));
     vec4 A = vec4(0.0), B = vec4(0.0);
     float zn = 2.0;
-    const float w0 = (1.0 - f.x) * (1.0 - f.y);
-    const float w1 = f.x * (1.0 - f.y);
-    const float w2 = (1.0 - f.x) * f.y;
-    const float w3 = f.x * f.y;
-    if (c0 < 2.75) { A += w0 * texelFetch(uMbMomA, t0, 0); B += w0 * texelFetch(uMbMomB, t0, 0); zn = min(zn, texelFetch(uMbNear, t0, 0).r); }
-    if (c1 < 2.75) { A += w1 * texelFetch(uMbMomA, t1, 0); B += w1 * texelFetch(uMbMomB, t1, 0); zn = min(zn, texelFetch(uMbNear, t1, 0).r); }
-    if (c2 < 2.75) { A += w2 * texelFetch(uMbMomA, t2, 0); B += w2 * texelFetch(uMbMomB, t2, 0); zn = min(zn, texelFetch(uMbNear, t2, 0).r); }
-    if (c3 < 2.75) { A += w3 * texelFetch(uMbMomA, t3, 0); B += w3 * texelFetch(uMbMomB, t3, 0); zn = min(zn, texelFetch(uMbNear, t3, 0).r); }
+    float zc = 3.0;
+    if (mb.sizes.z >= 2u)
+    {
+        const vec2 uv = (vec2(px) + 0.5) * 0.5 / vec2(ms);
+        const vec4 hc = textureGather(uMbHalfCut, uv, 0);
+        if (min(min(hc.x, hc.y), min(hc.z, hc.w)) >= 2.25)
+        {
+            outMbNearFn = 0.0;
+            gl_FragDepth = zOut;
+            return;
+        }
+        zc = max(max(hc.x, hc.y), max(hc.z, hc.w));
+        A = textureLod(uMbMomA, uv, 0.0);
+        B = textureLod(uMbMomB, uv, 0.0);
+        const vec4 nr = textureGather(uMbNear, uv, 0);
+        zn = min(min(nr.x, nr.y), min(nr.z, nr.w));
+    }
+    else
+    {
+        const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
+        const ivec2 b = ivec2(floor(u));
+        const ivec2 t0 = clamp(b, ivec2(0), ms - 1);
+        const ivec2 t1 = clamp(b + ivec2(1, 0), ivec2(0), ms - 1);
+        const ivec2 t2 = clamp(b + ivec2(0, 1), ivec2(0), ms - 1);
+        const ivec2 t3 = clamp(b + ivec2(1, 1), ivec2(0), ms - 1);
+        const float c0 = texelFetch(uMbHalfCut, t0, 0).r;
+        const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
+        const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
+        const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
+        if (min(min(c0, c1), min(c2, c3)) >= 2.25)
+        {
+            outMbNearFn = 0.0;
+            gl_FragDepth = zOut;
+            return;
+        }
+        const vec2 f = u - vec2(b);
+        zc = max(max(c0, c1), max(c2, c3));
+        const float w0 = (1.0 - f.x) * (1.0 - f.y);
+        const float w1 = f.x * (1.0 - f.y);
+        const float w2 = (1.0 - f.x) * f.y;
+        const float w3 = f.x * f.y;
+        if (c0 < 2.75) { A += w0 * texelFetch(uMbMomA, t0, 0); B += w0 * texelFetch(uMbMomB, t0, 0); zn = min(zn, texelFetch(uMbNear, t0, 0).r); }
+        if (c1 < 2.75) { A += w1 * texelFetch(uMbMomA, t1, 0); B += w1 * texelFetch(uMbMomB, t1, 0); zn = min(zn, texelFetch(uMbNear, t1, 0).r); }
+        if (c2 < 2.75) { A += w2 * texelFetch(uMbMomA, t2, 0); B += w2 * texelFetch(uMbMomB, t2, 0); zn = min(zn, texelFetch(uMbNear, t2, 0).r); }
+        if (c3 < 2.75) { A += w3 * texelFetch(uMbMomA, t3, 0); B += w3 * texelFetch(uMbMomB, t3, 0); zn = min(zn, texelFetch(uMbNear, t3, 0).r); }
+    }
     const float b0 = B.x;
     if (!(b0 > 1e-7))
     {
@@ -139,6 +158,6 @@ void main()
         const float zC = (1.0 / vC - i33) / kz;
         zOut = max(zOut, clamp(zC, 0.0, 1.0));
     }
-    outMbNearFn = mbNearFraction(mb.sizes.w, A, B, zn, mbEtaFor(b0, mb.knobs.y));
+    outMbNearFn = mbNearFraction(mode, A, B, zn, mbEtaFor(b0, mb.knobs.y));
     gl_FragDepth = zOut;
 }

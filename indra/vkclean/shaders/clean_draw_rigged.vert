@@ -258,7 +258,14 @@ void main()
     // collapse out of pass 2 (BLEND_GBUF_PUSH) and avatar depth prepass (AVD_PREPASS_PUSH).
     const bool av_pre_drop = ((g_draw_push.pad0 & AVD_PREPASS_PUSH) != 0u && (!avatarDepthFace(inst.flags) || avHashedOn))
                           || (avHashedOn && (g_draw_push.pad0 & 0x80000000u) != 0u);
-    if (f8_collapse || cluster_owned || av_pre_drop
+#ifndef CLEAN_VS_PICK
+    const bool blend_skip_drop = ssr.ao_params2.z <= 0.5
+        && ((instAux & VSI_BLEND_INVISIBLE) != 0u
+            || ((g_draw_push.pad0 & 0x80000000u) != 0u && (instAux & VSI_BLEND_OPAQUE_ALWAYS) != 0u));
+#else
+    const bool blend_skip_drop = false;
+#endif
+    if (f8_collapse || cluster_owned || av_pre_drop || blend_skip_drop
         || (pc.u_ambient_color.w > 0.5 && (inst.flags & 8192u) != 0u && (inst.flags & 8u) == 0u)
         || (pc.u_ambient_color.w > 0.2 && (inst.flags & 262144u) != 0u
             && ((inst.flags & 524288u) == 0u || headlessPass(pc.u_ambient_color.w))))

@@ -1,5 +1,24 @@
 # Mochi Viewer Changelog
 
+## v1.7.4 (2026-12-10)
+
+### Bug Fixes
+- **Moving-hair GI ambient jump (`clean_bs_volume.frag`):**
+  - Replaced the GI-cache-miss fallback (`Eu * occSky` / `Ed * occSky`, which fell back to desaturated `atmosAmbientTerm` and applied upward sky visibility to the downward `-Z` hemisphere) with exact GI sky-miss radiance (`cmMissSky` / `skyColor(skyDir) * gi.prm.x`) for `+Z` and `0.2x` ground bounce for `-Z` (zero under ceilings, floored by `RenderVKGIMinAmbient`).
+- **Point-light volumetric fog spill behind geometry (`llcleanvolfogvk.cpp`, `settings.xml`):**
+  - Removed the `RenderVKVolumetricFogQuality == 0` kill-switch on `mPointShadows` so world point lights join the existing 1-pick ray-traced shadow reservoir at all volumetric fog quality tiers (`c_vol_light_rt = 0.195 ms` median at `128x72x48`).
+
+### MBOIT Transparency Performance
+- **Hardware bilinear + `textureGather` for half-res moments and cutoff (`llcleanalphamboitvk.h/.cpp`, `llcleanrenderervk.cpp`, `clean_mboit.glsl`, `clean_draw.frag`, `clean_mb_cutoff.frag`, `clean_mb_mom_depth.frag`):**
+  - Switched MBOIT bindings `0`, `1`, `6`, `8` (`uMbMomA`, `uMbMomB`, `uMbNear`, `uMbHalfCut`) to `COMBINED_IMAGE_SAMPLER` with runtime `VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT` probing (`mb.sizes.z == 2`), replacing `12 texelFetch + 4 branches` with `3` hardware texture ops in half-res `mbMomentsHalfNeedSolve()` and `clean_mb_cutoff.frag`.
+  - Replaced 4 full-res `uBlendSceneDepth` `texelFetch`es with 1 `textureGather` in half-res `mbDepthKeep()` and `clean_mb_mom_depth.frag`.
+- **4-moment pipeline specialization (`clean_mboit.glsl`, `clean_draw.frag`, `clean_mb_cutoff*.frag`, `clean_mb_resolve.frag`, `llcleanalphamboitvk.cpp`, `llcleanblendsplitvk.h/.cpp`, `llcleanrenderervk.cpp`):**
+  - Added `kSpecMbMode` (`constant_id = 24`) to MBOIT and split-MBOIT pipelines so mode-1 pipelines dead-strip the unused 6-moment cubic Hankel solver (`mbFraction6`/`mbFactor6`/`mbEval6`).
+- **Rigged hair early cutoff, hoisted `g_mb_T`, and VS collapse (`clean_draw_view.glsl`, `clean_vs_inst.glsl`, `clean_vs_inst.comp`, `clean_draw.vert`, `clean_draw_rigged.vert`, `clean_draw.frag`, `llcleanrenderervk.cpp`):**
+  - Added `MB_EXACT_DEPTH_PUSH` (`0x00800000`) when rigged MBOIT shade runs over `mAvDepth`: skips redundant `mbDepthKeep()` and rejects buried back hair layers against `uMbHalfCut` before `decodeSurface()`.
+  - Hoisted `g_mb_T` before secondary material fetches in `decodeSurface()` so non-glowing layers with `alpha * T < 0.02` skip normal, bump, ORM, specular maps, and `surfaceSpecAA` while preserving albedo, alpha, and `revealage`; reused `g_mb_vz` + screen UV in `bsVolumeLight()` and gated `atmosLinearToSrgb` on `glow_amt > 0.0`.
+  - Added `VSI_BLEND_INVISIBLE` and `VSI_BLEND_OPAQUE_ALWAYS` VS collapse (guarded against `CLEAN_VS_PICK` and Highlight Transparent) and stripped dead `encloses-camera` AABB reads from `CLEAN_VS_MB_WORLD`.
+
 ## v1.7.3 (2026-12-10)
 
 ### Rendering & RT Performance

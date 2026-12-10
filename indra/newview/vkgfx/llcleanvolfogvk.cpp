@@ -736,14 +736,13 @@ bool LLCleanVolFogVK::prepare(VkCommandBuffer cmd, const Frame& f)
         mSunRt = s_sunrt;
         mOccDist = llclamp((F32)s_odist, 0.f, 1024.f);
     }
-    // SHADOWED POINT LIGHTS (clean_vol_light.comp header): point lights join the ray-traced pick.
-    // 1 = on except on the low quality tier (its budget: points unshadowed there), 2 = always
-    // and attachment lights too. Only while the RT light variant runs (a TLAS this frame).
+    // SHADOWED POINT LIGHTS (clean_vol_light.comp header): point lights join the ray-traced pick
+    // across all fog quality tiers whenever the RT light variant runs (a TLAS this frame).
+    // 1 = world point lights shadowed (attachment lights unshadowed), 2 = attachment lights too.
     {
         static LLCachedControl<U32> s_pts(gSavedSettings, "RenderVKVolumetricFogPointShadows", 1);
         static LLCachedControl<F32> s_fix(gSavedSettings, "RenderVKReSTIRFixtureSize", 1.5f);
-        const U32 m = std::min<U32>(s_pts, 2u);
-        mPointShadows = (m == 1u && std::min<U32>(s_quality, 2u) == 0u) ? 0u : m;
+        mPointShadows = std::min<U32>(s_pts, 2u);
         mFixMax = llclamp((F32)s_fix, 0.f, 16.f);
     }
     mRtLayoutNow = f.rtLayout;

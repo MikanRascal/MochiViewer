@@ -55,6 +55,7 @@ public:
         VkDescriptorSetLayout dslDraw0 = VK_NULL_HANDLE, dslDraw1 = VK_NULL_HANDLE;
         VkDescriptorSetLayout dslRt = VK_NULL_HANDLE;   // the RT consumer set (set 3 of the twins)
         VkDescriptorSetLayout dslMb = VK_NULL_HANDLE;   // MBOIT's set (set 2 of blendMbPipe; null: not built)
+        uint32_t mbMode = 0;                            // MBOIT moment mode specialization (0 = dynamic, 1 = 4, 2 = 6)
         VkDescriptorSetLayout dslDefer = VK_NULL_HANDLE;   // the deferred lighting set (stage C: its twin, xluSet())
         uint32_t pushBytes = 16;
         const VkSpecializationInfo* spec = nullptr;      // the lit FS's live specialization
@@ -219,6 +220,7 @@ private:
     uint64_t   mBuiltKey = ~0ull;
     bool       mWantRt = false, mStageRt = false;
     bool       mWantMb = false;
+    uint32_t   mWantMbMode = 0;
     VkFormat   mBuiltFormats[4] = {};
     double     mRetryBuildAt = 0.0;
 

@@ -26,7 +26,8 @@ void main()
         outMbHalfCut = 3.0;
         return;
     }
-    const float cnt = (mb.sizes.w == 2u) ? Bt.w : Bt.y;
+    const uint mode = mbActiveMode();
+    const float cnt = (mode == 2u) ? Bt.w : Bt.y;
     if (!(cnt > 1.5))
     {
         outMbHalfCut = 2.5;
@@ -49,7 +50,7 @@ void main()
     const float znt = texelFetch(uMbNear, t, 0).r;
     const float ibt = 1.0 / Bt.x;
     const float bkt = mbBiasScale(Bt.x);
-    outMbHalfCut = mb.sizes.w == 2u
+    outMbHalfCut = mode == 2u
         ? mbCutoffFactored6(mbFactor6(At * ibt, Bt.yz * ibt, bkt), Bt.x, znt, mb.knobs.x)
         : mbCutoffFactored4(mbFactor4(At * ibt, bkt), Bt.x, znt, mb.knobs.x);
 }

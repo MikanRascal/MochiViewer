@@ -108,6 +108,14 @@ void main()
             if ((c.flags & 2u) != 0u && isAvFace && (c.flags & (2048u | 65536u | 0x00400000u)) == 0u
                 && !isAvGlass && !isGlowing && !isGlare && faceA >= (1.0 / 255.0))
                 c.aux |= VSI_AV_STOCHASTIC;
+            if ((c.flags & 2u) != 0u && (c.flags & (2048u | 65536u | 8u)) == 0u)
+            {
+                if (faceA < (1.0 / 255.0) && !isGlowing && !isGlare)
+                    c.aux |= VSI_BLEND_INVISIBLE;
+                else if ((mr.flags & 1u) == 0u && faceA >= 0.995 && mr.alpha_cutoff < 0.0
+                         && (c.flags & 0x00400000u) == 0u)
+                    c.aux |= VSI_BLEND_OPAQUE_ALWAYS;
+            }
         }
         else if (c.tint.a < 0.9899)
         {

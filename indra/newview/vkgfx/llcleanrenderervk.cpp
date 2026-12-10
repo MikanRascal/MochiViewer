@@ -52080,6 +52080,10 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             b.dslDraw0 = mDslDraw0; b.dslDraw1 = mDslDraw1;
             b.dslRt = (mRT && mDrawLayoutRt) ? mRT->consumerLayout() : VK_NULL_HANDLE;
             b.dslMb = (mAlphaMB && mAlphaMB->setLayout()) ? mAlphaMB->setLayout() : VK_NULL_HANDLE;
+            {
+                static LLCachedControl<U32> s_bs_mb(gSavedSettings, "RenderVKAlphaMBOIT", 1);
+                b.mbMode = (s_bs_mb == 2u) ? 2u : 1u;
+            }
             b.dslDefer = mDslDefer;   // (stage C: the deferred uber kernel over the module's twin of mDsetDefer)
             b.pushBytes = sizeof(VKDrawViewPush);
             b.spec = specLiveInfo(b.specKey);
@@ -52485,7 +52489,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             prm.knobs[0] = cut; prm.knobs[1] = over; prm.knobs[2] = full; prm.knobs[3] = band;
             prm.sizes[0] = mAlphaMB->momentW() | (mAlphaMB->momentH() << 16);
             prm.sizes[1] = rw | (rh << 16);
-            prm.sizes[2] = mAlphaMB->half() ? 1u : 0u;
+            prm.sizes[2] = mAlphaMB->half() ? (mAlphaMB->linFilterOk() ? 2u : 1u) : 0u;
             prm.sizes[3] = mAlphaMB->mode();
             prm.flags[0] = dbg; prm.flags[1] = cut > 0.f ? 1u : 0u; prm.flags[2] = 0u;
             prm.flags[3] = 1u;
@@ -53970,8 +53974,8 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             vkCmdBindIndexBuffer(cmd, mIbo.buffer, 0, VK_INDEX_TYPE_UINT16);
             bindDrawSets(cmd, dsets);
             pushMainView(cmd, mDrawLayout, drawPush);
-            const uint32_t padMbPre = visrWord | (mBlendGbufNow ? kPushBlendGbuf : 0u);
-            const uint32_t padMb = padMbPre | (post ? kPushBsPost : 0u);
+            uint32_t padMbPre = visrWord | (mBlendGbufNow ? kPushBlendGbuf : 0u);
+            uint32_t padMb = padMbPre | (post ? kPushBsPost : 0u);
             // (#1678: ONE pass with the split's D under MBOIT -- the volume costs the same at every depth; MBOIT runs
             //  only with it, mMbNow) the static list, then the rigged one (avatar alpha)
             mAlphaMB->bindSet(cmd);
@@ -53995,6 +53999,9 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     mAlphaMB->endShade(cmd, false);
                     mAlphaMB->resumeShadeOver(cmd, mAvDepth.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
                     vkCmdSetViewport(cmd, 0, 1, &vp); vkCmdSetScissor(cmd, 0, 1, &sc);
+                    constexpr uint32_t kPushMbExactDepth = 0x00800000u;
+                    padMbPre |= kPushMbExactDepth;
+                    padMb |= kPushMbExactDepth;
                 }
                 if (rigDoPre)
                     rigDrawBuf(mBlendSplit->blendMbRigPipe(), padMbPre | kPushBsRig, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);

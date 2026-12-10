@@ -481,6 +481,15 @@ void main()
         gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
         return;
     }
+#ifndef CLEAN_VS_PICK
+    if (ssr.ao_params2.z <= 0.5
+        && ((inst.aux & VSI_BLEND_INVISIBLE) != 0u
+            || ((g_draw_push.pad0 & 0x80000000u) != 0u && (inst.aux & VSI_BLEND_OPAQUE_ALWAYS) != 0u)))
+    {
+        gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+        return;
+    }
+#endif
     if (g_draw_push.f8 != 0u)
     {
         const bool single = (inst.flags & (256u | 8u)) == 0u;
@@ -766,10 +775,10 @@ void main()
     // Oriented-box test (#158), not the bounding sphere: a flat 1 km sim surround or a
     // terrain patch has a ~700 m sphere, so flying anywhere above the sim counted as
     // "inside" and those drew unfaded, sharp against the hazed scene.
-#ifndef CLEAN_VSPROBE_NO_ENCLOSE
+#if !defined(CLEAN_VSPROBE_NO_ENCLOSE) && !defined(CLEAN_VS_MB_WORLD)
     if ((inst.flags & (512u | 8u)) == 0u)
 #else
-    if (false)   // (#821 register probe)
+    if (false)   // (#821 register probe / MBOIT world VS never runs surfacePost distance fade)
 #endif
     {
         // Camera outside the box's bounding sphere (bound_r x the Frobenius norm of mat3(M)

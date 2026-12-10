@@ -19017,7 +19017,7 @@ newui:upload</string></map>
   <key>RenderVKVolumetricFogPointShadows</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan: point lights are occluded by geometry in the volumetric fog (a lamp under a bridge deck or a floor no longer lights the fog above it). Ray traced: point lights join the fog's weighted shadow pick (RenderVKVolumetricFogShadowRays, default 1 ray per lit cell, shared with ray-traced projectors) and the picked light traces one opaque shadow ray; the light's own prim and a small enclosing fixture (RenderVKReSTIRFixtureSize) never shadow it. Needs a ray-tracing frame (any ray-traced shadows / GI); without one, point lights light the fog unshadowed as before. 0 = off (unshadowed), 1 = on except attachment lights (facelights) and except on the low fog quality tier, 2 = on everywhere, attachment lights included. Live.</string>
+    <string>Vulkan: point lights are occluded by geometry in the volumetric fog (a lamp under a bridge deck or a floor no longer lights the fog above it). Ray traced: point lights join the fog's weighted shadow pick (RenderVKVolumetricFogShadowRays, default 1 ray per lit cell, shared with ray-traced projectors) and the picked light traces one opaque shadow ray; the light's own prim and a small enclosing fixture (RenderVKReSTIRFixtureSize) never shadow it. Needs a ray-tracing frame (any ray-traced shadows / GI); without one, point lights light the fog unshadowed as before. 0 = off (unshadowed), 1 = on for world point lights (attachment lights unshadowed), 2 = on everywhere, attachment lights included. Live.</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>

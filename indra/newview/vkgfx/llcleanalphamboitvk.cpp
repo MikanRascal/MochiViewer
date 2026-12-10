@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <vector>
 
 namespace
 {
@@ -149,7 +150,23 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         vkGetPhysicalDeviceFormatProperties(b.ctx->physicalDevice(), VK_FORMAT_R16_UNORM, &fp);
         const VkFormatFeatureFlags needF = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         mNearFnFormat = ((fp.optimalTilingFeatures & needF) == needF) ? VK_FORMAT_R16_UNORM : kNearFnFormat;
-        // 0-4 the targets, 5 the params (VS+FS), 6 the nearest layer, 7 precomputed Fn, 8 half-res cutoff, 9 active tile SSBO (VS)
+        auto canLin = [&](VkFormat fmt)
+        {
+            VkFormatProperties p{};
+            vkGetPhysicalDeviceFormatProperties(b.ctx->physicalDevice(), fmt, &p);
+            return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        };
+        mLinFilterOk = canLin(kMomAFormat) && canLin(kMomB1Format) && canLin(kMomB2Format);
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &mLinSampler));
+        sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+        VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &mNearSampler));
+        // 0/1 moments (COMBINED_IMAGE_SAMPLER linear), 2-4 shade sums (SAMPLED_IMAGE), 5 params (VS+FS),
+        // 6 nearest layer / 8 half-res cutoff (COMBINED_IMAGE_SAMPLER nearest for textureGather),
+        // 7 precomputed Fn (SAMPLED_IMAGE), 9 active tile SSBO (VS)
         VkDescriptorSetLayoutBinding sb[10]{};
         for (uint32_t i = 0; i < 10; ++i)
         {
@@ -163,6 +180,11 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
             {
                 sb[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 sb[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+            }
+            else if (i == 0u || i == 1u || i == 6u || i == 8u)
+            {
+                sb[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                sb[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             }
             else
             {
@@ -219,6 +241,28 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
 
     // ---- a new round: one job per pipeline ----
     const uint32_t bm = b.mode == 2u ? 2u : 1u;
+    // Append kSpecMbMode (constant_id = 24) so the compiler dead-strips the unused 6-moment cubic Hankel solver.
+    std::vector<VkSpecializationMapEntry> mbSpecEntries;
+    std::vector<uint8_t> mbSpecData;
+    VkSpecializationInfo mbSpecInfo{};
+    {
+        if (b.spec && b.spec->mapEntryCount)
+        {
+            mbSpecEntries.assign(b.spec->pMapEntries, b.spec->pMapEntries + b.spec->mapEntryCount);
+            const uint8_t* p = static_cast<const uint8_t*>(b.spec->pData);
+            mbSpecData.assign(p, p + b.spec->dataSize);
+        }
+        const uint32_t off = (uint32_t)mbSpecData.size();
+        mbSpecData.resize(off + sizeof(uint32_t));
+        std::memcpy(mbSpecData.data() + off, &bm, sizeof(uint32_t));
+        mbSpecEntries.push_back({24u, off, sizeof(uint32_t)});
+        mbSpecInfo.mapEntryCount = (uint32_t)mbSpecEntries.size();
+        mbSpecInfo.pMapEntries = mbSpecEntries.data();
+        mbSpecInfo.dataSize = mbSpecData.size();
+        mbSpecInfo.pData = mbSpecData.data();
+    }
+    const VkSpecializationMapEntry mbOnlyEntry{24u, 0u, sizeof(uint32_t)};
+    const VkSpecializationInfo mbOnlySpec{1u, &mbOnlyEntry, sizeof(uint32_t), &bm};
     auto job = [&](uint32_t i, const auto& fill)
     {
         mSince[i] = mbClock();
@@ -252,7 +296,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
                                 : mod(kWorldVertMbWorldSpv, kWorldVertMbWorldSpv_bytes, "VertMbWorld");
         VkShaderModule fs = mod(kWorldFragMbMomentsSpv, kWorldFragMbMomentsSpv_bytes, "FragMbMoments");
         GraphicsPipelineDesc d = rig ? b.rigDesc : b.statDesc[0];
-        d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = b.spec;
+        d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = &mbSpecInfo;
         d.views = 1; d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = false;
         d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL; d.reverseZ = true;
         d.cullMode = VK_CULL_MODE_NONE; d.blend = false; d.reactFormat = VK_FORMAT_UNDEFINED; d.reactWriteMask = 0;
@@ -296,7 +340,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         VkShaderModule vs = mod(kWorldMbTileVertSpv, kWorldMbTileVertSpv_bytes, "MbTileVert");
         VkShaderModule fs = mod(kWorldMbCutoffFragSpv, kWorldMbCutoffFragSpv_bytes, "MbCutoffFrag");
         GraphicsPipelineDesc d;
-        d.vert = vs; d.frag = fs; d.layout = mLayout;
+        d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = &mbOnlySpec;
         d.noColor = false; d.colorFormat = mNearFnFormat;
         d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = true;
         d.depthCompare = VK_COMPARE_OP_ALWAYS; d.cullMode = VK_CULL_MODE_NONE;
@@ -309,7 +353,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         VkShaderModule vs = mod(kWorldMbTileHalfVertSpv, kWorldMbTileHalfVertSpv_bytes, "MbTileHalfVert");
         VkShaderModule fs = mod(kWorldMbCutoffHalfFragSpv, kWorldMbCutoffHalfFragSpv_bytes, "MbCutoffHalfFrag");
         GraphicsPipelineDesc d;
-        d.vert = vs; d.frag = fs; d.layout = mLayout;
+        d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = &mbOnlySpec;
         d.noColor = false; d.colorFormat = kHalfCutFormat;
         d.depthFormat = VK_FORMAT_UNDEFINED; d.depthTest = false; d.depthWrite = false;
         d.cullMode = VK_CULL_MODE_NONE;
@@ -323,7 +367,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         VkShaderModule vs = mod(kWorldMbTileVertSpv, kWorldMbTileVertSpv_bytes, "MbTileVert");
         VkShaderModule fs = mod(kWorldMbResolveFragSpv, kWorldMbResolveFragSpv_bytes, "MbResolveFrag");
         GraphicsPipelineDesc d;
-        d.vert = vs; d.frag = fs; d.layout = mLayout;
+        d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = &mbOnlySpec;
         d.colorFormat = b.hdrFormat; d.glowFormat = b.glowFormat;
         d.reactFormat = b.reactFormat; d.reactWriteMask = VK_COLOR_COMPONENT_R_BIT;
         d.depthFormat = b.depthFormat; d.depthTest = false; d.depthWrite = false;
@@ -479,10 +523,17 @@ void LLCleanAlphaMBOITVK::writeSet()
             };
             for (uint32_t i = 0; i < 8u; ++i)
             {
-                ii[i] = {VK_NULL_HANDLE, views[i], rLayout};
                 // (binding 5 is the params block: nearImg -> 6, nearFn -> 7, halfCut -> 8)
-                wr[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[n].dstSet = s.dset; wr[n].dstBinding = i < 5u ? i : (i + 1u);
-                wr[n].descriptorCount = 1; wr[n].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[n].pImageInfo = &ii[i];
+                const uint32_t dstBind = i < 5u ? i : (i + 1u);
+                const bool isCombined = (dstBind == 0u || dstBind == 1u || dstBind == 6u || dstBind == 8u);
+                const VkSampler smp = (dstBind == 0u || dstBind == 1u)
+                    ? (mLinFilterOk ? mLinSampler : mNearSampler)
+                    : (isCombined ? mNearSampler : VK_NULL_HANDLE);
+                ii[i] = {smp, views[i], rLayout};
+                wr[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[n].dstSet = s.dset; wr[n].dstBinding = dstBind;
+                wr[n].descriptorCount = 1;
+                wr[n].descriptorType = isCombined ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                wr[n].pImageInfo = &ii[i];
                 ++n;
             }
         }
@@ -949,6 +1000,8 @@ void LLCleanAlphaMBOITVK::destroy(VkDevice dev)
     freeTargets();
     if (mParams.buffer && mCtx) { mCtx->destroyBuffer(mParams); mParams = GpuBuffer{}; }
     mScanPool.destroy();
+    if (mLinSampler) { vkDestroySampler(dev, mLinSampler, nullptr); mLinSampler = VK_NULL_HANDLE; }
+    if (mNearSampler) { vkDestroySampler(dev, mNearSampler, nullptr); mNearSampler = VK_NULL_HANDLE; }
     if (mScanDsl) vkdDestroySetLayout(dev, mScanDsl);
     mScanDsl = VK_NULL_HANDLE;
     mPool.destroy();

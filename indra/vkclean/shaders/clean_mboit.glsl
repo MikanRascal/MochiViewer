@@ -58,21 +58,28 @@
 // none; all SHADER_READ_ONLY_OPTIMAL, read with texelFetch), 7 the precomputed near fraction Fn = mbNearFraction(zn)
 // per render pixel (R16_UNORM / R32F, written by P_CUTOFF), 8 the half-res cutoff prepass, 5 the params (written in
 // the command stream: vkCmdUpdateBuffer, never by the host while a frame may read it), 9 the active-tile list SSBO.
-layout(set = MB_SET, binding = 0) uniform texture2D uMbMomA;
-layout(set = MB_SET, binding = 1) uniform texture2D uMbMomB;
+// Bindings 0, 1 (moments A/B) use linear-clamp sampler2D for hardware bilinear half-res reads;
+// bindings 6, 8 (near depth, half-res cutoff) use nearest-clamp sampler2D for hardware textureGather.
+// texelFetch() remains valid on all four in full-res mode.
+layout(set = MB_SET, binding = 0) uniform sampler2D uMbMomA;
+layout(set = MB_SET, binding = 1) uniform sampler2D uMbMomB;
 layout(set = MB_SET, binding = 2) uniform texture2D uMbSum;
 layout(set = MB_SET, binding = 3) uniform texture2D uMbGlow;
 layout(set = MB_SET, binding = 4) uniform texture2D uMbReveal;
-layout(set = MB_SET, binding = 6) uniform texture2D uMbNear;
+layout(set = MB_SET, binding = 6) uniform sampler2D uMbNear;
 layout(set = MB_SET, binding = 7) uniform texture2D uMbNearFn;
-layout(set = MB_SET, binding = 8) uniform texture2D uMbHalfCut;
+layout(set = MB_SET, binding = 8) uniform sampler2D uMbHalfCut;
 layout(std140, set = MB_SET, binding = 5) uniform MbParamsBlock
 {
     vec4  warp;    // x ln zmin, y 2 / (ln zmax - ln zmin), z zmin, w zmax (view depth, m)
     vec4  knobs;   // x cutoff epsilon (transmittance), y overestimation eta, z full-tier weight, w fade band
-    uvec4 sizes;   // x moment target w | h << 16, y render w | h << 16, z 1 = half-resolution moments, w moment mode
+    uvec4 sizes;   // x moment target w | h << 16, y render w | h << 16, z 0=full, 1=half manual, 2=half hw bilinear, w moment mode
     uvec4 flags;   // x debug bits (MBD_*), y 1 = the cutoff is on, z the projection is orthographic, w 1 = one shade pass (no tiers)
 } mb;
+// Optional pipeline specialization for MBOIT moment mode (0 = dynamic from mb.sizes.w, 1 = 4 moments, 2 = 6 moments):
+// lets the SPIR-V / GPU compiler dead-strip the unused 6-moment cubic Hankel solver on mode-1 pipelines.
+layout(constant_id = 24) const uint kSpecMbMode = 0u;
+uint mbActiveMode() { return kSpecMbMode != 0u ? kSpecMbMode : mb.sizes.w; }
 #endif
 
 // Debug bits (RenderVKMBOITDebug)

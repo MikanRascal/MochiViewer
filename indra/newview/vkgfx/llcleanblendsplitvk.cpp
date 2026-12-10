@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <vector>
 
 namespace
 {
@@ -156,7 +157,8 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
     const bool fmtChanged = mBuiltFormats[0] != b.hdrFormat || mBuiltFormats[1] != b.glowFormat
                          || mBuiltFormats[2] != b.reactFormat || mBuiltFormats[3] != b.depthFormat;
     const bool wantMb = b.dslMb != VK_NULL_HANDLE;
-    const bool sameSel = mWantRt == b.rt && mWantMb == wantMb;
+    const uint32_t wantMbMode = wantMb ? (b.mbMode == 2u ? 2u : 1u) : 0u;
+    const bool sameSel = mWantRt == b.rt && mWantMb == wantMb && mWantMbMode == wantMbMode;
     if (mBuiltKey == b.specKey && !fmtChanged && sameSel) return mReady;
     if (mReady && !fmtChanged && b.generic && sameSel) { mBuiltKey = b.specKey; return mReady; }
     if (fmtChanged && mReady) destroyPipelines(dev);
@@ -257,6 +259,30 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
     }
     if (setDirty) writeSets();
 
+    // Append kSpecMbMode (constant_id = 24) to b.spec for P_BLEND_MB / P_BLEND_MB_RIG so the compiler
+    // dead-strips the unused 6-moment cubic Hankel solver on mode-1 pipelines.
+    std::vector<VkSpecializationMapEntry> mbSpecEntries;
+    std::vector<uint8_t> mbSpecData;
+    VkSpecializationInfo mbSpecInfo{};
+    const VkSpecializationInfo* mbFragSpec = b.spec;
+    if (wantMb && wantMbMode != 0u)
+    {
+        if (b.spec && b.spec->mapEntryCount)
+        {
+            mbSpecEntries.assign(b.spec->pMapEntries, b.spec->pMapEntries + b.spec->mapEntryCount);
+            const uint8_t* p = static_cast<const uint8_t*>(b.spec->pData);
+            mbSpecData.assign(p, p + b.spec->dataSize);
+        }
+        const uint32_t off = (uint32_t)mbSpecData.size();
+        mbSpecData.resize(off + sizeof(uint32_t));
+        std::memcpy(mbSpecData.data() + off, &wantMbMode, sizeof(uint32_t));
+        mbSpecEntries.push_back({24u, off, sizeof(uint32_t)});
+        mbSpecInfo.mapEntryCount = (uint32_t)mbSpecEntries.size();
+        mbSpecInfo.pMapEntries = mbSpecEntries.data();
+        mbSpecInfo.dataSize = mbSpecData.size();
+        mbSpecInfo.pData = mbSpecData.data();
+        mbFragSpec = &mbSpecInfo;
+    }
     // ---- a new round: one job per pipeline ----
     const bool rt = b.rt && mLayoutRt;
     auto job = [&](uint32_t i, const auto& fill)
@@ -402,7 +428,7 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
                                         : mod(kWorldVertMbWorldSpv, kWorldVertMbWorldSpv_bytes, "VertMbWorld");
                 VkShaderModule fs = mod(kWorldFragBsBlendMbSpv, kWorldFragBsBlendMbSpv_bytes, "FragBsBlendMb");
                 GraphicsPipelineDesc d = base;
-                d.vert = vs; d.frag = fs; d.layout = mLayoutMb; d.fragSpec = b.spec;
+                d.vert = vs; d.frag = fs; d.layout = mLayoutMb; d.fragSpec = mbFragSpec;
                 d.views = 1; d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = false;
                 d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL; d.reverseZ = true;
                 d.relaxedDepthCompare = VK_COMPARE_OP_NEVER;
@@ -434,6 +460,7 @@ bool LLCleanBlendSplitVK::ensurePipelines(const Build& b)
     });
     mWantRt = b.rt;
     mWantMb = wantMb;
+    mWantMbMode = wantMbMode;
     mBuiltKey = b.specKey;
     mBuiltFormats[0] = b.hdrFormat; mBuiltFormats[1] = b.glowFormat;
     mBuiltFormats[2] = b.reactFormat; mBuiltFormats[3] = b.depthFormat;

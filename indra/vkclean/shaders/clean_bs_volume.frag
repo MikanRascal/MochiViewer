@@ -684,8 +684,25 @@ void main()
     }
     if (giOn)
     {
-        Eu = max(mix(Eu * occSky, EgU, wfU), Eu * floorA);
-        Ed = max(mix(Ed * occSky, EgD, wfD), Ed * floorA);
+        vec3 missU = Eu * occSky;
+        vec3 missD = Ed * (occSky * 0.25);
+        if (wantSkyRay)
+        {
+            if (occSky > 0.5)
+            {
+                vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * max(gi.prm.x, 0.0);
+                if (atmosClassic()) skyE = atmosLinearToSrgb(skyE);
+                missU = skyE;
+                missD = skyE * 0.2;
+            }
+            else
+            {
+                missU = vec3(0.0);
+                missD = vec3(0.0);
+            }
+        }
+        Eu = max(mix(missU, EgU, wfU), Eu * floorA);
+        Ed = max(mix(missD, EgD, wfD), Ed * floorA);
     }
 #else
     if ((bs.flags.y & BSF_LOCAL) != 0u)

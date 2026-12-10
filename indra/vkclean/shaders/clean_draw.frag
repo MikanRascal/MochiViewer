@@ -245,6 +245,18 @@ layout(constant_id = 22) const bool kHudLayerOpaque = false;
 // fetching the same texel again (materialGlow, the glow coverage). Same UV, same bias: identical.
 float g_base_texel_a = -1.0;
 vec3  g_emis_texel   = vec3(-1.0);
+#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
+float g_mb_T = 1.0;
+float g_mb_tier = 1.0;
+float g_mb_k = 1.0;
+vec4  g_mb_hc = vec4(3.0);
+bool  g_mb_hc_ok = false;
+float g_mb_vz = 0.0;
+float g_mb_z = 0.0;
+bool  g_mb_vz_ok = false;
+bool  g_mb_low_weight = false;
+void  bsMbPrepareT();
+#endif
 
 bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
 {
@@ -526,6 +538,16 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         }
     }
 #endif
+#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
+    // Compute MBOIT transmittance before secondary material fetches so buried back layers
+    // (< 2% visible contribution, non-glowing) skip normal, bump, ORM, and specular maps
+    // while keeping albedo, smooth normal, alpha, and revealage exact.
+    bsMbPrepareT();
+    g_mb_low_weight = (alpha * g_mb_T < 0.02) && (((m.flags >> 8u) & 0xFFu) == 0u);
+    const bool mbSkipMaps = g_mb_low_weight;
+#else
+    const bool mbSkipMaps = false;
+#endif
 
     // Back faces (world pipelines don't cull) light their visible side -- decided by
     // the TRIANGLE's winding (gl_FrontFacing), exactly as LL's shaders do. The old
@@ -564,7 +586,7 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         // t_emis, no per-map samples) ----
         vec3 N = Ng;
         if (tpbr) N = t_N;
-        else if ((m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))   // normal map
+        else if (!mbSkipMaps && (m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))   // normal map
         {
             vec3 tn = cleanNormalTex(texture(uTextures[nonuniformEXT(m.normal_handle.x)], mapUV(MAP_NORMAL), dataLodBias(v_flags)).xyz);
             N = applyNormalMap(vn, v_world_tangent, v_world_pos, v_uv, tn, gl_FrontFacing);
@@ -572,7 +594,7 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
         float rough = tpbr ? t_orm.g : m.roughness_factor;
         float metal = tpbr ? t_orm.b : m.metallic_factor;
         float ao    = tpbr ? t_orm.r : 1.0;
-        if (!tpbr && (m.flags & 4u) != 0u && !litDbg(LDBG_NO_MAPS))   // ORM: R = occlusion, G = roughness, B = metallic
+        if (!mbSkipMaps && !tpbr && (m.flags & 4u) != 0u && !litDbg(LDBG_NO_MAPS))   // ORM: R = occlusion, G = roughness, B = metallic
         {
             vec3 mr = texture(uTextures[nonuniformEXT(m.mr_handle.x)], mapUV(MAP_MR), dataLodBias(v_flags)).rgb;
             ao     = mr.r;
@@ -615,14 +637,14 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // Normal-map alpha scales glossiness (materialF getNormal: glossiness *= vNt.a).
     float nmap_a = 1.0;
     vec3 bump_tn;
-    if (!terrain && legacyBumpCode(m.flags) != 0u)
+    if (!mbSkipMaps && !terrain && legacyBumpCode(m.flags) != 0u)
     {
         // Legacy bump preset (#19; LL deferred bumpF): the preset's normal through the
         // same TBN. Glossiness stays the shininess (bumpF writes vertex_color.a).
         if (!litDbg(LDBG_NO_MAPS) && legacyBumpTN(m, v_uv, dataLodBias(v_flags), bump_tn))
             s.N = applyNormalMap(vn, v_world_tangent, v_world_pos, v_uv, bump_tn, gl_FrontFacing);
     }
-    else if (!terrain && (m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))
+    else if (!mbSkipMaps && !terrain && (m.flags & 2u) != 0u && !litDbg(LDBG_NO_MAPS))
     {
         vec4 nt = texture(uTextures[nonuniformEXT(m.normal_handle.x)], mapUV(MAP_NORMAL), dataLodBias(v_flags));
         nmap_a = nt.a;
@@ -633,7 +655,7 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // colour; no map -> (specular colour, 1). softenLightF linearizes spec.rgb.
     // env = env_intensity * spec.a; glossiness = specular exponent * normal-map alpha.
     vec4 spec_tex = vec4(1.0);
-    if (!terrain && (m.flags & 4u) != 0u && !litDbg(LDBG_NO_MAPS))
+    if (!mbSkipMaps && !terrain && (m.flags & 4u) != 0u && !litDbg(LDBG_NO_MAPS))
         spec_tex = texture(uTextures[nonuniformEXT(m.mr_handle.x)], mapUV(MAP_MR), dataLodBias(v_flags));
     s.gloss = m.spec_color_gloss.a * nmap_a;
     const vec3 spec_in = spec_tex.rgb * m.spec_color_gloss.rgb;
@@ -1100,12 +1122,8 @@ bool mbDepthKeep()
 #ifdef CLEAN_MB_MOMENTS
     if (mb.sizes.z != 0u)
     {
-        const ivec2 b = ivec2(gl_FragCoord.xy) * 2;
-        const ivec2 hi = res - 1;
-        zO = min(min(texelFetch(uBlendSceneDepth, ivec3(clamp(b, ivec2(0), hi), 0), 0).r,
-                     texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(1, 0), ivec2(0), hi), 0), 0).r),
-                 min(texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(0, 1), ivec2(0), hi), 0), 0).r,
-                     texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(1, 1), ivec2(0), hi), 0), 0).r));
+        const vec4 z4 = textureGather(uBlendSceneDepth, vec3((vec2(ivec2(gl_FragCoord.xy) * 2) + 1.0) / vec2(res), 0.0), 0);
+        zO = min(min(z4.x, z4.y), min(z4.z, z4.w));
     }
     else
 #endif
@@ -1132,20 +1150,51 @@ bool mbDepthKeep()
 // Half-resolution moment fetch with single-layer fast path via L1-cached R32F uMbHalfCut:
 // returns false when all 4 neighbor moment texels are empty (3.0) or single-layer (2.5),
 // skipping all 8 MomA/MomB fetches, uMbNearFn, log(), and the Hankel solve (T = 1.0).
+vec4 mbHalfCut4(ivec2 px)
+{
+    const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
+    if (mb.sizes.z >= 2u)
+        return textureGather(uMbHalfCut, (vec2(px) + 0.5) * 0.5 / vec2(ms), 0);
+    const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
+    const ivec2 b = ivec2(floor(u));
+    return vec4(texelFetch(uMbHalfCut, clamp(b, ivec2(0), ms - 1), 0).r,
+                texelFetch(uMbHalfCut, clamp(b + ivec2(1, 0), ivec2(0), ms - 1), 0).r,
+                texelFetch(uMbHalfCut, clamp(b + ivec2(0, 1), ivec2(0), ms - 1), 0).r,
+                texelFetch(uMbHalfCut, clamp(b + ivec2(1, 1), ivec2(0), ms - 1), 0).r);
+}
 bool mbMomentsHalfNeedSolve(ivec2 px, out vec4 A, out vec4 B)
 {
     const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
+    A = vec4(0.0); B = vec4(0.0);
+    if (mb.sizes.z >= 2u)
+    {
+        const vec2 uv = (vec2(px) + 0.5) * 0.5 / vec2(ms);
+#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
+        const vec4 hc = g_mb_hc_ok ? g_mb_hc : textureGather(uMbHalfCut, uv, 0);
+#else
+        const vec4 hc = textureGather(uMbHalfCut, uv, 0);
+#endif
+        if (min(min(hc.x, hc.y), min(hc.z, hc.w)) >= 2.25) return false;
+        A = textureLod(uMbMomA, uv, 0.0);
+        B = textureLod(uMbMomB, uv, 0.0);
+        return B.x > 1e-7;
+    }
     const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
     const ivec2 b = ivec2(floor(u));
     const ivec2 t0 = clamp(b, ivec2(0), ms - 1);
     const ivec2 t1 = clamp(b + ivec2(1, 0), ivec2(0), ms - 1);
     const ivec2 t2 = clamp(b + ivec2(0, 1), ivec2(0), ms - 1);
     const ivec2 t3 = clamp(b + ivec2(1, 1), ivec2(0), ms - 1);
+#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
+    const vec4 hc = g_mb_hc_ok ? g_mb_hc : vec4(texelFetch(uMbHalfCut, t0, 0).r, texelFetch(uMbHalfCut, t1, 0).r,
+                                                texelFetch(uMbHalfCut, t2, 0).r, texelFetch(uMbHalfCut, t3, 0).r);
+    const float c0 = hc.x, c1 = hc.y, c2 = hc.z, c3 = hc.w;
+#else
     const float c0 = texelFetch(uMbHalfCut, t0, 0).r;
     const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
     const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
     const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
-    A = vec4(0.0); B = vec4(0.0);
+#endif
     if (min(min(c0, c1), min(c2, c3)) >= 2.25) return false;
     const vec2 f = u - vec2(b);
     const float w0 = (1.0 - f.x) * (1.0 - f.y);
@@ -1317,13 +1366,13 @@ void mbMomentsMain()
     const float od = hasOd ? mbOpticalDepth(a) : 0.0;
     const float z2 = z * z;
     outColor = hasOd ? (od * vec4(z, z2, z2 * z, z2 * z2)) : vec4(0.0);
-    outGlow = mb.sizes.w == 2u
+    outGlow = mbActiveMode() == 2u
         ? (hasOd ? vec4(od, od * z2 * z2 * z, od * z2 * z2 * z2, 1.0) : vec4(0.0, 0.0, 0.0, 1.0))
         : vec4(od, 1.0, 0.0, 0.0);
     outReact = vec4(z);
 }
 #endif
-#ifdef CLEAN_MB_SHADE
+#if defined(CLEAN_MB_SHADE) && !defined(CLEAN_BLEND_SPLIT)
 float g_mb_T = 1.0;      // the fragment's reconstructed transmittance in front of it
 float g_mb_tier = 1.0;   // 1 full lighting, 0 cheap, between: the cross-fade
 float g_mb_k = 1.0;      // this tier pass's share of the fragment (full: tier, cheap: 1 - tier)
@@ -1543,11 +1592,80 @@ void bsFrontMain(Material m)
 // with the surface's own N.L and specular lobe, the environment as the SH radiance along R (a blurry L1 stand-in for
 // the probes / SSR / RT reflections: deep layers have no sharp reflections), emissive; then the cell's tail (main).
 // No ray query, light loop, probe walk, GI read or froxel walk here.
+#ifdef CLEAN_MB_SHADE
+bool bsMbRiggedCutoffKeep()
+{
+    if (mb.flags.y != 0u && (mb.flags.x & MBD_NOCUT) == 0u && mb.sizes.z != 0u)
+    {
+        const ivec2 px = ivec2(gl_FragCoord.xy);
+        g_mb_hc = mbHalfCut4(px);
+        g_mb_hc_ok = true;
+        const float zc = max(max(g_mb_hc.x, g_mb_hc.y), max(g_mb_hc.z, g_mb_hc.w));
+        if (zc <= 1.0)
+        {
+            g_mb_vz = dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
+            g_mb_z = mbWarpWith(g_mb_vz, mb.warp);
+            g_mb_vz_ok = true;
+            if (g_mb_z > zc) return false;
+        }
+    }
+    return true;
+}
+void bsMbPrepareT()
+{
+    // MBOIT transmittance in front of this fragment from the moments; one shade pass.
+    // Fn = mbNearFraction(zn) is hoisted per pixel in P_CUTOFF -> uMbNearFn.
+    // Single-layer fast path: count <= 1.5 -> T = 1.0, skip MomA/NearFn & Hankel solve.
+    const ivec2 px = ivec2(gl_FragCoord.xy);
+    const uint mode = mbActiveMode();
+    bool singleLayer = false;
+    vec4 A = vec4(0.0), B = vec4(0.0);
+    if (mb.sizes.z == 0u)
+    {
+        B = texelFetch(uMbMomB, px, 0);
+        const float cnt = (mode == 2u) ? B.w : B.y;
+        if (!(cnt > 1.5) || !(B.x > 1e-7)) singleLayer = true;
+        else A = texelFetch(uMbMomA, px, 0);
+    }
+    else
+    {
+        if (!mbMomentsHalfNeedSolve(px, A, B)) singleLayer = true;
+    }
+    if (singleLayer)
+        g_mb_T = 1.0;
+    else
+    {
+        const float Fn = texelFetch(uMbNearFn, px, 0).r;
+        if (!g_mb_vz_ok)
+        {
+            g_mb_vz = dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
+            g_mb_z = mbWarpWith(g_mb_vz, mb.warp);
+            g_mb_vz_ok = true;
+        }
+        g_mb_T = mbRelT(mode, A, B, Fn, g_mb_z, mb.knobs.y);
+    }
+    g_mb_tier = 1.0;
+    g_mb_k = 1.0;
+}
+#endif
 vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
 {
     if (s.model == SURF_FULLBRIGHT) return vec4(s.albedo * atmosHdrScale(), alpha);
     float vz;
+#ifdef CLEAN_MB_SHADE
+    vec3 tc;
+    if (g_mb_vz_ok)
+    {
+        vz = g_mb_vz;
+        const vec2 rs = vec2(float(bs.flags.w & 0xFFFFu), float(bs.flags.w >> 16u));
+        const vec2 uv = gl_FragCoord.xy / max(rs, vec2(1.0));
+        const float w = log(max(vz, bs.cam.w) / bs.cam.w) / max(bs.fwd.w, 1e-4);
+        tc = vec3(clamp(uv, vec2(0.0), vec2(1.0)), clamp(w, 0.0, 1.0));
+    }
+    else tc = bsGridCoord(P, vz);
+#else
     const vec3 tc = bsGridCoord(P, vz);
+#endif
     g_bs_tc = tc;
     g_bs_tc_ok = true;
     vec4 cr, cg, cb;
@@ -1606,45 +1724,22 @@ vec4 bsShade(Material m, SurfaceLit s, float alpha)
     // (no weatherSurface and no rez effect paint here: the wet / snow surface is ~60k SPIR-V words, the paint ~23k
     //  -- the deep layers stay dry and unpainted (the rez fade and the de-rez cut still apply); the front layer's
     //  surface took both in stage B)
-#ifdef CLEAN_MB_SHADE
-    // (MBOIT: this fragment's transmittance in front of it from the moments; one shade pass -- the volume costs
-    //  the same at every depth, so no tiers. Fn = mbNearFraction(zn) is hoisted per pixel in P_CUTOFF -> uMbNearFn.
-    //  Single-layer fast path in full-res: count <= 1.5 -> T = 1.0, skip uMbMomA / uMbNearFn fetch & Hankel solve.)
-    {
-        const ivec2 px = ivec2(gl_FragCoord.xy);
-        bool singleLayer = false;
-        vec4 A = vec4(0.0), B = vec4(0.0);
-        if (mb.sizes.z == 0u)
-        {
-            B = texelFetch(uMbMomB, px, 0);
-            const float cnt = (mb.sizes.w == 2u) ? B.w : B.y;
-            if (!(cnt > 1.5) || !(B.x > 1e-7)) singleLayer = true;
-            else A = texelFetch(uMbMomA, px, 0);
-        }
-        else
-        {
-            if (!mbMomentsHalfNeedSolve(px, A, B)) singleLayer = true;
-        }
-        if (singleLayer)
-            g_mb_T = 1.0;
-        else
-        {
-            const float Fn = texelFetch(uMbNearFn, px, 0).r;
-            const float z = mbWarpWith(dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), mb.warp);
-            g_mb_T = mbRelT(mb.sizes.w, A, B, Fn, z, mb.knobs.y);
-        }
-        g_mb_tier = 1.0;
-        g_mb_k = 1.0;
-    }
-#endif
     if (g_bs_front)
     {
+#ifdef CLEAN_MB_SHADE
+        // Front-layer short-circuit returned from decodeSurface before bsMbPrepareT().
+        bsMbPrepareT();
+#endif
         // (stage C, the deferred uber kernel: rgb the lit colour without the tail -- main applies the volume's, as for
         //  every other layer -- a the legacy glare coverage, which lifts the layer's own alpha as lightSurface would)
         const vec4 c = texelFetch(uBsLit, ivec2(gl_FragCoord.xy), 0);
         return vec4(c.rgb, max(alpha, c.a));
     }
+#ifdef CLEAN_MB_SHADE
+    if (!g_mb_low_weight) surfaceSpecAA(s);   // (the deep layers' sun lobe)
+#else
     surfaceSpecAA(s);   // (the deep layers' sun lobe)
+#endif
     return bsVolumeLight(s, v_world_pos, alpha);
 }
 // The cell's tail (clean_bs_common.glsl cells 4 / 5).
@@ -1707,12 +1802,13 @@ vec4 shade(Material m)
     // bound in the ray-query twin).
     {
         const ivec2 px = ivec2(gl_FragCoord.xy);
+        const uint mode = mbActiveMode();
         vec4 A = vec4(0.0), B = vec4(0.0);
         bool singleLayer = false;
         if (mb.sizes.z == 0u)
         {
             B = texelFetch(uMbMomB, px, 0);
-            const float cnt = (mb.sizes.w == 2u) ? B.w : B.y;
+            const float cnt = (mode == 2u) ? B.w : B.y;
             if (!(cnt > 1.5) || !(B.x > 1e-7)) singleLayer = true;
             else A = texelFetch(uMbMomA, px, 0);
         }
@@ -1726,7 +1822,7 @@ vec4 shade(Material m)
         {
             const float Fn = texelFetch(uMbNearFn, px, 0).r;
             const float z = mbWarpWith(dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), mb.warp);
-            g_mb_T = mbRelT(mb.sizes.w, A, B, Fn, z, mb.knobs.y);
+            g_mb_T = mbRelT(mode, A, B, Fn, z, mb.knobs.y);
         }
     }
     const float mbW = clamp(alpha * rezfxFadeOpacity(v_flags), 0.0, 1.0) * g_mb_T;
@@ -1755,8 +1851,20 @@ void main()
     if (!gl_FrontFacing && (v_flags & 256u) == 0u
         && ((v_flags & (REZFX_DYING | 1u)) != REZFX_DYING || rezfxSlotOf(v_flags) == 0u || v_rez_box.w < 0.5))
         discard;
-    // MBOIT: the same tolerance rule in both passes (mbDepthKeep), then pass 1 writes its moments.
+    // MBOIT: the same tolerance rule in both passes (mbDepthKeep), except rigged shade over
+    // mAvDepth (MB_EXACT_DEPTH_PUSH) already enforces exact depth in hardware early-Z and instead
+    // applies the conservative uMbHalfCut transmittance cutoff before decodeSurface().
+#ifdef CLEAN_MB_SHADE
+    if ((g_draw_push.pad0 & MB_EXACT_DEPTH_PUSH) == 0u)
+    {
+        if (!mbDepthKeep()) discard;
+    }
+#ifdef CLEAN_BLEND_SPLIT
+    else if (!bsMbRiggedCutoffKeep()) discard;
+#endif
+#else
     if (!mbDepthKeep()) discard;
+#endif
     const bool blendSaved = false;
 #ifdef CLEAN_MB_MOMENTS
     mbMomentsMain();
@@ -1960,7 +2068,6 @@ void main()
         outColor = vec4(kCls[g_akDbgCls] * atmosHdrScale(), 1.0);
     }
 #endif
-    vec3 glow_src = hud ? outColor.rgb : atmosLinearToSrgb(outColor.rgb);
     // Glow coverage: the fragment's alpha, EXCEPT legacy faces take it from the texture
     // (and material) alone, not the face transparency -- LL's legacy glow pass ignores
     // the TE alpha, so a 100%-transparent prim with glow is a visible halo (#26); with
@@ -1977,6 +2084,7 @@ void main()
     }
     float glow_amt = glow * (hud ? 1.0 : g_glow_black_k);
     if (g_rezGlow > glow_amt) { glow_amt = g_rezGlow; glow_a = 1.0; }   // <GMDX> rez effect glow
+    const vec3 glow_src = (glow_amt > 0.0) ? (hud ? outColor.rgb : atmosLinearToSrgb(outColor.rgb)) : vec3(0.0);
     outGlow = vec4(glow_src * glow_amt, glow_a);
     const float cov = clamp(outColor.a, 0.0, 1.0);
     outReact = vec4(cov, 0.0, noTemporalFace(v_flags) ? cov : 0.0, 0.0);

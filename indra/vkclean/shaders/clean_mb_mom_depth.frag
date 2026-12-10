@@ -17,12 +17,8 @@ void main()
     float zO;
     if (mb.sizes.z != 0u)
     {
-        const ivec2 b = px * 2;
-        const ivec2 hi = res - 1;
-        zO = min(min(texelFetch(uBlendSceneDepth, ivec3(clamp(b, ivec2(0), hi), 0), 0).r,
-                     texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(1, 0), ivec2(0), hi), 0), 0).r),
-                 min(texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(0, 1), ivec2(0), hi), 0), 0).r,
-                     texelFetch(uBlendSceneDepth, ivec3(clamp(b + ivec2(1, 1), ivec2(0), hi), 0), 0).r));
+        const vec4 z4 = textureGather(uBlendSceneDepth, vec3((vec2(px * 2) + 1.0) / vec2(res), 0.0), 0);
+        zO = min(min(z4.x, z4.y), min(z4.z, z4.w));
     }
     else
     {

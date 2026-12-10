@@ -135,6 +135,7 @@ public:
     uint64_t targetBytes() const;
     uint32_t mode() const { return mMode; }
     bool half() const { return mHalf; }
+    bool linFilterOk() const { return mLinFilterOk; }
     bool hasDualSlot() const { return mDualSlot; }
     void selectSlot(uint32_t slot) { mCurSlot = (slot == 1u && mDualSlot) ? 1u : 0u; }
     void freeTargets();
@@ -167,6 +168,8 @@ private:
     VkDescriptorSetLayout mScanDsl = VK_NULL_HANDLE;    // 0 uMbMomB (sampled), 1 active-tile SSBO/indirect
     VkDescPool            mScanPool;
     VkPipelineLayout      mScanLayout = VK_NULL_HANDLE;
+    VkSampler             mLinSampler = VK_NULL_HANDLE;
+    VkSampler             mNearSampler = VK_NULL_HANDLE;
     GpuBuffer             mParams;
 
     VkPipeline mLive[P_COUNT] = {};
@@ -194,6 +197,7 @@ private:
     VkImageLayout colorLayout() const { return mUseGeneral ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; }
     VkImageLayout readLayout() const  { return mUseGeneral ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
     bool       mHalf = false;
+    bool       mLinFilterOk = false;
     bool       mUseGeneral = false; // NVIDIA: stay in GENERAL to avoid per-chain ROP fast-clear reset / 4K decompress
     bool       mShadeFresh = true;  // newly allocated mShade targets need initial layout transition
     double     mRetryAt = 0.0;
