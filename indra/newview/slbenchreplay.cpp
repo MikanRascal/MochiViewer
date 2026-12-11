@@ -330,18 +330,23 @@ bool SLBenchReplay::load(const std::string& dir, std::string& err)
 // matrices, every rigged row's skin) so injection and the per-frame pose never meet bad data.
 bool SLBenchReplay::loadSkins(bool has_skins_file, bool has_poses_file, std::string& err)
 {
-    U32 rigged_rows = 0;
+    U32 rigged_rows = 0, worn_rows = 0;
     for (const InstanceRec& r : mData.instances)
-        if ((r.inst.flags & kFlagRigged) && !(r.inst.flags & kFlagTerrain)) ++rigged_rows;
+    {
+        if (r.inst.flags & kFlagTerrain) continue;
+        if (r.inst.flags & kFlagRigged) ++rigged_rows;
+        else if ((r.inst.flags & kFlagWorn) && !(r.inst.flags & kFlagHud)) ++worn_rows;
+    }
     mRiggedRows = rigged_rows;
 
     const bool has_skins = mVersion >= 2 && has_skins_file;
     const bool has_poses = mVersion >= 2 && has_poses_file;
     if (!has_skins && !has_poses)
     {
-        if (rigged_rows)
+        if (rigged_rows || worn_rows)
         {
-            err = "instances.bin: " + std::to_string(rigged_rows) + " rigged rows but the capture has no skins.bin / poses.bin";
+            err = "instances.bin: " + std::to_string(rigged_rows + worn_rows)
+                  + " rigged/worn rows but the capture has no skins.bin / poses.bin";
             return false;
         }
         return true;
@@ -389,6 +394,19 @@ bool SLBenchReplay::loadSkins(bool has_skins_file, bool has_poses_file, std::str
                 return false;
             }
             mj = std::max(mj, (U32)k.joint_nums[j]);
+        }
+    }
+    // Worn rigid rows: each names an armature slot (< kMaxArmatures).
+    for (const InstanceRec& r : mData.instances)
+    {
+        if ((r.inst.flags & (kFlagTerrain | kFlagRigged | kFlagHud)) == 0u && (r.inst.flags & kFlagWorn))
+        {
+            if (r.inst.skin_id >= kMaxArmatures)
+            {
+                err = "instances.bin: worn row " + std::to_string(r.row) + " armature out of range";
+                return false;
+            }
+            max_joint.emplace(r.inst.skin_id, 0u);
         }
     }
     for (const auto& kv : max_joint) mArmatureIds.push_back(kv.first);
@@ -744,6 +762,16 @@ bool SLBenchReplay::injectStep(std::string& err)
             }
             in.skin_id = k->second;
             ++mRiggedInjected;
+        }
+        else if ((in.flags & kFlagWorn) && !(in.flags & kFlagHud))
+        {
+            auto a = mArmatureSlot.find(in.skin_id);
+            if (a == mArmatureSlot.end())
+            {
+                err = "worn row " + std::to_string(r.row) + ": armature " + std::to_string(in.skin_id) + " was not registered";
+                return false;
+            }
+            in.skin_id = a->second;
         }
         store.upsert(benchKey(KEY_ROW, r.row), 0, in, r.active != 0);
         ++mRowsLoaded;

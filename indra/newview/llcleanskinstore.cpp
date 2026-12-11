@@ -390,6 +390,33 @@ void LLCleanSkinStore::replaySetPose(U32 slot, U32 first, U32 joint_count, const
                 (size_t)joint_count * JOINT_WORLD_FLOATS * sizeof(F32));
 }
 
+bool LLCleanSkinStore::copySkinForCapture(U32 skin_id, U32& armature, U32& joint_count,
+                                          S32 joint_nums[MAX_JOINTS], F32 inv_bind[MAX_JOINTS * 16],
+                                          F32 bind_shape[16]) const
+{
+    if (!joint_nums || !inv_bind || !bind_shape) return false;
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (skin_id >= mLiveCount || skin_id >= mSkinMetaCPU.size()) return false;
+    const SkinMeta& sm = mSkinMetaCPU[skin_id];
+    if (sm.joint_count == 0 || sm.joint_count > MAX_JOINTS || sm.avatar_idx >= mAvatarJointsCPU.size())
+        return false;
+    armature = sm.avatar_idx;
+    joint_count = sm.joint_count;
+    std::memcpy(joint_nums, sm.joint_nums, sizeof(sm.joint_nums));
+    std::memcpy(inv_bind, sm.inv_bind, sizeof(sm.inv_bind));
+    std::memcpy(bind_shape, sm.bind_shape, sizeof(sm.bind_shape));
+    return true;
+}
+
+bool LLCleanSkinStore::copyArmatureJointsForCapture(U32 slot, F32 out_world12[MAX_AVATAR_JOINTS * JOINT_WORLD_FLOATS]) const
+{
+    if (!out_world12) return false;
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (slot >= mAvatarJointsCPU.size()) return false;
+    std::memcpy(out_world12, mAvatarJointsCPU[slot].world, sizeof(AvatarJoints::world));
+    return true;
+}
+
 // Pseudo mesh id of an avatar's system-body skin entry (no asset has it).
 static const LLUUID& sysBodyKey()
 {

@@ -239,6 +239,10 @@ public:
     U32  replayArmature();
     U32  replaySkin(U32 slot, U32 joint_count, const S32* joint_nums, const F32* inv_bind, const F32* bind_shape);
     void replaySetPose(U32 slot, U32 first, U32 joint_count, const F32* world12);
+    // Read-only snapshots for bench capture (slbenchcapture.cpp, format version 2).
+    bool copySkinForCapture(U32 skin_id, U32& armature, U32& joint_count,
+                            S32 joint_nums[MAX_JOINTS], F32 inv_bind[MAX_JOINTS * 16], F32 bind_shape[16]) const;
+    bool copyArmatureJointsForCapture(U32 slot, F32 out_world12[MAX_AVATAR_JOINTS * JOINT_WORLD_FLOATS]) const;
 
     // HOLDER REFERENCES: LLCleanInstanceStore rows (rigged, flag bit0) hold one reference
     // on their skin id. A MESH skin entry no row references and nobody re-asked for

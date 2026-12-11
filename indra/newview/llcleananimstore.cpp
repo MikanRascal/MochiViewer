@@ -66,6 +66,7 @@
 #include "fsposeranimator.h"
 #include "llviewercontrol.h"
 #include "llviewerobjectlist.h"
+#include "slbench.h"
 #include "llvkhitch.h"
 #include "llvoavatar.h"
 
@@ -250,6 +251,7 @@ LLCleanAnimStore::~LLCleanAnimStore()
 
 bool LLCleanAnimStore::enabled()
 {
+    if (SLBench::captureActive()) return false;
     static LLCachedControl<bool> s_on(gSavedSettings, "RenderVKGpuAnim", true);
     return s_on;
 }

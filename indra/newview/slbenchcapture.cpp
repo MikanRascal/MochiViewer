@@ -19,6 +19,7 @@
 
 #include "hbxxh.h"
 #include "llagent.h"
+#include "llcleanskinstore.h"
 #include "llenvironment.h"
 #include "llimagepng.h"
 #include "llsdserialize.h"
@@ -37,6 +38,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <new>
 
 using namespace SLBenchScene;
@@ -100,13 +102,13 @@ namespace
         }
     };
 
-    bool writeBin(const std::string& dir, const char* name, U32 kind, U64 count, const void* payload, size_t bytes,
-                  boost::json::object& files)
+    bool writeBin(const std::string& dir, const char* name, U32 version, U32 kind, U64 count, const void* payload,
+                  size_t bytes, boost::json::object& files)
     {
         Sink s(dir + "/" + name);
         FileHeader h;
         std::memcpy(h.magic, kMagic, sizeof(h.magic));
-        h.version = kFormatVersion;
+        h.version = version;
         h.kind = kind;
         h.count = count;
         s.put(&h, sizeof(h));
@@ -119,6 +121,28 @@ namespace
         fo["xxh64"] = digest;
         files[name] = std::move(fo);
         return true;
+    }
+
+    bool allFiniteF32(const F32* v, size_t n)
+    {
+        for (size_t i = 0; i < n; ++i)
+            if (!std::isfinite(v[i])) return false;
+        return true;
+    }
+
+    void sanitizeJoints12(F32* world12, U32 joint_count)
+    {
+        static const F32 kIdent12[12] = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f
+        };
+        for (U32 j = 0; j < joint_count; ++j)
+        {
+            F32* dst = world12 + (size_t)j * LLCleanSkinStore::JOINT_WORLD_FLOATS;
+            if (!allFiniteF32(dst, LLCleanSkinStore::JOINT_WORLD_FLOATS))
+                std::memcpy(dst, kIdent12, sizeof(kIdent12));
+        }
     }
 
     bool writeText(const std::string& path, const std::string& text)
@@ -229,6 +253,7 @@ bool SLBenchCapture::start(const std::string& dir, F32 seconds, U64 budget_bytes
     mError.clear();
     mMessage.clear();
     mTruncated = false;
+    mWarmupFrame = true;
     mLastSample = -1;
     mData = std::make_unique<Data>();
     mCamera.clear();
@@ -238,10 +263,15 @@ bool SLBenchCapture::start(const std::string& dir, F32 seconds, U64 budget_bytes
     mMoved.clear();
     mPendingSlots.clear();
     mSlotsDone.clear();
+    mSlotHasWeights.clear();
+    mSkinRemap.clear();
+    mArmatureRemap.clear();
+    mArmatureLiveSlot.clear();
+    mLastPose.clear();
     mTexIds.clear();
     dropTextureWaits();
     sActiveCapture = this;
-    mSkipRigged = mSkipHud = mSkipWorn = mSlotsMissing = mTexMissing = mLightsMax = 0;
+    mSkipRigged = mSkipHud = mSkipWorn = mRiggedCount = mWornCount = mSlotsMissing = mTexMissing = mLightsMax = 0;
     mWriteResult = 0;
     mPhase = SNAPSHOT;
     LL_INFOS("Bench") << "capture: starting, " << mSeconds << " s into " << mDir << " (budget "
@@ -283,7 +313,7 @@ U64 SLBenchCapture::heldBytes() const
     U64 n = d.instances.size() * sizeof(InstanceRec) + d.groups.size() * sizeof(GroupRec) + d.slots.size()
           + d.materials.size() * sizeof(MaterialRec) + d.terrain.size() * sizeof(TerrainRec)
           + d.probes.size() * sizeof(LLVKProbe) + d.regions.size() * sizeof(LLVKProbeRegion)
-          + d.lights.size() + d.movers.size();
+          + d.lights.size() + d.movers.size() + d.skins.size() * sizeof(SkinRec) + d.poses.size();
     for (const Texture& t : d.textures)
         if (t.raw.notNull()) n += (U64)t.raw->getDataSize();
     return n;
@@ -321,9 +351,63 @@ bool SLBenchCapture::captureSlot(U32 slot)
     appendPod(out, r);
     appendBytes(out, range, (size_t)(nv + LLCleanMeshAsset::QV_HEADER) * sizeof(LLCleanMeshAsset::QVertex));
     appendBytes(out, idx, (size_t)ni * sizeof(U16));
-    if (has_w) appendBytes(out, wts, (size_t)nv * sizeof(LLCleanMeshAsset::MirrorWeight));
+    if (has_w)
+    {
+        appendBytes(out, wts, (size_t)nv * sizeof(LLCleanMeshAsset::MirrorWeight));
+        mSlotHasWeights.insert(slot);
+    }
     ++mData->slot_count;
     return true;
+}
+
+U32 SLBenchCapture::mapArmature(U32 live_slot)
+{
+    auto it = mArmatureRemap.find(live_slot);
+    if (it != mArmatureRemap.end()) return it->second;
+    if (mArmatureLiveSlot.size() >= kMaxArmatures) return kSentinel;
+    F32 probe[kMaxArmatureJoints * LLCleanSkinStore::JOINT_WORLD_FLOATS];
+    if (!LLCleanSkinStore::instance().copyArmatureJointsForCapture(live_slot, probe)) return kSentinel;
+    const U32 compact = (U32)mArmatureLiveSlot.size();
+    mArmatureRemap[live_slot] = compact;
+    mArmatureLiveSlot.push_back(live_slot);
+    mLastPose.emplace_back();
+    return compact;
+}
+
+void SLBenchCapture::recordPoses(U32 sample, bool force_all)
+{
+    if (mArmatureLiveSlot.empty() || !mData) return;
+    constexpr size_t kPoseFloats = (size_t)kMaxArmatureJoints * LLCleanSkinStore::JOINT_WORLD_FLOATS;
+    LLCleanSkinStore& skins = LLCleanSkinStore::instance();
+    std::vector<U32> changed;
+    std::vector<std::vector<F32>> cur(mArmatureLiveSlot.size());
+    for (U32 a = 0; a < (U32)mArmatureLiveSlot.size(); ++a)
+    {
+        cur[a].resize(kPoseFloats);
+        if (!skins.copyArmatureJointsForCapture(mArmatureLiveSlot[a], cur[a].data()))
+        {
+            if (mLastPose[a].size() == kPoseFloats)
+                cur[a] = mLastPose[a];
+            else
+                std::fill(cur[a].begin(), cur[a].end(), std::numeric_limits<F32>::quiet_NaN());
+        }
+        sanitizeJoints12(cur[a].data(), kMaxArmatureJoints);
+        if (force_all || mLastPose[a].size() != kPoseFloats
+            || std::memcmp(cur[a].data(), mLastPose[a].data(), kPoseFloats * sizeof(F32)) != 0)
+        {
+            changed.push_back(a);
+            mLastPose[a] = cur[a];
+        }
+    }
+    SampleHdr h{ sample, (U32)changed.size() };
+    appendPod(mData->poses, h);
+    for (U32 a : changed)
+    {
+        PoseHdr ph{ a, kMaxArmatureJoints, 0u, 0u };
+        appendPod(mData->poses, ph);
+        appendBytes(mData->poses, mLastPose[a].data(), kPoseFloats * sizeof(F32));
+    }
+    ++mData->pose_samples;
 }
 
 bool SLBenchCapture::snapshot(const LLVKWorldFrame& wf)
@@ -343,15 +427,69 @@ bool SLBenchCapture::snapshot(const LLVKWorldFrame& wf)
     mStartTime = wf.time;
     Data& data = *mData;
 
+    LLCleanSkinStore& skins = LLCleanSkinStore::instance();
     std::set<U32> groups, mats, trecs;
     for (U32 id = 0; id < n; ++id)
     {
         LLCleanInstanceStore::Instance in;
         std::memcpy(&in, bytes + (size_t)id * sizeof(in), sizeof(in));
         if (in.lod_group_id == kSentinel) continue;
-        if (in.flags & kFlagRigged) { ++mSkipRigged; continue; }
         if (in.flags & kFlagHud) { ++mSkipHud; continue; }
-        if (in.flags & kFlagWorn) { ++mSkipWorn; continue; }
+
+        const bool is_terrain = (in.flags & kFlagTerrain) != 0u;
+        const bool is_rigged = !is_terrain && ((in.flags & kFlagRigged) != 0u);
+        const bool is_worn_rigid = !is_terrain && !is_rigged && ((in.flags & kFlagWorn) != 0u);
+
+        if (is_rigged)
+        {
+            auto it = mSkinRemap.find(in.skin_id);
+            U32 compact_skin = kSentinel;
+            if (it != mSkinRemap.end())
+            {
+                compact_skin = it->second;
+            }
+            else if (data.skins.size() < kMaxSkins)
+            {
+                U32 live_arm = 0, jc = 0;
+                SkinRec sr{};
+                if (skins.copySkinForCapture(in.skin_id, live_arm, jc, sr.joint_nums, sr.inv_bind, sr.bind_shape)
+                    && jc > 0 && jc <= kMaxSkinJoints
+                    && allFiniteF32(sr.bind_shape, 16) && sr.bind_shape[15] == 1.f
+                    && allFiniteF32(sr.inv_bind, (size_t)jc * 16))
+                {
+                    bool joints_ok = true;
+                    for (U32 j = 0; j < jc; ++j)
+                        if (sr.joint_nums[j] < 0 || sr.joint_nums[j] >= (S32)kMaxArmatureJoints) { joints_ok = false; break; }
+                    const U32 compact_arm = joints_ok ? mapArmature(live_arm) : kSentinel;
+                    if (compact_arm != kSentinel)
+                    {
+                        compact_skin = (U32)data.skins.size();
+                        sr.skin = compact_skin;
+                        sr.armature = compact_arm;
+                        sr.joint_count = jc;
+                        sr.pad = 0;
+                        if (jc < kMaxSkinJoints)
+                        {
+                            std::memset(sr.joint_nums + jc, 0, (kMaxSkinJoints - jc) * sizeof(S32));
+                            std::memset(sr.inv_bind + (size_t)jc * 16, 0, (size_t)(kMaxSkinJoints - jc) * 16 * sizeof(F32));
+                        }
+                        data.skins.push_back(sr);
+                        mSkinRemap[in.skin_id] = compact_skin;
+                    }
+                }
+            }
+            if (compact_skin == kSentinel) { ++mSkipRigged; continue; }
+            in.skin_id = compact_skin;
+            ++mRiggedCount;
+        }
+        else if (is_worn_rigid)
+        {
+            const U32 compact_arm = mapArmature(in.skin_id);
+            if (compact_arm == kSentinel) { ++mSkipWorn; continue; }
+            in.skin_id = compact_arm;
+            ++mWornCount;
+        }
+
         LLCleanInstanceStore::translateRow(in, to_agent);   // store frame -> agent frame (#568)
         in.flags &= ~LLCleanInstanceStore::REZFX_FLAGS;     // effect-manager slots mean nothing on replay
         if (in.spin_axis[0] != 0.f || in.spin_axis[1] != 0.f || in.spin_axis[2] != 0.f)
@@ -361,11 +499,14 @@ bool SLBenchCapture::snapshot(const LLVKWorldFrame& wf)
         rec.active = 0;
         rec.inst = in;
         data.instances.push_back(rec);
-        mRowGen[id] = gens ? gens[id] : 0u;
-        mLast[id] = moverFrom(id, in, MOVER_POSE);
+        if (!is_rigged)
+        {
+            mRowGen[id] = gens ? gens[id] : 0u;
+            mLast[id] = moverFrom(id, in, MOVER_POSE);
+        }
         groups.insert(in.lod_group_id);
         mats.insert(in.material_id);
-        if (in.flags & kFlagTerrain) trecs.insert(in.skin_id);
+        if (is_terrain) trecs.insert(in.skin_id);
     }
     if (data.instances.empty())
     {
@@ -450,8 +591,13 @@ bool SLBenchCapture::snapshot(const LLVKWorldFrame& wf)
     for (const auto& t : wf.cloud_noise) noteTexture(t);
     for (const auto& t : wf.sky_tex) noteTexture(t);
 
-    LL_INFOS("Bench") << "capture: snapshot " << data.instances.size() << " rows (" << mSkipRigged << " rigged, "
-                      << mSkipHud << " HUD, " << mSkipWorn << " worn skipped), " << data.groups.size() << " LOD groups, "
+    // Initial pose sample (sample 0 must list every captured armature).
+    recordPoses(0u, true);
+
+    LL_INFOS("Bench") << "capture: snapshot " << data.instances.size() << " rows (" << mRiggedCount << " rigged, "
+                      << mWornCount << " worn rigid; " << mSkipRigged << " rigged, " << mSkipHud << " HUD, "
+                      << mSkipWorn << " worn skipped), " << data.skins.size() << " skins, "
+                      << mArmatureLiveSlot.size() << " armatures, " << data.groups.size() << " LOD groups, "
                       << data.slot_count << " slots (" << mPendingSlots.size() << " mirrors requested), "
                       << data.materials.size() << " materials, " << data.terrain.size() << " terrain records, "
                       << mTexIds.size() << " textures so far" << LL_ENDL;
@@ -525,6 +671,9 @@ void SLBenchCapture::record(const LLVKWorldFrame& wf)
         if (!changed.empty()) appendBytes(data.movers, changed.data(), changed.size() * sizeof(MoverRec));
         ++data.mover_samples;
     }
+
+    // Armature pose deltas (sample 0 was captured at snapshot).
+    if (sample > 0) recordPoses((U32)sample, false);
 
     // Camera, as a path key.
     {
@@ -613,12 +762,47 @@ void SLBenchCapture::finishTextures()
         data.textures.push_back(std::move(t));
     }
     dropTextureWaits();
+    // Filter out any rigged row whose LOD group ended up without complete weighted slots
+    // (SLBenchReplay refuses captures containing a rigged row without weights).
+    if (mRiggedCount > 0)
+    {
+        std::set<U32> weighted_groups;
+        for (const GroupRec& g : data.groups)
+        {
+            bool any_slot = false, all_weighted = true;
+            for (S32 l = 0; l < LLCleanMeshAsset::NUM_LOD; ++l)
+            {
+                const U32 s = g.slot[l];
+                if (s == LLCleanMeshAsset::LOD_SENTINEL || !mSlotsDone.count(s)) continue;
+                any_slot = true;
+                if (!mSlotHasWeights.count(s)) all_weighted = false;
+            }
+            if (any_slot && all_weighted) weighted_groups.insert(g.gid);
+        }
+        std::vector<InstanceRec> kept;
+        kept.reserve(data.instances.size());
+        mRiggedCount = 0;
+        for (const InstanceRec& r : data.instances)
+        {
+            const bool is_rigged = !(r.inst.flags & kFlagTerrain) && (r.inst.flags & kFlagRigged);
+            if (is_rigged && !weighted_groups.count(r.inst.lod_group_id))
+            {
+                ++mSkipRigged;
+                continue;
+            }
+            if (is_rigged) ++mRiggedCount;
+            kept.push_back(r);
+        }
+        data.instances.swap(kept);
+    }
     for (InstanceRec& r : data.instances) r.active = mMoved.count(r.row) ? 1u : 0u;
+
+    const U32 fmt_ver = (!data.skins.empty() || !data.poses.empty()) ? 2u : kFormatVersion;
 
     // Manifest head (the writer adds "files").
     boost::json::object m;
     m["format"] = "slipstream-bench-capture";
-    m["version"] = kFormatVersion;
+    m["version"] = fmt_ver;
     m["created"] = stamp();
     m["viewer"] = LLVersionInfo::instance().getChannelAndVersion();
     if (LLViewerRegion* region = gAgent.getRegion()) m["region"] = region->getName();
@@ -627,9 +811,14 @@ void SLBenchCapture::finishTextures()
     m["truncated"] = mTruncated;
     boost::json::object c;
     c["instances"] = data.instances.size();
+    c["rigged_rows"] = mRiggedCount;
+    c["worn_rows"] = mWornCount;
     c["skipped_rigged"] = mSkipRigged;
     c["skipped_hud"] = mSkipHud;
     c["skipped_worn"] = mSkipWorn;
+    c["skins"] = data.skins.size();
+    c["armatures"] = mArmatureLiveSlot.size();
+    c["pose_samples"] = data.pose_samples;
     c["groups"] = data.groups.size();
     c["slots"] = data.slot_count;
     c["slots_missing"] = (U32)mPendingSlots.size();
@@ -643,8 +832,7 @@ void SLBenchCapture::finishTextures()
     c["textures"] = data.textures.size();
     c["textures_missing"] = mTexMissing;
     m["counts"] = std::move(c);
-    m["missing"] = { "avatars (rigged rows, skins, joint and pose tracks)", "HUD and worn rigid attachments",
-                     "particles", "objects that appear after the capture starts",
+    m["missing"] = { "HUD attachments", "particles", "objects that appear after the capture starts",
                      "environment changes during the capture (the first frame's sky and water are kept)",
                      "light-takeover face links" };
     boost::json::array tex;
@@ -661,12 +849,13 @@ void SLBenchCapture::finishTextures()
     m["textures"] = std::move(tex);
     data.camera_json = mCamera.serialize();
 
-    LL_INFOS("Bench") << "capture: writing " << (heldBytes() >> 20) << " MB (" << data.textures.size()
-                      << " textures, " << mTexMissing << " missing)" << LL_ENDL;
+    LL_INFOS("Bench") << "capture: writing v" << fmt_ver << " " << (heldBytes() >> 20) << " MB ("
+                      << data.textures.size() << " textures, " << mTexMissing << " missing, "
+                      << data.skins.size() << " skins, " << data.pose_samples << " pose samples)" << LL_ENDL;
     mPhase = WRITING;
     mWriteResult = 0;
-    mWriter = std::thread(&SLBenchCapture::writeAll, mData.release(), mDir, boost::json::serialize(m), &mWriteResult,
-                          &mWriteMessage);
+    mWriter = std::thread(&SLBenchCapture::writeAll, mData.release(), mDir, fmt_ver, boost::json::serialize(m),
+                          &mWriteResult, &mWriteMessage);
 }
 
 void SLBenchCapture::worldFrame(const LLVKWorldFrame& wf)
@@ -676,6 +865,9 @@ void SLBenchCapture::worldFrame(const LLVKWorldFrame& wf)
     {
         if (mPhase == SNAPSHOT)
         {
+            // Wait one frame after start() so LLCleanAnimStore::enabled()==false runs a full
+            // CPU pose evaluation pass into LLCleanSkinStore::mAvatarJointsCPU before snapshot().
+            if (mWarmupFrame) { mWarmupFrame = false; return; }
             if (snapshot(wf)) mPhase = RECORD;
             return;
         }
@@ -729,8 +921,8 @@ void SLBenchCapture::tick()
     }
 }
 
-void SLBenchCapture::writeAll(Data* data_ptr, std::string dir, std::string manifest_head, std::atomic<int>* result,
-                              std::string* message)
+void SLBenchCapture::writeAll(Data* data_ptr, std::string dir, U32 format_version, std::string manifest_head,
+                              std::atomic<int>* result, std::string* message)
 {
     std::unique_ptr<Data> data(data_ptr);
     boost::json::object files;
@@ -743,16 +935,20 @@ void SLBenchCapture::writeAll(Data* data_ptr, std::string dir, std::string manif
     if (!d.probes.empty()) appendBytes(env, d.probes.data(), d.probes.size() * sizeof(LLVKProbe));
     if (!d.regions.empty()) appendBytes(env, d.regions.data(), d.regions.size() * sizeof(LLVKProbeRegion));
 
-    if (!writeBin(dir, "instances.bin", KIND_INSTANCES, d.instances.size(), d.instances.data(),
+    if (!writeBin(dir, "instances.bin", format_version, KIND_INSTANCES, d.instances.size(), d.instances.data(),
                   d.instances.size() * sizeof(InstanceRec), files)
-        || !writeBin(dir, "groups.bin", KIND_GROUPS, d.groups.size(), d.groups.data(), d.groups.size() * sizeof(GroupRec), files)
-        || !writeBin(dir, "slots.bin", KIND_SLOTS, d.slot_count, d.slots.data(), d.slots.size(), files)
-        || !writeBin(dir, "materials.bin", KIND_MATERIALS, d.materials.size(), d.materials.data(),
+        || !writeBin(dir, "groups.bin", format_version, KIND_GROUPS, d.groups.size(), d.groups.data(), d.groups.size() * sizeof(GroupRec), files)
+        || !writeBin(dir, "slots.bin", format_version, KIND_SLOTS, d.slot_count, d.slots.data(), d.slots.size(), files)
+        || !writeBin(dir, "materials.bin", format_version, KIND_MATERIALS, d.materials.size(), d.materials.data(),
                      d.materials.size() * sizeof(MaterialRec), files)
-        || !writeBin(dir, "terrain.bin", KIND_TERRAIN, d.terrain.size(), d.terrain.data(), d.terrain.size() * sizeof(TerrainRec), files)
-        || !writeBin(dir, "env.bin", KIND_ENV, 1, env.data(), env.size(), files)
-        || !writeBin(dir, "lights.bin", KIND_LIGHTS, d.light_samples, d.lights.data(), d.lights.size(), files)
-        || !writeBin(dir, "movers.bin", KIND_MOVERS, d.mover_samples, d.movers.data(), d.movers.size(), files))
+        || !writeBin(dir, "terrain.bin", format_version, KIND_TERRAIN, d.terrain.size(), d.terrain.data(), d.terrain.size() * sizeof(TerrainRec), files)
+        || !writeBin(dir, "env.bin", format_version, KIND_ENV, 1, env.data(), env.size(), files)
+        || !writeBin(dir, "lights.bin", format_version, KIND_LIGHTS, d.light_samples, d.lights.data(), d.lights.size(), files)
+        || !writeBin(dir, "movers.bin", format_version, KIND_MOVERS, d.mover_samples, d.movers.data(), d.movers.size(), files)
+        || (format_version >= 2u && (!writeBin(dir, "skins.bin", format_version, KIND_SKINS, d.skins.size(), d.skins.data(),
+                                               d.skins.size() * sizeof(SkinRec), files)
+                                     || !writeBin(dir, "poses.bin", format_version, KIND_POSES, d.pose_samples,
+                                                  d.poses.data(), d.poses.size(), files))))
     {
         fail("cannot write the capture files in " + dir + " (disk full?)");
         return;

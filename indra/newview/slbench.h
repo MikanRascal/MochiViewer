@@ -42,6 +42,7 @@ namespace SLBench
     void initFromLaunch();
     bool replayRequested();     // --bench given: startup parks before login (llstartup.cpp)
     bool coldPipelines();       // --bench-cold: this session keeps no disk pipeline cache
+    bool captureActive();       // true while a live scene capture is snapshotting or recording
 
     // ---- per frame (displayVulkanUI, llappviewer.cpp) ----
     void frameBegin();                         // before the world frame is built

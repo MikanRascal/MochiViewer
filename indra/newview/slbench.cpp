@@ -734,6 +734,11 @@ bool coldPipelines()
     return gSavedSettings.getBOOL("BenchColdPipelines");
 }
 
+bool captureActive()
+{
+    return st().capture.recording();
+}
+
 bool replayDrivesWorld()
 {
     const State& s = st();

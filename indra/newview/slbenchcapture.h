@@ -58,6 +58,7 @@ public:
     // Main thread, every frame: texture gathering and the writer's completion.
     void tick();
     bool busy() const { return mPhase != IDLE && mPhase != DONE && mPhase != FAILED; }
+    bool recording() const { return mPhase == SNAPSHOT || mPhase == RECORD; }
     void abort(const std::string& why);
     // Viewer exit (while the texture list still exists): an unfinished capture is dropped, a
     // capture being written is waited for.
@@ -70,6 +71,8 @@ private:
 
     bool snapshot(const LLVKWorldFrame& wf);
     void record(const LLVKWorldFrame& wf);
+    void recordPoses(U32 sample, bool force_all);
+    U32  mapArmature(U32 live_slot);
     void beginTextures();
     void finishTextures();
     void fail(const std::string& why);
@@ -77,7 +80,7 @@ private:
     bool captureSlot(U32 slot);            // false = mirror not resident (requested)
     void noteTexture(const LLUUID& id);
     void noteTexture(const U8 bytes[16]);
-    static void writeAll(SLBenchScene::Data* data, std::string dir, std::string manifest_head,
+    static void writeAll(SLBenchScene::Data* data, std::string dir, U32 format_version, std::string manifest_head,
                          std::atomic<int>* result, std::string* message);
     static void onTexLoaded(bool success, LLViewerFetchedTexture* src_vi, LLImageRaw* src, LLImageRaw* aux,
                             S32 discard, bool final, void* userdata);
@@ -91,21 +94,28 @@ private:
     F64  mTexStart = 0.0;    // wall time the texture phase began
     S64  mLastSample = -1;
     bool mTruncated = false;
+    bool mWarmupFrame = false;
 
     std::unique_ptr<SLBenchScene::Data> mData;
     SLBenchPath mCamera;
-    std::map<U32, U32> mRowGen;                         // captured row -> its generation at snapshot
+    std::map<U32, U32> mRowGen;                         // captured non-rigged row -> its generation at snapshot
     std::unordered_map<U32, SLBenchScene::MoverRec> mLast;   // last recorded pose per row
     std::set<U32> mGone;                                // rows released during the capture
     std::set<U32> mMoved;                               // rows whose pose changed during the capture
     std::set<U32> mPendingSlots;                        // mirrors asked back (cluster-released)
     std::set<U32> mSlotsDone;
+    std::set<U32> mSlotHasWeights;                      // captured slot ids that carry skin weights
+    std::unordered_map<U32, U32> mSkinRemap;            // live skin_id -> capture skin_id
+    std::unordered_map<U32, U32> mArmatureRemap;        // live joint-table slot -> capture armature id
+    std::vector<U32> mArmatureLiveSlot;                 // capture armature id -> live joint-table slot
+    std::vector<std::vector<F32>> mLastPose;            // capture armature id -> last 216*12 pose floats
     std::set<LLUUID> mTexIds;
     struct TexWait;
     std::vector<std::unique_ptr<TexWait>> mTexWaits;
     LLLoadedCallbackEntry::source_callback_list_t mCallbackList;   // our loaded callbacks (cleanup)
     // Counts for the manifest.
-    U32 mSkipRigged = 0, mSkipHud = 0, mSkipWorn = 0, mSlotsMissing = 0, mTexMissing = 0, mLightsMax = 0;
+    U32 mSkipRigged = 0, mSkipHud = 0, mSkipWorn = 0, mRiggedCount = 0, mWornCount = 0;
+    U32 mSlotsMissing = 0, mTexMissing = 0, mLightsMax = 0;
 
     std::thread mWriter;
     std::atomic<int> mWriteResult{ 0 };   // 0 running, 1 ok, -1 failed
