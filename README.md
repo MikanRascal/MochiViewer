@@ -86,17 +86,48 @@ on [GitHub Releases](https://github.com/MikanRascal/MochiViewer/releases).
 
 ### Native Windows x64 (`clang-cl` + `lld-link` + Ninja + Vulkan SDK)
 
+Prerequisites: Visual Studio 2022+ (Desktop development with C++ and C++ Clang tools for Windows),
+Ninja (bundled with Visual Studio CMake tools or on `PATH`), LunarG Vulkan SDK (`glslc` and
+`glslangValidator`), and Python 3. NSIS 3 (`makensis.exe`) is optional and only required for
+`-Installer`. Do not run `make` on Windows; `Makefile` is Linux-only.
+
 ```powershell
 pwsh -NoProfile -File scripts/winbuild.ps1 -Target all -Package
 ```
 
-Staged output is written to `build-windows-native/package/Mochi_win64/MochiViewer.exe`.
+Staged output is written to `build-windows-native/package/Mochi_win64/MochiViewer.exe`. Add
+`-Installer` to also build `build-windows-native/package/Mochi_<version>_win64_Setup.exe`.
 
-### Linux and Windows Cross-Build
+### Linux x86_64 and Windows Cross-Build
+
+Ubuntu 24.04 / Debian prerequisites:
+
+```sh
+sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+  build-essential cmake ninja-build git python3 python3-venv pkg-config \
+  glslc glslang-tools xz-utils libboost-dev \
+  libdecor-0-0 libdecor-0-plugin-1-cairo \
+  libpulse-dev libunwind-dev libxinerama-dev libxcursor-dev libxfixes-dev \
+  libxft-dev libpipewire-0.3-dev libdbus-1-dev libvlc-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  libvulkan-dev libx11-dev libxext-dev libxrandr-dev \
+  libxi-dev libwayland-dev libxkbcommon-dev libgl-dev \
+  libfontconfig1-dev libfreetype-dev
+```
+
+Arch / CachyOS prerequisites:
+
+```sh
+sudo pacman -S --needed base-devel cmake ninja git python pkgconf shaderc glslang vulkan-headers \
+  libpulse libunwind libxinerama libxcursor libxfixes libxft \
+  libpipewire dbus vlc gstreamer gst-plugins-base
+```
+
+Build commands:
 
 ```sh
 make            # configure, build, and package Linux x86_64
-make windows    # cross-build Windows x64 with clang-cl and xwin
+make windows    # cross-build Windows x64 on Linux with clang-cl and xwin (see scripts/wincross/build.sh)
 ```
 
 ## Credits and License

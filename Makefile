@@ -6,8 +6,8 @@
 # scripts/3p/manifest.py) into a shared download cache
 # (SL_3P_CACHE, default ~/.cache/slipstream-3p).
 #
-# System packages assumed installed:
-#   base-devel cmake (>= 3.21) ninja git python pkgconf
+# System packages assumed installed (Arch/CachyOS; see README.md for Ubuntu/Debian):
+#   base-devel cmake (>= 3.21) ninja git python pkgconf shaderc glslang vulkan-headers
 #   libpulse libunwind libxinerama libxcursor libxfixes libxft
 #   libpipewire dbus vlc gstreamer gst-plugins-base
 #
@@ -21,6 +21,10 @@
 #   make PRESET=linux-release          (or CONFIGURATION=Release)
 #   make EXTRA_CMAKE_FLAGS=
 #   make SL_3P_CACHE=/path/to/archives
+
+ifeq ($(OS),Windows_NT)
+$(error Makefile is Linux-only. On Windows, run: pwsh -NoProfile -File scripts/winbuild.ps1 -Target all -Package)
+endif
 
 SHELL       := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -137,9 +141,24 @@ help:
 	@printf '  VIEWER_CHANNEL        = %s\n' '$(VIEWER_CHANNEL)'
 	@printf '  BUILD_ID              = %s\n' '$(BUILD_ID)'
 
+.PHONY: check-tools
+check-tools:
+	@missing=""; \
+	for cmd in cmake ninja python3 glslc glslangValidator; do \
+		command -v "$$cmd" >/dev/null 2>&1 || missing="$$missing $$cmd"; \
+	done; \
+	command -v pkg-config >/dev/null 2>&1 || command -v pkgconf >/dev/null 2>&1 || missing="$$missing pkg-config"; \
+	command -v g++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1 || command -v c++ >/dev/null 2>&1 || missing="$$missing g++/clang++"; \
+	if [ -n "$$missing" ]; then \
+		printf 'error: missing required build tool(s):%s\n' "$$missing" >&2; \
+		printf 'See README.md (Building -> Linux) for required packages.\n' >&2; \
+		exit 1; \
+	fi
+
 # Stamp file, not bin/python itself: that is a symlink to the system interpreter.
 VENV_STAMP := $(VENV)/.requirements-stamp
 $(VENV_STAMP): scripts/requirements.txt
+	@command -v python3 >/dev/null 2>&1 || { printf 'error: python3 not found on PATH (install python3 and python3-venv)\n' >&2; exit 1; }
 	python3 -m venv $(VENV)
 	$(VENV_PY) -m pip install --quiet --upgrade pip
 	$(VENV_PY) -m pip install --quiet -r scripts/requirements.txt
@@ -147,7 +166,7 @@ $(VENV_STAMP): scripts/requirements.txt
 
 venv: $(VENV_STAMP)
 
-$(BUILD_DIR)/CMakeCache.txt: $(VENV_STAMP) indra/CMakePresets.json indra/cmake/3p_manifest.json $(VERSION_STAMP)
+$(BUILD_DIR)/CMakeCache.txt: $(VENV_STAMP) indra/CMakePresets.json indra/cmake/3p_manifest.json $(VERSION_STAMP) | check-tools
 	cmake -S indra --preset $(PRESET) $(EXTRA_CMAKE_FLAGS)
 
 configure: $(BUILD_DIR)/CMakeCache.txt
@@ -158,7 +177,7 @@ TARBALL ?= 0
 # `build` runs `make check` first and `make check-package` last, `windows` runs `make check`.
 # RUN_CHECKS=0 skips those; CI does that because it runs them as their own workflow steps.
 RUN_CHECKS ?= 1
-build: $(BUILD_DIR)/CMakeCache.txt
+build: $(BUILD_DIR)/CMakeCache.txt | check-tools
 	$(if $(filter 1,$(RUN_CHECKS)),@$(MAKE) --no-print-directory check)
 	$(if $(filter 1,$(TARBALL)),,ALCH_SKIP_TARBALL=1) cmake --build $(BUILD_DIR)
 	@printf '\nLauncher: %s\n' '$(LAUNCHER)'
