@@ -1,5 +1,38 @@
 # Mochi Viewer Changelog
 
+## v1.7.8 (2026-12-12)
+
+### Sky, Horizon & Draw Distance Fixes
+- **High-altitude skybox EEP sky preservation (`slspacealt.h`, `llcleanphysskyvk.cpp`, `llcleanvolcloudsvk.cpp`, `settings.xml`):**
+  - Added `RenderVKSpaceAtAltitude` (default off) so high-altitude skyboxes (1500-4096 m) retain their parcel EEP sky and 2D clouds instead of being overridden into dark starry space with 99% cloud fade-out.
+  - Added `slSkyEffectiveAltitudeOffset()` (10 m quantized steps) to anchor physical sky atmosphere and volumetric clouds near ground level for skyboxes above 250 m unless `RenderVKSpaceAtAltitude` or a larger manual `RenderVKSkyAltitudeOffset` is set.
+- **Horizon seam fixes (`clean_sky.frag`, `clean_atmos_common.glsl`, `clean_clouds.glsl`):**
+  - Applied weather sky darkening (`ssr.weather[9].w`) consistently to `horizonWater()` and `atmosFadeTarget()`, and blended lightning flashes across the horizon join so rain/overcast skies no longer split at `d.z = 0`.
+  - Faded 2D clouds smoothly over the bottom 2.3 degrees above the horizon (`smoothstep(0.0, 0.04, d.y)`) and sampled `horizonWater()` at `z = 1e-4` to avoid straddling the `v = 0.5` sky LUT seam.
+- **Draw distance & fade tuning (`clean_atmos_common.glsl`, `llappviewer.cpp`, `settings.xml`, `app_settings/graphic/*.xml`):**
+  - Raised `RenderFarClip` in `3 - High RT Daily` (`128 -> 256 m`) and `2 - Mid Fast Raster` (`128 -> 192 m`).
+  - Changed outdoor distance fade from cubic `x^3` at `0.15` to quadratic `x^2` at `0.25` (retaining enclosing skybox suppression).
+
+### Transparency, GI & Crash Fixes
+- **MBOIT zoom-collision tile dropouts (`llcleanalphamboitvk.cpp`, `llcleanrenderervk.cpp`, `clean_draw.frag`):**
+  - Removed `bsMbRiggedCutoffKeep()` and half-res moments early-Z depth passes (`mMomDepth` / `mMomAvDepth`) so rigged moments use exact `#731`-tolerant `mbDepthKeep()` and rigged shade uses full-res `mAvDepth` without 16x16 tile dropouts on near-plane alpha collision.
+- **Alpha-blend local-light shadow & GI sky-leak fixes (`clean_vis_queue.glsl`, `clean_deferred_light.comp`, `clean_hit_wave.glsl`, `clean_bs_volume.frag`, `clean_rt_light_ray.glsl`, `clean_surface_light.glsl`, `settings.xml`):**
+  - Included `RT_MASK_BLEND` casters via `VQ_EF_FRONT` on front-layer local-light shadow rays, packed per-channel RGB local visibility ratios, fixed back-facing/missing defaults, lowered `RenderVKBlendSplitFrontAlpha` to `0.1`, removed the far-field `0.5 * L` open-sky occlusion ramp on indoor blockers, and defaulted missing `uRtFwd` GI occlusion records to `0.0`.
+- **Inventory, shutdown, and instance-marker stability (`llinventorymodelbackgroundfetch.cpp`, `llfocusmgr.cpp`, `llviewerwindow.cpp`, `llappviewer.cpp`):**
+  - Null-guarded `LLInventoryModelBackgroundFetch::recoverModelReads()` when parent/child entries are absent from `mCategoryMap` / `mItemMap`.
+  - Cleared `mDefaultKeyboardFocus` / `mLastKeyboardFocus` during teardown and destroyed `LLChannelManager` before `mRootView` / `LLUI` shutdown to prevent `std::terminate` on exit.
+  - Deferred `exec_marker` truncation until `apr_file_lock` succeeds so a second viewer instance cannot truncate the active instance's crash marker to 0 bytes.
+  - Added tip card text for `RenderVKDistanceFade` and updated the generated Preferences catalog (`ssnewuiprefscatalog.h`, `design/prefs-impl/catalog.json`).
+
+## v1.7.7 (2026-12-10)
+
+### Enclosing Skybox Lighting & UI Stability
+- **Enclosing skybox fade, RT reflection, GI, and probe reach (`clean_cull.comp`, `clean_hit_wave.glsl`, `clean_surface_light.glsl`, `llcleanrenderervk.h/.cpp`, `llcleangivk.cpp`, `floater_preferences_graphics_advanced.xml`):**
+  - Detected 3D opaque static instances enclosing the camera (`R_ENCLOSE_DIST`) to suppress sky-color distance fade inside skybox domes and extend RT reflection, GI, and reflection probe reach up to `min(2 * mEncloseReach, 512 m)`.
+  - Exposed the `Distance fade` slider under Advanced Graphics > Atmosphere.
+- **RmlUi command deferral & shader check (`ssnewuimenu.cpp`, `scripts/check/`):**
+  - Deferred RmlUi menu, pin, and palette commands to the next idle tick and added the `bindless-nonuniform` CI source regression check.
+
 ## v1.7.6 (2026-12-10)
 
 ### Multi-Posture Auto Hover Height
