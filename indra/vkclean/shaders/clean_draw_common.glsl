@@ -1313,13 +1313,28 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
                 const vec3 k = clamp(t, vec3(0.0), vec3(10.0)) / max(t, vec3(1e-12));
                 return atten * cf.rgb * 3.25 * k * (d * pvd + sv * pvs);
             }
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+            {
+                const vec3 d = nl * df, sv = nl * sp, t = d + sv;
+                const vec3 k = clamp(t, vec3(0.0), vec3(10.0)) / max(t, vec3(1e-12));
+                const vec3 sc = atten * cf.rgb * 3.25 * k * pvd;
+                g_local_diff += lgFinite(sc * d, LG_LOCAL);
+                g_local_irr += lgFinite(sc * (nl * (1.0 / 3.14159265)), LG_LOCAL);
+                return sc * t;
+            }
+#else
             return atten * cf.rgb * 3.25 * clamp(nl * (df + sp), vec3(0.0), vec3(10.0)) * pvd;   // (pvd: 1 or the cube map's)
+#endif
         }
         float nl = dot(N, l);
         if (nl <= 0.0) return vec3(0.0);
-        vec3 col = cf.rgb * celLocal(nl * atten) * base * pvd;
+        const vec3 irr = cf.rgb * celLocal(nl * atten) * pvd;
+        vec3 col = irr * base;
 #ifdef CLEAN_LOCAL_DIFF_OUT
         g_local_diff += lgFinite(col, LG_LOCAL);
+#endif
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+        g_local_irr += lgFinite(irr, LG_LOCAL);
 #endif
         // Legacy Blinn-Phong specular (#470): lit = min(nl * 6, 1) * dist_atten,
         // col += lit * scol * light colour * specular colour.
@@ -1330,6 +1345,14 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
             vec3 speccol = (slit * atten * scol) * cf.rgb * ls.spec;
             if (blend) speccol = clamp(speccol, vec3(0.0), vec3(1.0));
             speccol *= pvs;
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+            {
+                vec3 spirr = (slit * atten * scol) * cf.rgb;
+                if (blend) spirr = clamp(spirr, vec3(0.0), vec3(1.0));
+                spirr *= pvs;
+                g_local_spec_lum += dot(lgFinite(spirr, LG_LOCAL), vec3(0.2126, 0.7152, 0.0722));
+            }
+#endif
             glare += max(max(speccol.r, speccol.g), speccol.b);
             col += speccol;
         }
@@ -1433,16 +1456,42 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
             const vec3 k = brdf / max(d + sv, vec3(1e-12));
             sum += atten * dlit0 * 3.25 * k * (d * vis + sv * visS);
         }
-        else       sum += atten * dlit * 3.25 * brdf;
-        if (amb) sum += projAmbianceT(L, amb_da, atten, 0.0, nl, ptc.xy, gtex, glod) * 3.25 * brdf * ambVis;
+        else
+        {
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+            const vec3 d = nlp * df, sv = nlp * sp;
+            const vec3 k = brdf / max(d + sv, vec3(1e-12));
+            const vec3 sc = atten * dlit * 3.25 * k;
+            g_local_diff += lgFinite(sc * d, LG_LOCAL);
+            g_local_irr += lgFinite(sc * (nlp * (1.0 / 3.14159265)), LG_LOCAL);
+            sum += sc * (d + sv);
+#else
+            sum += atten * dlit * 3.25 * brdf;
+#endif
+        }
+        if (amb)
+        {
+            const vec3 ap = projAmbianceT(L, amb_da, atten, 0.0, nl, ptc.xy, gtex, glod) * 3.25 * ambVis;
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+            const vec3 d = nlp * df, sv = nlp * sp;
+            const vec3 k = brdf / max(d + sv, vec3(1e-12));
+            g_local_diff += lgFinite(ap * k * d, LG_LOCAL);
+            g_local_irr += lgFinite(ap * k * (nlp * (1.0 / 3.14159265)), LG_LOCAL);
+#endif
+            sum += ap * brdf;
+        }
     }
     else
     {
         float lit = nl * atten;
-        vec3 dpart = dlit * celLocal(lit) * base;
-        if (amb) dpart += base * projAmbianceT(L, amb_da, atten, lit, nl, ptc.xy, gtex, glod) * max(dot(-l, N), 0.0) * ambVis;
+        vec3 dirr = dlit * celLocal(lit);
+        if (amb) dirr += projAmbianceT(L, amb_da, atten, lit, nl, ptc.xy, gtex, glod) * max(dot(-l, N), 0.0) * ambVis;
+        vec3 dpart = dirr * base;
 #ifdef CLEAN_LOCAL_DIFF_OUT
         g_local_diff += lgFinite(dpart, LG_LOCAL);
+#endif
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+        g_local_irr += lgFinite(dirr, LG_LOCAL);
 #endif
         sum += dpart;
         // Legacy Blinn-Phong specular (#470, spotLightF): dlit (projected colour x
@@ -1452,6 +1501,10 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
             float slit;
             const float scol = legacySpecular(N, V, l, ls.gloss, slit);
             const vec3 speccol = clamp((stoch ? dlit0 * visS : dlit) * (slit * atten * scol) * ls.spec, vec3(0.0), vec3(1.0));
+#ifdef CLEAN_LOCAL_SPLIT_OUT
+            const vec3 spirr = clamp((stoch ? dlit0 * visS : dlit) * (slit * atten * scol), vec3(0.0), vec3(1.0));
+            g_local_spec_lum += dot(lgFinite(spirr, LG_LOCAL), vec3(0.2126, 0.7152, 0.0722));
+#endif
             glare += max(max(speccol.r, speccol.g), speccol.b);
             sum += speccol;
         }

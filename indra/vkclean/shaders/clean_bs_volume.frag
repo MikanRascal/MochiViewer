@@ -27,9 +27,9 @@
 //     the ray-query twin; a traced frame without it: the clouds only) -> cell 3, the direction is global.
 //   * LOCAL LIGHTS (the main view's cluster of P; the whole table when the cluster overflowed): each light's
 //     irradiance at P (LL's attenuation x the cutoff fade, a projector's gobo texel inside its frustum) as a delta in
-//     its direction (bsShDelta). Shadow-mapped projectors: one atlas tap. Ray-traced shadows (ray-query twin): every
-//     light is added unshadowed, and ONE weighted reservoir pick (luminance) over the traced ones gets one shadow ray
-//     whose OCCLUDED share is subtracted -- unbiased, noise-free where nothing blocks, the temporal blend converges it.
+//     its direction (bsShDelta). Shadow-mapped projectors: one atlas tap. Ray-traced shadows (ray-query twin): ONE
+//     weighted reservoir pick (luminance) over the traced lights takes one shadow ray and contributes positively only
+//     when visible (matching clean_vol_light.comp), preventing multi-light color-clamp leaks through walls.
 //   * AMBIENT: the probes' irradiance at +Z and -Z (sampleProbesEx; the sky ambient where no probe covers P), on GI
 //     frames mixed with the radiance cache's (giCacheForward) as giForwardRefl mixes them -> a vertical L1 gradient.
 //   * THE TAIL: lightSurface's haze, surfacePost, the froxel fog and the veil at P for colour 0 and 1 (affine:
@@ -62,6 +62,13 @@ vec2 g_bs_noise = vec2(0.0);
 // RT shadow ray count, today 1 -- vkRTShadowRays): the jittered accumulation (TEMPORAL) integrates the disc over frames,
 // so a higher count would only add cost here.
 #define CLEAN_RT_RECEIVER_RAYS 1u
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+// Hardware opaque-first pre-ray before non-opaque alpha tests; pass over moving blend casters
+// (rigged/worn avatar hair and clothing) so coarse volume cells shadow through static blend walls
+// and blinds without self-shadowing the avatar's own translucent hair volume.
+#define RT_WALK_OFIRST true
+#define RT_WALK_MOVER_FILTER 1u
+#endif
 #include "clean_draw_common.glsl"
 #define CLEAN_GI_FORWARD
 #define GI_STATE_SET 0
@@ -384,24 +391,35 @@ void bsLocal(vec3 P, ivec3 cell, inout vec4 shR, inout vec4 shG, inout vec4 shB
         if (any(isnan(E)) || any(isinf(E))) continue;
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
         if (traced)
-        {   // (unshadowed below, every frame; the pick estimates only what is OCCLUDED: no noise where nothing blocks)
+        {
+            // Positive weighted reservoir sampling (matching clean_vol_light.comp): traced lights
+            // contribute only when their shadow ray passes, preventing multi-light color-clamp leaks.
             const float w = dot(E, vec3(0.2126, 0.7152, 0.0722));
             if (w > 0.0)
             {
                 sumW += w;
                 if (bsPickStep(u, w / sumW)) { pick = li; pickE = E / w; pickL = l; }
             }
+            continue;
         }
 #endif
         shR += bsShDelta(E.r, l); shG += bsShDelta(E.g, l); shB += bsShDelta(E.b, l);
     }
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
-    if (pick != 0xFFFFFFFFu && bsLightRayParams(pick, P, localDir, localTmax))
+    if (pick != 0xFFFFFFFFu)
     {
-        needLocalRay = true;
-        localPickE = pickE;
-        localPickL = pickL;
-        localSumW = sumW;
+        if (bsLightRayParams(pick, P, localDir, localTmax))
+        {
+            needLocalRay = true;
+            localPickE = pickE;
+            localPickL = pickL;
+            localSumW = sumW;
+        }
+        else
+        {
+            const vec3 Elit = pickE * sumW;
+            shR += bsShDelta(Elit.r, pickL); shG += bsShDelta(Elit.g, pickL); shB += bsShDelta(Elit.b, pickL);
+        }
     }
 #endif
 }
@@ -661,12 +679,14 @@ void main()
     bsAmbientPrep(P, nh, frame, accum, Eu, Ed, giOn, EgU, EgD, wfU, wfD, floorA, wantSkyRay, skyDir);
 
     // Unified single ray-query loop for sun, picked local light, and sky occlusion (1 traversal
-    // site instead of 4 inlined ray queries). Always trace the sky occlusion ray on cache misses
-    // so moving hair/translucency never snaps to unoccluded outdoor sky ambient.
+    // site instead of 4 inlined ray queries). Trace static alpha-blend casters (curtains, frosted
+    // walls, tinted glass) with RT_WALK_GREY + blend parity to match Pass 15 ReSTIR DI and sun
+    // shadows, while RT_WALK_MOVER_FILTER skips moving avatar blend layers.
     float localVis = 1.0;
     float occSky = 1.0;
     if (needSunRay || needLocalRay || wantSkyRay)
     {
+        rt_blend_parity = (rtBlendOpts() & 1u) != 0u;
         for (uint pass = 0u; pass < 3u; ++pass)
         {
             const bool runPass = (pass == 0u) ? needSunRay
@@ -677,22 +697,18 @@ void main()
             const float rtmax = (pass == 0u) ? ssr.shadow_clip.w
                               : (pass == 1u) ? localTmax
                               : max(gi.prm.z, 32.0);
-            const uint rmask = (pass == 2u) ? (RT_MASK_WORLD_BLOCK & ~RT_MASK_BLEND)
-                                            : (RT_MASK_SHADOW & ~RT_MASK_BLEND);
-            const float hitVis = traceShadowRayOpaque(P, rdir, 0.0, rtmax, rmask);
+            const uint rmask = (pass == 2u) ? RT_MASK_WORLD_BLOCK : RT_MASK_SHADOW;
+            const float hitVis = traceShadowRay(P, rdir, 0.0, rtmax, rmask);
             if (pass == 0u) vis = mix(hitVis, 1.0, sunFade) * sunCloud;
             else if (pass == 1u) localVis = hitVis;
             else occSky = hitVis;
         }
+        rt_blend_parity = false;
     }
-    if (needLocalRay && localVis < 1.0)
+    if (needLocalRay && localVis > 0.0)
     {
-        // Bound subtracted reservoir energy to available L0 energy per channel so multi-light
-        // occlusion never drives L0 negative or inverts L1 direction onto back-facing surfaces.
-        const vec3 Eraw = localPickE * (localSumW * (1.0 - localVis));
-        const vec3 Emax = max(vec3(shR.x, shG.x, shB.x), vec3(0.0)) * (1.0 / BS_Y0);
-        const vec3 Eocc = min(Eraw, Emax);
-        shR -= bsShDelta(Eocc.r, localPickL); shG -= bsShDelta(Eocc.g, localPickL); shB -= bsShDelta(Eocc.b, localPickL);
+        const vec3 Elit = localPickE * (localSumW * localVis);
+        shR += bsShDelta(Elit.r, localPickL); shG += bsShDelta(Elit.g, localPickL); shB += bsShDelta(Elit.b, localPickL);
     }
     if (giOn)
     {
@@ -702,9 +718,18 @@ void main()
         {
             if (occSky > 0.5)
             {
-                const vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * max(gi.prm.x, 0.0);
-                missU = skyE;
-                missD = skyE * 0.2;
+                const float giScale = max(gi.prm.x, 0.0);
+                if ((gi.cfg.x & GI_F_MISS_PROBES) != 0u && (bs.flags.y & BSF_PROBES) != 0u)
+                {
+                    missU = Eu * giScale;
+                    missD = Ed * giScale;
+                }
+                else
+                {
+                    const vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * giScale;
+                    missU = skyE;
+                    missD = skyE * 0.2;
+                }
             }
             else
             {

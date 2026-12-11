@@ -415,11 +415,12 @@ void rfwLayerFinish(uint base, ivec2 hp)
     const float lu = rtsLum(unsh);
     // Default unlit/back-facing texels (lu <= 1e-6) to 0 instead of 1 so curved shadow terminators
     // do not inject unshadowed 1.0 ratios into the 3x3 resolve filter or across bump-mapped edges.
+    // lu = lum(vqHitLocalSum()) is exact and deterministic under NEE, whereas unsh.rgb only carries
+    // the sampled picks' colors; pack shadowed RGB chromaticity (sh / sum(sh)) instead of sh / unsh
+    // so missing-channel picks never inflate blocked colored lights.
     const float ratio = lu > 1e-6 ? clamp(rtsLum(sh) / lu, 0.0, 1.0) : 0.0;
-    const vec3 rRgb = vec3(
-        unsh.r > 1e-6 ? clamp(sh.r / unsh.r, 0.0, 1.0) : ratio,
-        unsh.g > 1e-6 ? clamp(sh.g / unsh.g, 0.0, 1.0) : ratio,
-        unsh.b > 1e-6 ? clamp(sh.b / unsh.b, 0.0, 1.0) : ratio);
+    const float shSum = sh.r + sh.g + sh.b;
+    const vec3 shChr = shSum > 1e-6 ? clamp(sh / shSum, vec3(0.0), vec3(1.0)) : vec3(0.0);
     float ov = 1.0;
     if (rtrOccOn())
     {
@@ -431,11 +432,11 @@ void rfwLayerFinish(uint base, ivec2 hp)
     }
     const vec4 lv = vec4(sv, ratio, ov, raw.a);
     imageStore(uRtFwd, DS_TEXEL(row), any(isnan(lv)) || any(isinf(lv)) ? vec4(1.0, 1.0, 1.0, 1e-3) : lv);
-    // Pack per-channel RGB local visibility ratio into RFW_ROW_NG.zw alongside oct-encoded ngf in .xy
-    // (0..2047 is exact in float16: 5-bit R + 6-bit G in .z, full half-float B in .w).
+    // Pack shadowed local RGB chromaticity into RFW_ROW_NG.zw alongside oct-encoded ngf in .xy
+    // (0..2047 is exact in float16: 5-bit R + 6-bit G in .z, full half-float B in .w; 0 = blocked).
     const ivec2 ngRow = rfwRow(hp, RFW_ROW_NG);
     const vec2 ngOct = imageLoad(uRtFwd, DS_TEXEL(ngRow)).xy;
-    const vec3 rc = (any(isnan(rRgb)) || any(isinf(rRgb))) ? vec3(1.0) : clamp(rRgb, vec3(0.0), vec3(1.0));
+    const vec3 rc = (any(isnan(shChr)) || any(isinf(shChr))) ? vec3(0.0) : clamp(shChr, vec3(0.0), vec3(1.0));
     const float pkRG = float(uint(rc.r * 31.0 + 0.5) * 64u + uint(rc.g * 63.0 + 0.5));
     imageStore(uRtFwd, DS_TEXEL(ngRow), vec4(ngOct, pkRG, rc.b));
 }

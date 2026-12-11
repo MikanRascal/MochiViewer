@@ -1717,6 +1717,12 @@ vec3 g_sss_tail = vec3(0.0);   // the diffuse light it adds with the local sum (
 #if CLEAN_DEFER_PASS == 8
 #define CLEAN_LOCAL_DIFF_OUT
 vec3 g_local_diff = vec3(0.0); // legacy diffuse share accumulated during the single localLights walk
+#elif DEFER_AUX_LOCAL
+#define CLEAN_LOCAL_DIFF_OUT
+#define CLEAN_LOCAL_SPLIT_OUT
+vec3 g_local_diff = vec3(0.0);
+vec3 g_local_irr = vec3(0.0);
+float g_local_spec_lum = 0.0;
 #endif
 
 #include "clean_draw_common.glsl"
@@ -3852,7 +3858,7 @@ bool deferXluLocalVis(vec3 P, out vec3 visRgb)
         c += wk * r.rgb;
         w += wk;
     }
-    if (w > 0.0) { visRgb = clamp(c / w, vec3(0.0), vec3(1.0)); return true; }
+    if (w > 0.0) { visRgb = clamp(c / w, vec3(0.0), vec3(14.0)); return true; }
     for (int k = 0; k < 16; ++k)
     {
         const ivec2 o = ivec2(k & 3, k >> 2) - 1;
@@ -3866,7 +3872,7 @@ bool deferXluLocalVis(vec3 P, out vec3 visRgb)
         w += 1.0;
     }
     if (!(w > 0.0)) return false;
-    visRgb = clamp(c / w, vec3(0.0), vec3(1.0));
+    visRgb = clamp(c / w, vec3(0.0), vec3(14.0));
     return true;
 }
 #endif
@@ -11006,7 +11012,7 @@ void DEFER_MAIN()
                     const vec3 rr = vec3(float((pk >> 6u) & 31u) * (1.0 / 31.0),
                                          float(pk & 63u) * (1.0 / 63.0),
                                          clamp(ngw.w, 0.0, 1.0));
-                    lrgb = (any(isnan(rr)) || any(isinf(rr))) ? vec4(vec3(lv.g), lv.a) : vec4(rr, lv.a);
+                    lrgb = (any(isnan(rr)) || any(isinf(rr))) ? vec4(0.0, 0.0, 0.0, lv.a) : vec4(rr, lv.a);
                 }
                 if (any(isnan(giv)) || any(isinf(giv))) giv = vec4(0.0);
             }
@@ -11140,7 +11146,7 @@ void DEFER_MAIN()
     if (layerZ > 0.0 && regions && lv.a > 0.0)
     {
         vec3 v1 = vec3(0.0), v2 = vec3(0.0), c1 = vec3(0.0);
-        float vn = 0.0;
+        float vn = 0.0, cw = 0.0;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx)
             {
@@ -11149,7 +11155,9 @@ void DEFER_MAIN()
                 const int qi = q.y * 8 + q.x;
                 if (!rftSameLayer(s_rfz[qi], layerZ) || !(s_rfv[qi].a > 0.0)) continue;
                 const vec3 t = s_rfv[qi].rgb;
-                v1 += t; v2 += t * t; c1 += s_rfl[qi].rgb; vn += 1.0;
+                v1 += t; v2 += t * t; vn += 1.0;
+                const vec3 chr = s_rfl[qi].rgb;
+                if (chr.r + chr.g + chr.b > 0.5 && t.g > 1e-5) { c1 += chr * t.g; cw += t.g; }
             }
         const vec3 mu = v1 / max(vn, 1.0);
         const vec3 sg = sqrt(max(v2 / max(vn, 1.0) - mu * mu, vec3(0.0)));
@@ -11162,10 +11170,16 @@ void DEFER_MAIN()
         const vec3 ve = clamp(rftResolve(lv.rgb, mu, sg, vn, vh.rgb, vm.rgb, vm.a, vhok, vmom.rgb, vmom.a, wV),
                               vec3(0.0), vec3(1.0));
         vres = vec4(ve, lv.a);
-        const vec3 muRgb = clamp(c1 / max(vn, 1.0), vec3(0.0), vec3(1.0));
-        const float spread = max(max(muRgb.r, muRgb.g), muRgb.b) - min(min(muRgb.r, muRgb.g), muRgb.b);
-        const vec3 cRgb = clamp(mix(vec3(ve.g), muRgb, smoothstep(0.02, 0.12, spread)), vec3(0.0), vec3(1.0));
-        lres = vec4(cRgb, lv.a);
+        // Combine temporally resolved unbiased luminance visibility (ve.g) with shadowed RGB chromaticity
+        // (normalized to unit luminance) so blocked colored lights never bias or tint front layers.
+        vec3 chroma = vec3(1.0);
+        if (cw > 1e-5)
+        {
+            const vec3 sc = c1 / cw;
+            const float cl = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+            if (cl > 1e-4) chroma = clamp(sc / cl, vec3(0.0), vec3(14.0));
+        }
+        lres = vec4(chroma * ve.g, lv.a);
     }
     if (regions)
     {
@@ -17498,6 +17512,9 @@ void DEFER_MAIN()
         if (dbg21) { ll_base = vec3(0.0); ls.env = 0.0; }
 #endif
     }
+    g_local_diff = vec3(0.0);
+    g_local_irr = vec3(0.0);
+    g_local_spec_lum = 0.0;
     float glare;
     vec3 local = localLights(P, s.N, V, pbr, ll_base, metal, rough, ls, glare);
     if (xlu)
@@ -17505,8 +17522,26 @@ void DEFER_MAIN()
         vec3 visRgb;
         if (deferXluLocalVis(P, visRgb))
         {
-            local *= visRgb;
-            glare *= dot(visRgb, vec3(0.2126, 0.7152, 0.0722));
+            // visRgb = shadowed_chroma * ve.g (luminance = ve.g). Apply exact shadowed color to
+            // unshadowed diffuse irradiance luminance, and recolor/damp specular & glare by visL
+            // so blocked lights aligned with the reflection vector cannot leak specular hotspots.
+            const float visL = clamp(dot(visRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            const vec3 diffAlbedo = pbr ? (ll_base * (1.0 - 0.04) * (1.0 - metal)) : ll_base;
+            const vec3 diffSh = diffAlbedo * (visRgb * dot(g_local_irr, vec3(0.2126, 0.7152, 0.0722)));
+            const vec3 specUnsh = max(local - g_local_diff, vec3(0.0));
+            vec3 specSh;
+            if (pbr)
+            {
+                const float baseL = max(dot(ll_base, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+                const vec3 mTint = mix(vec3(1.0), ll_base / baseL, metal);
+                specSh = mTint * (visRgb * (dot(specUnsh, vec3(0.2126, 0.7152, 0.0722)) * visL));
+            }
+            else
+            {
+                specSh = ls.spec * (visRgb * (g_local_spec_lum * visL));
+            }
+            local = diffSh + specSh;
+            glare *= visL * visL;
         }
         else
         {
@@ -17514,7 +17549,7 @@ void DEFER_MAIN()
             if (deferXluLightIn(P, lv))
             {
                 local *= lv.g;
-                glare *= lv.g;
+                glare *= lv.g * lv.g;
             }
         }
     }

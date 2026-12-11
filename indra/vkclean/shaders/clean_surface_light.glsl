@@ -622,8 +622,16 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
             pbrRt = CLEAN_REFL_RT_FWD(P);
 #endif
         }
-        // Single mirror-ray forward reflections lack GGX roughness blur: fade to prefiltered IBL on rough surfaces.
-        const float pbrRtW = pbrRt.a * smoothstep(0.45, 0.15, rough);
+        // Single mirror-ray forward reflections lack GGX roughness blur: fade to prefiltered IBL on rough surfaces
+        // and obey opaque GIX_CACHE_SPEC roughness cutoff on GI frames so blend skin/fabrics match adjacent opaque.
+        float pbrRtW = pbrRt.a * smoothstep(0.45, 0.15, rough);
+#ifdef CLEAN_GI_FORWARD
+        if (giFrameOn() && (gi.cfg.x & GI_F_ON) != 0u && (gi.xcfg.x & GIX_CACHE_SPEC) != 0u)
+        {
+            const float csCut = uintBitsToFloat(gi.xcfg.y);
+            pbrRtW *= 1.0 - smoothstep(0.75 * csCut, csCut, rough);
+        }
+#endif
 #ifdef CLEAN_REFL_ENV_FWD
         if (wSpec && pbrRtW < 0.999) radiance = CLEAN_REFL_ENV_FWD(s, P, R, radiance);
 #endif
@@ -684,7 +692,18 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
             legRt = CLEAN_REFL_RT_FWD(P);
 #endif
         }
-        const float glossRtW = legRt.a * smoothstep(0.55, 0.85, gloss);
+        float glossRtW = legRt.a * smoothstep(0.55, 0.85, gloss);
+        // Match opaque rtrMark legacy glossenv strength cutoff (stG = max3(spec) * glossW * 0.25) and
+        // GIX_CACHE_SPEC roughness cutoff so glossy avatar skin/areola overlays match adjacent opaque meshes.
+        const float stG = max(max(s.spec.r, s.spec.g), s.spec.b) * legacyGlossWeight(s) * 0.25;
+        glossRtW *= smoothstep(0.02, 0.04, stG);
+#ifdef CLEAN_GI_FORWARD
+        if (giFrameOn() && (gi.cfg.x & GI_F_ON) != 0u && (gi.xcfg.x & GIX_CACHE_SPEC) != 0u)
+        {
+            const float csCut = uintBitsToFloat(gi.xcfg.y);
+            glossRtW *= 1.0 - smoothstep(0.75 * csCut, csCut, 1.0 - gloss);
+        }
+#endif
 #ifdef CLEAN_REFL_ENV_FWD
         if (gloss > 0.0 && glossRtW < 0.999) glossenv = CLEAN_REFL_ENV_FWD(s, P, R, glossenv);
         if (envIntensity > 0.0 && legRt.a < 0.999) legacyenv = CLEAN_REFL_ENV_FWD(s, P, R, legacyenv);
