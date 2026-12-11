@@ -7681,7 +7681,7 @@ static bool buildVulkanWorldFrame(LLVKWorldFrame& wf)
                 }
             }
 
-            static LLCachedControl<F32> s_fade(gSavedSettings, "RenderVKDistanceFade", 0.15f);
+            static LLCachedControl<F32> s_fade(gSavedSettings, "RenderVKDistanceFade", 0.25f);
             static LLCachedControl<bool> s_hdr_on(gSavedSettings, "RenderHDREnabled", true);
             static LLCachedControl<F32> s_sun_scale(gSavedSettings, "RenderSkySunlightScale", 1.5f);
             static LLCachedControl<F32> s_sun_hdr_scale(gSavedSettings, "RenderHDRSkySunlightScale", 1.5f);

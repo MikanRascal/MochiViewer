@@ -154,14 +154,15 @@ void LLCleanRendererVK::physSkyFill(VKSSRInfo& si)
     static LLCachedControl<bool> on_setting(gSavedSettings, "RenderVKPhysicalSky", true);
 
     std::memset(si.physky, 0, sizeof(si.physky));
-    // SPACE AT ALTITUDE (slspacealt.h): this frame's amount, for every sky (frame info night[1].w).
-    // LL's random stars (physical night off) show by day up there.
-    // SKY ALTITUDE OFFSET (RenderVKSkyAltitudeOffset): the sky and atmosphere see the camera that
-    // many metres lower (space amount, sky viewer, aerial perspective: clean_medium.glsl cmPlanet).
+    // SPACE AT ALTITUDE (slspacealt.h): disabled by default (RenderVKSpaceAtAltitude=false) so
+    // high-altitude SL skyboxes keep their parcel EEP sky and clouds without manual offset tuning.
+    // SKY ALTITUDE OFFSET (RenderVKSkyAltitudeOffset): manual override (or automatic skybox anchor).
+    static LLCachedControl<bool> space_setting(gSavedSettings, "RenderVKSpaceAtAltitude", false);
     static LLCachedControl<F32> offset_setting(gSavedSettings, "RenderVKSkyAltitudeOffset", 0.f);
-    const float sky_offset = std::clamp(static_cast<float>(offset_setting), 0.f, 4096.f);
+    const float sky_offset = slSkyEffectiveAltitudeOffset(
+        si.cam_origin[2], static_cast<float>(offset_setting), static_cast<bool>(space_setting));
     const float sky_z = std::max(si.cam_origin[2] - sky_offset, 0.f);
-    const float space = slSpaceUpdate(sky_z);
+    const float space = slSpaceUpdate(space_setting ? sky_z : 0.f);
     si.night[1][3] = space;
     if (space > 0.f) si.bodies[7][0] = std::max(si.bodies[7][0], 0.5f * space);
     const float* a = si.atmos;

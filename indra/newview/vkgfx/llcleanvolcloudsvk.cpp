@@ -13,6 +13,7 @@
 #include "llerror.h"
 #include "llviewercontrol.h"
 #include "llagent.h"
+#include "slspacealt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -598,6 +599,7 @@ bool LLCleanVolCloudsVK::prepare(const Frame& f)
 {
     static LLCachedControl<U32> s_quality(gSavedSettings, "RenderVKVolCloudQuality", 2);
     static LLCachedControl<F32> s_alt(gSavedSettings, "RenderVKVolCloudAltitude", 1500.f);
+    static LLCachedControl<bool> s_space_alt(gSavedSettings, "RenderVKSpaceAtAltitude", false);
     static LLCachedControl<F32> s_sky_offset(gSavedSettings, "RenderVKSkyAltitudeOffset", 0.f);
     static LLCachedControl<F32> s_thick(gSavedSettings, "RenderVKVolCloudThickness", 1500.f);
     static LLCachedControl<bool> s_shadows(gSavedSettings, "RenderVKVolCloudShadows", true);
@@ -625,8 +627,9 @@ bool LLCleanVolCloudsVK::prepare(const Frame& f)
         mHistValid=false; mPanoRow=0; mPanoFilled=0;
     }
 
-    // RenderVKSkyAltitudeOffset: the sky sees the camera that much lower, so the layer rises by it.
-    const float base = (float)s_alt + llclamp((F32)s_sky_offset, 0.f, 4096.f);
+    // Anchor the cloud shell above high-altitude skyboxes when Space at Altitude is off.
+    const float eff_offset = slSkyEffectiveAltitudeOffset(f.camTime[2], (F32)s_sky_offset, (bool)s_space_alt);
+    const float base = (float)s_alt + eff_offset;
     const float top = base + llclamp((F32)s_thick, 100.f, 10000.f);
     const double tile = kTilePerScale * llclamp((double)f.clouds[3], 0.05, 3.0) * llclamp((double)(F32)s_scale, 0.1, 10.0);
     const double basePeriod = tile / std::max(1.0, std::round(tile / kBasePeriod));

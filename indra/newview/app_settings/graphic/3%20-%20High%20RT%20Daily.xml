@@ -125,7 +125,7 @@
       <key>Type</key>
       <string>F32</string>
       <key>Value</key>
-      <real>128.0</real>
+      <real>256.0</real>
     </map>
     <key>RenderFlexTimeFactor</key>
     <map>
@@ -701,7 +701,7 @@
       <key>Type</key>
       <string>F32</string>
       <key>Value</key>
-      <real>0.15</real>
+      <real>0.25</real>
     </map>
     <key>RenderVKVolumetricClouds</key>
     <map>

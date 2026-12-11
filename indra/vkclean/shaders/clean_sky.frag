@@ -307,14 +307,9 @@ void main()
 #endif
     }
     vec3 c = skyResolve(cloudComposite(skyBodiesComposite(skySceneryPre(dir), dir), dir));
-    // WEATHER (#783 M2, LLCleanWeatherVK; zeros without weather): cloud and rain darken the sky a
-    // little (ssr.weather[9].w); a lightning flash brightens it, most toward the strike.
-    if (ssr.weather[9].w > 0.0) c *= 1.0 - ssr.weather[9].w;
-    if (ssr.weather[8].w > 0.0)
-    {
-        const float toward = max(dot(dir, ssr.weather[9].xyz), 0.0);
-        c += ssr.weather[8].rgb * (0.25 + 0.75 * toward * toward * toward) * 0.6;
-    }
+    // WEATHER (#783 M2, LLCleanWeatherVK; zeros without weather): cloud and rain darken the sky
+    // (ssr.weather[9].w); horizonWater applies the same factor so the horizon stays continuous.
+    if (ssr.weather[9].w > 0.0) c *= 1.0 - clamp(ssr.weather[9].w, 0.0, 0.9);
     // Volumetric clouds (#719): the main view marches + composites them after pass 1; the
     // mirror's sky takes the panorama (no-op unless the layer is live).
 #ifndef CLEAN_SKY_MAIN
@@ -341,6 +336,12 @@ void main()
     {
         float w = horizonWaterAmount(water_dir);
         if (w > 0.0) c = mix(c, horizonWater(water_dir, ray_origin_z - waterHeight()), w);
+    }
+    if (ssr.weather[8].w > 0.0)
+    {
+        const float toward = max(dot(dir, ssr.weather[9].xyz), 0.0);
+        c += ssr.weather[8].rgb * (0.25 + 0.75 * toward * toward * toward) * 0.6
+           * smoothstep(-0.15, 0.02, dir.z);
     }
     // Underwater: open-water directions with no geometry are water, not sky -- LL's
     // water-haze pass fogs these far pixels fully. (Upward directions are covered by

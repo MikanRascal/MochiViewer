@@ -189,6 +189,7 @@ vec3 cloudComposite(vec3 pre, vec3 dir_world)
     alpha1 = 1.0 - alpha1 * alpha1;
     alpha1 = 1.0 - alpha1 * alpha1;
     alpha1 *= altitude_blend_factor;
+    alpha1 *= smoothstep(0.0, 0.04, d.y);   // fade 2D clouds into horizon haze to prevent a hard horizon cut
     alpha1 *= 1.0 - spaceAmount();   // space at altitude: the dome layer is always overhead; above the clouds it fades
     alpha1 = clamp(alpha1, 0.0, 1.0);
     // No cloud in this direction: the result is mix(pre, ..., 0) = pre. Leave before the layer's

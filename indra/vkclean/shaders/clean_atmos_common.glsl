@@ -659,7 +659,7 @@ vec3 skyColor(vec3 dir_world)
 float atmosFadeFactor(float view_depth, float far_clip, float frac)
 {
     float x = clamp((view_depth - far_clip * (1.0 - frac)) / max(far_clip * frac, 1e-3), 0.0, 1.0);
-    return x * x * x;
+    return x * x;
 }
 
 // What a fading fragment dissolves into. At or above the horizon the sky is what lies
@@ -687,7 +687,7 @@ bool camUnderwater();
 float waterHeight();
 // Positive smoothstep bounds are required by GLSL. Keep the join narrow (~0.06 degrees):
 // a fixed 0.57-degree strip of surface haze reads as a second horizon from altitude.
-float horizonWaterAmount(vec3 dir) { return smoothstep(0.0, 0.001, -dir.z); }
+float horizonWaterAmount(vec3 dir) { return smoothstep(0.0, 0.002, -dir.z); }
 vec3 horizonWater(vec3 dir_world, float cam_above_water);
 
 vec3 atmosFadeTarget(vec3 rel, float cam_z)
@@ -695,7 +695,7 @@ vec3 atmosFadeTarget(vec3 rel, float cam_z)
 #ifdef CLEAN_ABL_FADE_TARGET   // (spv_attrib.py measuring stub)
     return vec3(0.1);
 #endif
-    vec3 sky = skyColor(rel);
+    vec3 sky = skyColor(rel) * (1.0 - clamp(ssr.weather[9].w, 0.0, 0.9));
     vec3 dir = rel / max(length(rel), 1e-4);
     if (!camUnderwater() && cam_z > waterHeight())
     {
@@ -714,7 +714,7 @@ vec3 atmosFadeTarget(vec3 rel, vec3 additive, vec3 atten, float cam_z)
 #ifdef CLEAN_ABL_FADE_TARGET   // (spv_attrib.py measuring stub)
     return vec3(0.1);
 #endif
-    vec3 sky = skyColor(rel);
+    vec3 sky = skyColor(rel) * (1.0 - clamp(ssr.weather[9].w, 0.0, 0.9));
     vec3 dir = rel / max(length(rel), 1e-4);
     if (!camUnderwater() && cam_z > waterHeight())
     {
@@ -803,13 +803,18 @@ vec3 horizonWater(vec3 dir_world, float cam_above_water)
     vec3 mirrored = normalize(vec3(d.xy, c));
     float F = 0.02 + 0.98 * pow(1.0 - c, 5.0);
     float hz = length(d.xy);
-    vec3 horizon = vec3(hz > 1e-6 ? d.xy / hz : vec2(1.0, 0.0), 0.0);
+    // Keep the horizon sample slightly above d.z = 0 so sky-view / sky-prefix LUTs do not straddle
+    // the v = 0.5 below/above-horizon texel boundary, and apply weather sky darkening to match sky.
+    vec3 horizon = normalize(vec3(hz > 1e-6 ? d.xy / hz : vec2(1.0, 0.0), 1e-4));
     vec3 skyM = vec3(0.0), skyH = vec3(0.0);
     [[dont_unroll]] for (uint k = 0u; k < 2u; ++k)
     {
         const vec3 s = skyColor(k == 0u ? mirrored : horizon);
         if (k == 0u) skyM = s; else skyH = s;
     }
+    const float wxDark = 1.0 - clamp(ssr.weather[9].w, 0.0, 0.9);
+    skyM *= wxDark;
+    skyH *= wxDark;
     vec3 col = mix(atmosSrgbToLinear(ssr.water[4].rgb), skyM, F);
     vec3 T;
 #if defined(CLEAN_HORIZON_WATER_CM) || defined(CLEAN_MEDIUM_INLINE)

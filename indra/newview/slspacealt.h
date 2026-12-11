@@ -72,4 +72,19 @@ inline float slSpaceUpdate(float cam_z)
     return slSpaceAmountRef() = s;
 }
 
+// Effective altitude offset (m) subtracted from camera Z for physical sky and clouds.
+// When space_at_altitude is false, skyboxes above 250 m stay anchored near ground-level
+// atmosphere (quantized to 10 m steps so LUT keys do not rebuild while walking) unless
+// the user already set a larger manual RenderVKSkyAltitudeOffset.
+inline float slSkyEffectiveAltitudeOffset(float cam_z, float manual_offset, bool space_at_altitude)
+{
+    float off = std::clamp(manual_offset, 0.f, 4096.f);
+    if (!space_at_altitude && std::isfinite(cam_z) && cam_z > 250.f)
+    {
+        const float auto_off = std::floor((cam_z - 250.f) * 0.1f) * 10.f;
+        off = std::max(off, std::clamp(auto_off, 0.f, 4096.f));
+    }
+    return off;
+}
+
 #endif // SL_SPACEALT_H
