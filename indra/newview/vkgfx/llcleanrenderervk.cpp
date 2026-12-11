@@ -23116,11 +23116,11 @@ void LLCleanRendererVK::recordMirror(VkCommandBuffer cmd, const VKCullPush& cull
                 if (l > 1e-9) { fwd[0] /= l; fwd[1] /= l; fwd[2] /= l; } else { fwd[0] = 0.0; fwd[1] = 1.0; fwd[2] = 0.0; }
             }
             float nearD = 0.25f, farD = mLightInfoCPU.zinfo[1];
-            float frontA = 0.35f, frontR = 0.05f;
+            float frontA = 0.1f, frontR = 0.05f;
 #if defined(LL_HAS_CLEAN_PIPELINE)
             static LLCachedControl<F32> s_bs_near(gSavedSettings, "RenderVKBlendSplitNear", 0.25f);
             static LLCachedControl<F32> s_bs_far(gSavedSettings, "RenderVKBlendSplitFar", 0.f);
-            static LLCachedControl<F32> s_bs_fa(gSavedSettings, "RenderVKBlendSplitFrontAlpha", 0.35f);
+            static LLCachedControl<F32> s_bs_fa(gSavedSettings, "RenderVKBlendSplitFrontAlpha", 0.1f);
             static LLCachedControl<F32> s_bs_fr(gSavedSettings, "RenderVKBlendSplitFrontReflect", 0.05f);
             nearD = llclamp((F32)s_bs_near, 0.05f, 4.f);
             if ((F32)s_bs_far > 0.f) farD = s_bs_far;
@@ -50519,7 +50519,6 @@ gbufRigScope.end();
     bool avDepthEarlyDone = false;
     bool avDepthReadOnly = false;
     bool avDepthLateCopied = false;
-    bool mbMomAvDepthDone = false;
     auto avDepthEarlyWant = [&]() -> bool
     {
         return mAvDepthNow && mBlendGbufNow && asyncLayoutsGfx && !mSnapMatteSeq && !stereoActive()
@@ -52089,7 +52088,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         static LLCachedControl<F32> s_bs_far(gSavedSettings, "RenderVKBlendSplitFar", 0.f);
         static LLCachedControl<U32> s_bs_vol_q(gSavedSettings, "RenderVKBlendSplitVolumeQuality", 0);
         const uint32_t frontMode = mBsFrontMode;   // (resolved before the alpha sort: 3 Automatic is 1 or 2 here)
-        static LLCachedControl<F32> s_bs_fa(gSavedSettings, "RenderVKBlendSplitFrontAlpha", 0.35f);
+        static LLCachedControl<F32> s_bs_fa(gSavedSettings, "RenderVKBlendSplitFrontAlpha", 0.1f);
         static LLCachedControl<F32> s_bs_fr(gSavedSettings, "RenderVKBlendSplitFrontReflect", 0.05f);
         static LLCachedControl<F32> s_bs_tw(gSavedSettings, "RenderVKBlendSplitTemporal", 0.1f);
         static LLCachedControl<bool> s_bs_probes(gSavedSettings, "RenderVKBlendSplitProbes", true);
@@ -52420,7 +52419,6 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
     bool mbEarlyPostDone = false;
     bool mbEarlyMerged = false;
     bool mbParamsDone = false;
-    bool mbMomDepthDone = false;
     bool bsVolEarlyDone = false;
     // Conservative zero-lag CPU per-side rigged-alpha occupancy against mWater[15] (matches
     // clean_alpha_sort.comp / clean_cluster_alpha.comp water-plane split).
@@ -52553,24 +52551,6 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             prm.flags[3] = 1u;
             mAlphaMB->writeParams(cmd, prm);
         }
-        if (!mbMomDepthDone)
-        {
-            bindDrawSets(cmd, dsets);
-            pushMainView(cmd, mDrawLayout, drawPush);
-            mAlphaMB->recordMomentsDepth(cmd);
-            mbMomDepthDone = true;
-        }
-        const bool rigMomentsOverAv = (rigDoPre || rigDoSide) && mAvDepthNow && avDepthReadOnly && mAvDepth.view
-                                   && (!mAlphaMB->half() || mAlphaMB->momentsAvDepthView() != VK_NULL_HANDLE);
-        if (rigMomentsOverAv && mAlphaMB->half() && !mbMomAvDepthDone)
-        {
-            bindDrawSets(cmd, dsets);
-            pushMainView(cmd, mDrawLayout, drawPush);
-            pushPad0(kPushAvDepthPre);
-            mAlphaMB->recordMomentsAvDepth(cmd);
-            pushPad0(0u);
-            mbMomAvDepthDone = true;
-        }
         {
             LLCleanRendererVK::GpuPassScope scope(*this, cmd, post ? "g_p2_mb_moments_post" : "g_p2_mb_moments");
             mAlphaMB->beginMoments(cmd);
@@ -52584,28 +52564,11 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
             if (merged)
                 bucketDraw(cmd, mCmd[BUCKET_ALPHA].buffer, 0, mCounters.buffer, (uint32_t)BUCKET_ALPHA * sizeof(uint32_t), mdiMaxSlot(BUCKET_ALPHA), sizeof(DrawCmd));
             bucketDraw(cmd, buf, 0, mCounters.buffer, ctr * sizeof(uint32_t), mdiMaxSlot(ctr), sizeof(DrawCmd));
-            if (rigMomentsOverAv)
-            {
-                mAlphaMB->endMoments(cmd, false);
-                const VkImageView avMomView = mAlphaMB->half() ? mAlphaMB->momentsAvDepthView() : mAvDepth.view;
-                mAlphaMB->resumeMomentsOver(cmd, avMomView, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
-                bindDrawSets(cmd, dsets);
-                mAlphaMB->bindSet(cmd);
-                const uint32_t rigMomPad = (mBlendGbufNow ? kPushBlendGbuf : 0u) | kPushMbExactDepth;
-                if (rigDoPre)
-                    rigDrawBufM(mAlphaMB->momentsRigPipe(), rigMomPad, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
-                if (rigDoSide)
-                    rigDrawBufM(mAlphaMB->momentsRigPipe(), rigMomPad, rbuf, rctr);
-                mAlphaMB->endMoments(cmd, true);
-            }
-            else
-            {
-                if (rigDoPre)
-                    rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
-                if (rigDoSide)
-                    rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, rbuf, rctr);
-                mAlphaMB->endMoments(cmd, true);
-            }
+            if (rigDoPre)
+                rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, mCmd[BUCKET_R_ALPHA].buffer, (uint32_t)BUCKET_R_ALPHA);
+            if (rigDoSide)
+                rigDrawBufM(mAlphaMB->momentsRigPipe(), mBlendGbufNow ? kPushBlendGbuf : 0u, rbuf, rctr);
+            mAlphaMB->endMoments(cmd, true);
         }
         gpuSubMark(cmd, post ? "g_p2_mb_moments_post" : "g_p2_mb_moments");
         {

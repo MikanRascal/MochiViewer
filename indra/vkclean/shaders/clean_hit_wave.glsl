@@ -280,9 +280,12 @@ bool rfwLayerGen(uint base, uint e, ivec2 hp, out uvec4 a, out uvec4 b, out uvec
     const float hdist = uintBitsToFloat(q5.x), alpha = uintBitsToFloat(q5.y), pa = uintBitsToFloat(q6.y);
     const RtLitSurface ls = rtLitUnpack(hitRead(base + 1u), hitRead(base + 2u), hitRead(base + 3u), hitRead(base + 4u));
     const vec3 V = -dir;
-    vec3 ngf = dot(ls.Ng, V) < 0.0 ? -ls.Ng : ls.Ng;
+    const bool flipNg = dot(ls.Ng, V) < 0.0;
+    vec3 ngf = flipNg ? -ls.Ng : ls.Ng;
     vec3 hitP = ls.P;   // (a water hit: moved onto the waves below)
-    const vec3 nf = dot(ls.N, V) < 0.0 ? -ls.N : ls.N;
+    // Flip shading normal with geometric normal only; flipping ls.N independently on grazing curved
+    // silhouettes inverts it into the back hemisphere for GI cache lookups and local-light shadow ratios.
+    const vec3 nf = flipNg ? -ls.N : ls.N;
     uint flags = RFW_LAYER;
     vec4 giv = vec4(0.0), lv = vec4(0.0);
     // (#1713 A7) the GI layer receiver at this texel (the fused GI LAYER kernel's camera ray found this same layer)
@@ -304,6 +307,9 @@ bool rfwLayerGen(uint base, uint e, ivec2 hp, out uvec4 a, out uvec4 b, out uvec
     if (light)
     {
         RtLitSurface w = ls;
+        // Split front layers are depth-reconstructed and can sit 1 mm above rigged opaque bodies whose BLAS
+        // lags by up to RT_RIG_STALE_MAX (0.002 m); lift shadow-ray receiver P along ngf to avoid self-shadowing.
+        if ((q0.w & RFW_SPLIT) != 0u) w.P += ngf * (rtReceiverErr(hdist) + 0.002);
         w.model = RT_SURF_LEGACY;
         w.N = nf; w.Ng = ngf; w.Nv = dot(ls.Nv, V) < 0.0 ? -ls.Nv : ls.Nv;
         w.base = vec4(1.0);
@@ -380,7 +386,7 @@ bool rfwLayerGen(uint base, uint e, ivec2 hp, out uvec4 a, out uvec4 b, out uvec
     imageStore(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_REFL)), vec4(0.0));
     imageStore(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_GI)), giv);
     imageStore(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_LIGHT)), lv);
-    imageStore(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_NG)), vec4(ngf, 0.0));
+    imageStore(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_NG)), vec4(gbOctEncode(ngf), 2047.0, 1.0));
     return light;
 }
 #endif
@@ -404,25 +410,34 @@ void rfwLayerFinish(uint base, ivec2 hp)
         vec3 tint;
         sv = clamp(vqHitSunVis(w.P, tint), 0.0, 1.0);
     }
-    const float lu = rtsLum(vqHitLocalSum());
-    const float ratio = lu > 1e-6 ? clamp(rtsLum(vqHitLocal()) / lu, 0.0, 1.0) : 1.0;
+    const vec3 unsh = vqHitLocalSum();
+    const vec3 sh = vqHitLocal();
+    const float lu = rtsLum(unsh);
+    // Default unlit/back-facing texels (lu <= 1e-6) to 0 instead of 1 so curved shadow terminators
+    // do not inject unshadowed 1.0 ratios into the 3x3 resolve filter or across bump-mapped edges.
+    const float ratio = lu > 1e-6 ? clamp(rtsLum(sh) / lu, 0.0, 1.0) : 0.0;
+    const vec3 rRgb = vec3(
+        unsh.r > 1e-6 ? clamp(sh.r / unsh.r, 0.0, 1.0) : ratio,
+        unsh.g > 1e-6 ? clamp(sh.g / unsh.g, 0.0, 1.0) : ratio,
+        unsh.b > 1e-6 ? clamp(sh.b / unsh.b, 0.0, 1.0) : ratio);
     float ov = 1.0;
     if (rtrOccOn())
     {
         float bt;
         vqHitOcc(ov, bt);
+        // Keep raw blocker occlusion without a far-field open-sky ramp: indoor walls past 0.5*L
+        // are solid blockers and must not leak outdoor sky color into blend ambient/specular.
         ov = clamp(ov, 0.0, 1.0);
-        // (#1499) blockers past the GI ray length lie in the probes' far field; near indoor walls stay 0.
-        // Inside an enclosing skybox (gi.prm.w > 0.5), no ray reaches open outdoor sky: keep raw blocker occlusion.
-        if (gi.prm.w < 0.5)
-        {
-            const float L = max(gi.prm.z, 1.0);
-            const float open = bt < 1e29 ? clamp((bt - 0.5 * L) / (0.5 * L), 0.0, 1.0) : 0.0;
-            ov = ov + (1.0 - ov) * open;
-        }
     }
     const vec4 lv = vec4(sv, ratio, ov, raw.a);
     imageStore(uRtFwd, DS_TEXEL(row), any(isnan(lv)) || any(isinf(lv)) ? vec4(1.0, 1.0, 1.0, 1e-3) : lv);
+    // Pack per-channel RGB local visibility ratio into RFW_ROW_NG.zw alongside oct-encoded ngf in .xy
+    // (0..2047 is exact in float16: 5-bit R + 6-bit G in .z, full half-float B in .w).
+    const ivec2 ngRow = rfwRow(hp, RFW_ROW_NG);
+    const vec2 ngOct = imageLoad(uRtFwd, DS_TEXEL(ngRow)).xy;
+    const vec3 rc = (any(isnan(rRgb)) || any(isinf(rRgb))) ? vec3(1.0) : clamp(rRgb, vec3(0.0), vec3(1.0));
+    const float pkRG = float(uint(rc.r * 31.0 + 0.5) * 64u + uint(rc.g * 63.0 + 0.5));
+    imageStore(uRtFwd, DS_TEXEL(ngRow), vec4(ngOct, pkRG, rc.b));
 }
 #endif
 #if CLEAN_SHARED_HIT == 5

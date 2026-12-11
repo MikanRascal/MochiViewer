@@ -249,8 +249,6 @@ vec3  g_emis_texel   = vec3(-1.0);
 float g_mb_T = 1.0;
 float g_mb_tier = 1.0;
 float g_mb_k = 1.0;
-vec4  g_mb_hc = vec4(3.0);
-bool  g_mb_hc_ok = false;
 float g_mb_vz = 0.0;
 float g_mb_z = 0.0;
 bool  g_mb_vz_ok = false;
@@ -467,8 +465,10 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // materialF's glare lifts a fully transparent texel's coverage under a highlight
     // (clear glass that shows only its glints, #470; see lightSurface).
 #ifndef CLEAN_GBUFFER
-    const bool glareCapable = (m.flags & 64u) == 0u && V_NOT_TERRAIN
-        && (m.spec_color_gloss.a > 0.0 || ((m.flags & 16u) != 0u && m.emissive_factor.a > 0.0))
+    const bool glareEnv = (m.flags & 16u) != 0u && m.emissive_factor.a > 0.0;
+    const bool glareAvatarMask = (v_flags & (1u | 512u)) != 0u && (m.flags & 1u) != 0u && !glareEnv;
+    const bool glareCapable = (m.flags & 64u) == 0u && V_NOT_TERRAIN && !glareAvatarMask
+        && (m.spec_color_gloss.a > 0.0 || glareEnv)
         && m.base_color_factor.a * v_tint.a >= (1.0 / 255.0);
     // A GLOWING face keeps running only where its GLOW shows: its glow coverage is main's glow_a -- legacy: the
     // material factor's alpha x the TEXEL's alpha, NOT the face (tint) alpha (#26: a 100 % transparent prim with
@@ -665,10 +665,12 @@ bool decodeSurface(Material m, out SurfaceLit s, out float alpha, out vec4 hud)
     // Legacy materials carry env intensity in emissive_factor.a (LLCleanMaterialStore).
     s.env = ((m.flags & 16u) != 0u) ? m.emissive_factor.a * spec_tex.a : 0.0;
     if (litDbg(LDBG_NO_LEGACY_ENV)) s.env = 0.0;
-    // Alpha-blend legacy faces: LL materialF's glare lifts the coverage under specular
-    // highlights / shiny reflections (lightSurface): al = max(texel alpha, glare) x the
-    // face (vertex) alpha. Terrain is never alpha-blended.
-    if ((v_flags & 2u) != 0u && !terrain) s.glareA = m.base_color_factor.a * v_tint.a;
+    // Alpha-blend legacy faces: LL materialF's glare lifts coverage under specular highlights /
+    // shiny reflections on clear glass. Textured non-shiny rigged/worn avatar blend faces use
+    // texel alpha as a feathered coverage mask (hair cards, skin/nipple overlays, makeup), so
+    // skip glare alpha lifting there to prevent solid opaque specular disks over feathered edges.
+    const bool avatarFeathered = (v_flags & (1u | 512u)) != 0u && (m.flags & 1u) != 0u && s.env == 0.0;
+    if ((v_flags & 2u) != 0u && !terrain && !avatarFeathered) s.glareA = m.base_color_factor.a * v_tint.a;
     return true;
 }
 
@@ -895,6 +897,8 @@ layout(location = 4) out uvec4 outBsKey;
 // the depth test ahead of the shader: a layer the cutoff hides never launches it.
 #if defined(CLEAN_MB_MOMENTS) || defined(CLEAN_MB_SHADE)
 #include "clean_mboit.glsl"
+#endif
+#ifdef CLEAN_MB_SHADE
 layout(early_fragment_tests) in;
 #endif
 
@@ -1150,18 +1154,6 @@ bool mbDepthKeep()
 // Half-resolution moment fetch with single-layer fast path via L1-cached R32F uMbHalfCut:
 // returns false when all 4 neighbor moment texels are empty (3.0) or single-layer (2.5),
 // skipping all 8 MomA/MomB fetches, uMbNearFn, log(), and the Hankel solve (T = 1.0).
-vec4 mbHalfCut4(ivec2 px)
-{
-    const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
-    if (mb.sizes.z >= 2u)
-        return textureGather(uMbHalfCut, (vec2(px) + 0.5) * 0.5 / vec2(ms), 0);
-    const vec2 u = (vec2(px) + 0.5) * 0.5 - 0.5;
-    const ivec2 b = ivec2(floor(u));
-    return vec4(texelFetch(uMbHalfCut, clamp(b, ivec2(0), ms - 1), 0).r,
-                texelFetch(uMbHalfCut, clamp(b + ivec2(1, 0), ivec2(0), ms - 1), 0).r,
-                texelFetch(uMbHalfCut, clamp(b + ivec2(0, 1), ivec2(0), ms - 1), 0).r,
-                texelFetch(uMbHalfCut, clamp(b + ivec2(1, 1), ivec2(0), ms - 1), 0).r);
-}
 bool mbMomentsHalfNeedSolve(ivec2 px, out vec4 A, out vec4 B)
 {
     const ivec2 ms = ivec2(mb.sizes.x & 0xFFFFu, mb.sizes.x >> 16u);
@@ -1169,11 +1161,7 @@ bool mbMomentsHalfNeedSolve(ivec2 px, out vec4 A, out vec4 B)
     if (mb.sizes.z >= 2u)
     {
         const vec2 uv = (vec2(px) + 0.5) * 0.5 / vec2(ms);
-#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
-        const vec4 hc = g_mb_hc_ok ? g_mb_hc : textureGather(uMbHalfCut, uv, 0);
-#else
         const vec4 hc = textureGather(uMbHalfCut, uv, 0);
-#endif
         if (min(min(hc.x, hc.y), min(hc.z, hc.w)) >= 2.25) return false;
         A = textureLod(uMbMomA, uv, 0.0);
         B = textureLod(uMbMomB, uv, 0.0);
@@ -1185,16 +1173,10 @@ bool mbMomentsHalfNeedSolve(ivec2 px, out vec4 A, out vec4 B)
     const ivec2 t1 = clamp(b + ivec2(1, 0), ivec2(0), ms - 1);
     const ivec2 t2 = clamp(b + ivec2(0, 1), ivec2(0), ms - 1);
     const ivec2 t3 = clamp(b + ivec2(1, 1), ivec2(0), ms - 1);
-#if defined(CLEAN_MB_SHADE) && defined(CLEAN_BLEND_SPLIT)
-    const vec4 hc = g_mb_hc_ok ? g_mb_hc : vec4(texelFetch(uMbHalfCut, t0, 0).r, texelFetch(uMbHalfCut, t1, 0).r,
-                                                texelFetch(uMbHalfCut, t2, 0).r, texelFetch(uMbHalfCut, t3, 0).r);
-    const float c0 = hc.x, c1 = hc.y, c2 = hc.z, c3 = hc.w;
-#else
     const float c0 = texelFetch(uMbHalfCut, t0, 0).r;
     const float c1 = texelFetch(uMbHalfCut, t1, 0).r;
     const float c2 = texelFetch(uMbHalfCut, t2, 0).r;
     const float c3 = texelFetch(uMbHalfCut, t3, 0).r;
-#endif
     if (min(min(c0, c1), min(c2, c3)) >= 2.25) return false;
     const vec2 f = u - vec2(b);
     const float w0 = (1.0 - f.x) * (1.0 - f.y);
@@ -1269,9 +1251,10 @@ void mbMomentsMain()
     // still increment count (od = 0, near = 2.0) for active-tile detection.
     if (!hl_alpha && (v_flags & 2u) != 0u && base_a < (1.0 / 255.0))
     {
-        const bool glareCapable = (mflags & 64u) == 0u
-            && (materials[mid].spec_color_gloss.a > 0.0
-                || ((mflags & 16u) != 0u && materials[mid].emissive_factor.a > 0.0))
+        const bool glareEnv = (mflags & 16u) != 0u && materials[mid].emissive_factor.a > 0.0;
+        const bool glareAvatarMask = (v_flags & (1u | 512u)) != 0u && (mflags & 1u) != 0u && !glareEnv;
+        const bool glareCapable = (mflags & 64u) == 0u && !glareAvatarMask
+            && (materials[mid].spec_color_gloss.a > 0.0 || glareEnv)
             && face_a >= (1.0 / 255.0);
         const bool glowing = ((mflags >> 8u) & 0xFFu) != 0u;
         bool glowHidden = false;
@@ -1593,24 +1576,6 @@ void bsFrontMain(Material m)
 // the probes / SSR / RT reflections: deep layers have no sharp reflections), emissive; then the cell's tail (main).
 // No ray query, light loop, probe walk, GI read or froxel walk here.
 #ifdef CLEAN_MB_SHADE
-bool bsMbRiggedCutoffKeep()
-{
-    if (mb.flags.y != 0u && (mb.flags.x & MBD_NOCUT) == 0u && mb.sizes.z != 0u)
-    {
-        const ivec2 px = ivec2(gl_FragCoord.xy);
-        g_mb_hc = mbHalfCut4(px);
-        g_mb_hc_ok = true;
-        const float zc = max(max(g_mb_hc.x, g_mb_hc.y), max(g_mb_hc.z, g_mb_hc.w));
-        if (zc <= 1.0)
-        {
-            g_mb_vz = dot(v_world_pos - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
-            g_mb_z = mbWarpWith(g_mb_vz, mb.warp);
-            g_mb_vz_ok = true;
-            if (g_mb_z > zc) return false;
-        }
-    }
-    return true;
-}
 void bsMbPrepareT()
 {
     // MBOIT transmittance in front of this fragment from the moments; one shade pass.
@@ -1676,11 +1641,16 @@ vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
     const vec3 N = s.N;
     const vec3 L = atmosLightDir();
     const vec3 irr = bsShIrradiance(cr, cg, cb, N);
-    const float nl = clamp(dot(N, L), 0.0, 1.0);
+    const float sunTerm = sunTerminatorG(N, s.Ng, L);
+    const float nl = clamp(dot(N, L), 0.0, 1.0) * sunTerm;
     g_bs_dbg_vol = irr + nl * sun;
     const vec3 R = reflect(-V, N);
-    // (the environment radiance in the probes' units: a uniform irradiance level reads back as itself)
-    const vec3 env = BS_A0 * bsShRadiance(cr, cg, cb, R);
+    // Roughness-blended dominant reflection direction bounded per channel by hemisphere irradiance:
+    // stops backlit local lights (irr == 0) from leaking grazing Fresnel rim glow without nonlinear SH steps.
+    const float rRough = (s.model == SURF_PBR) ? s.rough : (s.env > 0.0 ? 0.0 : clamp(1.0 - s.gloss, 0.0, 1.0));
+    const vec3 rdRaw = mix(R, N, rRough * rRough);
+    const vec3 Rd = dot(rdRaw, rdRaw) > 1e-8 ? normalize(rdRaw) : N;
+    const vec3 env = min(BS_A0 * bsShRadiance(cr, cg, cb, Rd), irr * mix(2.0, 1.0, rRough));
     vec3 color;
     if (s.model == SURF_PBR)
     {
@@ -1690,7 +1660,7 @@ vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
         float nlp; vec3 df, sp;
         llPunctual(diffuseColor, specularColor, s.rough, N, V, L, nlp, df, sp);
         color = irr * diffuseColor * s.ao
-              + clamp(nlp * (df + sp), vec3(0.0), vec3(10.0)) * sun * 3.0
+              + clamp(nlp * (df + sp), vec3(0.0), vec3(10.0)) * (sun * (3.0 * sunTerm))
               + env * EnvBRDFApprox(specularColor, s.rough, NdotV) * s.ao
               + s.emissive;
         return vec4(color, alpha);
@@ -1702,7 +1672,7 @@ vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
     {
         float slit;
         const float ss = legacySpecular(N, V, L, s.gloss, slit);
-        color += (slit * ss) * sun * s.spec;
+        color += (slit * ss * sunTerm) * sun * s.spec;
         float fresnel = clamp(1.0 + dot(-V, N), 0.3, 1.0);
         fresnel *= fresnel * legacyGlossWeight(s);
         color += env * 0.5 * s.spec * fresnel * max(vec3(1.0) - color, vec3(0.0)) * 0.5;
@@ -1851,23 +1821,12 @@ void main()
     if (!gl_FrontFacing && (v_flags & 256u) == 0u
         && ((v_flags & (REZFX_DYING | 1u)) != REZFX_DYING || rezfxSlotOf(v_flags) == 0u || v_rez_box.w < 0.5))
         discard;
-    // MBOIT: the same tolerance rule in both passes (mbDepthKeep), except rigged shade over
-    // mAvDepth (MB_EXACT_DEPTH_PUSH) already enforces exact depth in hardware early-Z and instead
-    // applies the conservative uMbHalfCut transmittance cutoff before decodeSurface().
-#ifdef CLEAN_MB_SHADE
+    // MBOIT: static passes enforce #731 tolerance in mbDepthKeep(); rigged shade over mAvDepth
+    // (MB_EXACT_DEPTH_PUSH) enforces exact depth in hardware early-Z without half-res cutoff discards.
     if ((g_draw_push.pad0 & MB_EXACT_DEPTH_PUSH) == 0u)
     {
         if (!mbDepthKeep()) discard;
     }
-#ifdef CLEAN_BLEND_SPLIT
-    else if (!bsMbRiggedCutoffKeep()) discard;
-#endif
-#else
-    if ((g_draw_push.pad0 & MB_EXACT_DEPTH_PUSH) == 0u)
-    {
-        if (!mbDepthKeep()) discard;
-    }
-#endif
     const bool blendSaved = false;
 #ifdef CLEAN_MB_MOMENTS
     mbMomentsMain();

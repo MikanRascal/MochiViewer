@@ -47,7 +47,7 @@ uint rtrLightCluster(vec3 P)
 // light over its whole reach (and kept its glare: a dark disc).
 #if DEFER_GI_TRACE
 #if DEFER_SHARED_HIT
-#define RTR_FIX_MAX (hitConsumerGi() ? gi.prm5.z : 0.0)
+#define RTR_FIX_MAX ((hitConsumerGi() || hitFrontLayer() || hitConsumerFront()) ? (gi.prm5.z > 0.0 ? gi.prm5.z : float((linfo.fwd.w >> 8u) & 0x3FFFFFu) * 0.001) : 0.0)
 #else
 #define RTR_FIX_MAX gi.prm5.z
 #endif

@@ -297,12 +297,8 @@ float blendHitOcc(SurfaceLit s, vec3 P)
 const float BLEND_HIT_FAR_RAMP = 0.5;
 float blendHitDiffuseVis()
 {
-    const float vis = max(g_bh_occ, 0.0);
-    if (gi.prm.w > 0.5) return vis;
-    const float L = max(gi.prm.z, 1.0);
-    const float open = g_bh_occ_t < 1e29 ? clamp((g_bh_occ_t - BLEND_HIT_FAR_RAMP * L) / ((1.0 - BLEND_HIT_FAR_RAMP) * L), 0.0, 1.0)
-                                          : 0.0;
-    return vis + (1.0 - vis) * open;
+    // Keep raw occlusion ray visibility so indoor room walls past 0.5*L do not leak outdoor sky ambient.
+    return max(g_bh_occ, 0.0);
 }
 // ... THE ENVIRONMENT: the ray mixes ESCAPED -- the probe / sky radiance, which hold the far field -- and BLOCKED --
 // R sees another surface whose light the probes do not know: the radiance cache at the layer (its share wf of the
@@ -310,9 +306,6 @@ float blendHitDiffuseVis()
 // not where the RT forward reflection traced this layer (its rays are occluded hits already).
 vec3 blendHitEnv(SurfaceLit s, vec3 P, vec3 R, vec3 rad)
 {
-#ifdef CLEAN_RT_FWD_AVAILABLE
-    if (g_rt_fwd_hit) return rad;
-#endif
     if (!blendHitOn() || !giFwdOn(s)) return rad;
     const float vis = max(g_bh_occ, 0.0);   // (traced by lightSurface before the reflections)
     giFwdCache(s, P);
@@ -619,13 +612,23 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
         }
         else if (needRad)
             radiance = iblSkyRadiance(N, R, rough, amblit,P);
+#if defined(CLEAN_REFL_RT_IN) || defined(CLEAN_REFL_RT_FWD)
+        vec4 pbrRt = vec4(0.0);
+        if (wSpec)
+        {
 #ifdef CLEAN_REFL_RT_IN
-        if (wSpec) { const vec4 ri = CLEAN_REFL_RT_IN(); radiance = mix(radiance, ri.rgb, ri.a); }
+            pbrRt = CLEAN_REFL_RT_IN();
+#else
+            pbrRt = CLEAN_REFL_RT_FWD(P);
 #endif
-#ifdef CLEAN_REFL_RT_FWD
-        if (wSpec) { const vec4 ri = CLEAN_REFL_RT_FWD(P); radiance = mix(radiance, ri.rgb, ri.a); }
-#endif
+        }
+        // Single mirror-ray forward reflections lack GGX roughness blur: fade to prefiltered IBL on rough surfaces.
+        const float pbrRtW = pbrRt.a * smoothstep(0.45, 0.15, rough);
 #ifdef CLEAN_REFL_ENV_FWD
+        if (wSpec && pbrRtW < 0.999) radiance = CLEAN_REFL_ENV_FWD(s, P, R, radiance);
+#endif
+        if (wSpec && pbrRtW > 0.0) radiance = mix(radiance, pbrRt.rgb, pbrRtW);
+#elif defined(CLEAN_REFL_ENV_FWD)
         if (wSpec) radiance = CLEAN_REFL_ENV_FWD(s, P, R, radiance);   // (a blend layer's own environment occlusion)
 #endif
 #ifdef CLEAN_REFL_RT_MARK
@@ -672,18 +675,23 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
         if (gloss > 0.0) glossenv = have ? prad : skyR;
         if (envIntensity > 0.0) legacyenv = have ? prad2 : skyR;
 #if defined(CLEAN_REFL_RT_IN) || defined(CLEAN_REFL_RT_FWD)
+        vec4 legRt = vec4(0.0);
         if (gloss > 0.0 || envIntensity > 0.0)
         {
 #ifdef CLEAN_REFL_RT_IN
-            const vec4 ri = CLEAN_REFL_RT_IN();
+            legRt = CLEAN_REFL_RT_IN();
 #else
-            const vec4 ri = CLEAN_REFL_RT_FWD(P);
+            legRt = CLEAN_REFL_RT_FWD(P);
 #endif
-            if (gloss > 0.0) glossenv = mix(glossenv, ri.rgb, ri.a);
-            if (envIntensity > 0.0) legacyenv = mix(legacyenv, ri.rgb, ri.a);
         }
-#endif
+        const float glossRtW = legRt.a * smoothstep(0.55, 0.85, gloss);
 #ifdef CLEAN_REFL_ENV_FWD
+        if (gloss > 0.0 && glossRtW < 0.999) glossenv = CLEAN_REFL_ENV_FWD(s, P, R, glossenv);
+        if (envIntensity > 0.0 && legRt.a < 0.999) legacyenv = CLEAN_REFL_ENV_FWD(s, P, R, legacyenv);
+#endif
+        if (gloss > 0.0 && glossRtW > 0.0) glossenv = mix(glossenv, legRt.rgb, glossRtW);
+        if (envIntensity > 0.0 && legRt.a > 0.0) legacyenv = mix(legacyenv, legRt.rgb, legRt.a);
+#elif defined(CLEAN_REFL_ENV_FWD)
         if (gloss > 0.0) glossenv = CLEAN_REFL_ENV_FWD(s, P, R, glossenv);   // (one ray for both: blendHitEnv)
         if (envIntensity > 0.0) legacyenv = CLEAN_REFL_ENV_FWD(s, P, R, legacyenv);
 #endif
@@ -1387,7 +1395,12 @@ vec4 lightSurface(SurfaceLit s, vec3 P, float alpha)
     g_haze_add = additive; g_haze_atten = atten; g_haze_ok = true;   // (#816: surfacePost's fade)
 #endif
     color = atmosClampHDR(color * (classic ? 1.1 : 1.0)) + local * (classic ? 0.9 : 1.0);
-    if (!cmOn() && !litDbg(LDBG_NO_HAZE))
+    // Stage C (DEFER_FLAG_XLU) writes un-hazed radiance; stage D applies bsTailApply once.
+    if (!cmOn() && !litDbg(LDBG_NO_HAZE)
+#ifdef CLEAN_SURFACE_XLU
+        && !g_xlu
+#endif
+        )
         color = atmosOrWaterFog(color, P, camPos, additive * g_haze_sky_k, atten);
     CLK_MARK(HAZE);
 #ifdef CLEAN_GI_FORWARD

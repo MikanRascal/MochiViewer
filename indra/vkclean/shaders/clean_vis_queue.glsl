@@ -79,6 +79,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer VqWords { ui
 // the entry's own bits (VQ_E_FLAGS)
 #define VQ_EF_NARROW  1u      // REQ predicts a traced sun ray: the later rays take the footprint cone (foot, spread 0)
 #define VQ_EF_WATER   2u      // a water hit: Ng = (0, 0, 1); its occlusion ray keeps the incoming cone
+#define VQ_EF_FRONT   8u      // RT FRONT round-1 layer: local-light rays include RT_MASK_BLEND casters
 #define VQ_EF_N_SHIFT 4u      // bits 4-6: the budget's rays n (<= K): picks 0 .. n - 1 hold shares
 #define VQ_EF_FIX0    65536u  // << j: pick j's light takes its own-fixture rule (rt_fix_*; RTR_FIX_MAX at REQ)
 // the region's layout (q[2].w)

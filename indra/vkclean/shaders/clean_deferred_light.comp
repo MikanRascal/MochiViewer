@@ -3586,6 +3586,7 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
     // tail-latency stalls on small reflection walk dispatches while keeping opaque, alpha-mask,
     // and translucent colored sun shadows intact.
     uint ef = (narrow ? VQ_EF_NARROW : 0u) | (water ? VQ_EF_WATER : 0u)
+            | (hitFrontLayer() ? VQ_EF_FRONT : 0u)
             | (isGi ? VQ_F_GI_SLIM
                     : ((rtSplitOn() ? VQ_F_SPLIT : 0u)
                        | ((rtBlendOpts() & 1u) != 0u ? VQ_F_PARITY : 0u)
@@ -3637,8 +3638,9 @@ void vqHitRequests(uvec4 r0, uvec4 r1, uvec4 r2, uvec4 r3, vec3 eye, vec3 Rin, u
     const bool giGate = isGi && gi.cfg.w != GI_DBG_LAMP;
     const float giHdr = giGate ? max(gi.prm6.w, 1e-6) : 1.0;
 #endif
-    // Reflection hit visual-floor gate (probe captures excluded): skip faint <1.5% secondary shadow rays.
-    const bool reflGate = !isGi && !hitConsumerProbe();
+    // Reflection hit visual-floor gate (probe captures and front blend layers excluded):
+    // skip faint <1.5% secondary shadow rays on reflection hits only.
+    const bool reflGate = !isGi && !hitConsumerProbe() && !hitFrontLayer();
     uint lightRays = 0u;
     [[unroll]] for (uint j = 0u; j < VQ_K_MAX; ++j)
     {
@@ -3824,6 +3826,49 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
     lv = clamp(c / w, vec4(0.0), vec4(1.0));
     return true;
 }
+// Per-channel RGB local-light visibility ratio written to row 15 by pass 14 resolve (prevents blocked colored
+// lights from leaking through a monochrome luminance ratio when mixed with visible lights).
+bool deferXluLocalVis(vec3 P, out vec3 visRgb)
+{
+    visRgb = vec3(1.0);
+    const ivec2 sz = textureSize(uRtFwdX, 0).xy;
+    if (sz.y < RFT_REGIONS) return false;
+    const ivec2 hsz = ivec2(sz.x, sz.y / RFT_REGIONS);
+    const float vz = dot(P - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
+    const vec2 u = (CLEAN_FRAG_XY - 1.0) * 0.5;
+    const ivec2 b = ivec2(floor(u));
+    const vec2 f = u - vec2(b);
+    vec3 c = vec3(0.0);
+    float w = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        const ivec2 o = ivec2(k & 1, k >> 1);
+        const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
+        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 15 * hsz.y), int(DEFER_LAYER)), 0);
+        if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
+        const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
+        if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
+        const float wk = max((o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y), 1e-3);
+        c += wk * r.rgb;
+        w += wk;
+    }
+    if (w > 0.0) { visRgb = clamp(c / w, vec3(0.0), vec3(1.0)); return true; }
+    for (int k = 0; k < 16; ++k)
+    {
+        const ivec2 o = ivec2(k & 3, k >> 2) - 1;
+        if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
+        const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
+        const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 15 * hsz.y), int(DEFER_LAYER)), 0);
+        if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
+        const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
+        if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
+        c += r.rgb;
+        w += 1.0;
+    }
+    if (!(w > 0.0)) return false;
+    visRgb = clamp(c / w, vec3(0.0), vec3(1.0));
+    return true;
+}
 #endif
 #if DEFER_AUX_BASE
 #if DEFER_XLU
@@ -3929,15 +3974,15 @@ bool deferXluSunVis(out float sv)
 }
 bool deferXluOcc(out float occA)
 {
-    if (!g_xlu || !g_xlu_lv_ok) return false;
-    occA = g_xlu_lv.b;
+    if (!g_xlu) return false;
+    occA = g_xlu_lv_ok ? g_xlu_lv.b : 0.0;
     return true;
 }
 // Occlude non-RT-reflected environment specular on GI frames (matching blendHitEnv): indoors (lv.b = 0)
-// replaces bright outdoor sky specular with local GI bounce; valid RT reflections (g_xlu_rt_hit) stay intact.
+// replaces bright outdoor sky specular with local GI bounce before smooth mirror RT reflections splice over.
 vec3 deferXluEnv(uint model, vec3 N, vec3 P, vec3 rad)
 {
-    if (!g_xlu || g_xlu_rt_hit || !g_xlu_lv_ok) return rad;
+    if (!g_xlu) return rad;
     if (!giFrameOn() || model == SURF_FULLBRIGHT || (gi.cfg.x & GI_F_ON) == 0u) return rad;
     vec3 E = vec3(0.0);
     float wf = 0.0;
@@ -3951,7 +3996,8 @@ vec3 deferXluEnv(uint model, vec3 N, vec3 P, vec3 rad)
     }
     E = max(E, vec3(0.0)) * max(gi.prm.x, 0.0);
     const vec3 bv = (atmosClassic() ? atmosLinearToSrgb(E) : E) * wf;
-    return mix(bv, rad, g_xlu_lv.b);
+    const float skyVis = g_xlu_lv_ok ? g_xlu_lv.b : 0.0;
+    return mix(bv, rad, skyVis);
 }
 #endif
 vec4 deferRtIn()
@@ -5760,6 +5806,7 @@ void rfwNoLayer(ivec2 hp)
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * 5)), vec4(0.0, 0.0, 0.0, -1.0));
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * 10)), vec4(0.0));   // (THE LAYER'S LIGHT: none)
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * int(11u + par))), vec4(0.0));
+        imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * RFW_ROW_NG)), vec4(0.0));
     }
 }
 #endif
@@ -9380,12 +9427,13 @@ void DEFER_MAIN()
         // (a pick's ray) the light's own fixture (REQ's RTR_FIX_MAX decision; its size gi.prm5.z, RenderVKReSTIRFixtureSize;
         // its centre: the hook)
         rt_fix_on = kind == VQ_K_LIGHT && (ef & (VQ_EF_FIX0 << (sel - VQ_SEL_K0))) != 0u;
-        rt_fix_max = gi.prm5.z;
+        rt_fix_max = gi.prm5.z > 0.0 ? gi.prm5.z : float((linfo.fwd.w >> 8u) & 0x3FFFFFu) * 0.001;
         rt_block_t = 1e30;   // (the occlusion ray: its blocker distance)
         uint wkind = (kind == VQ_K_OCC || giSlim || kind == VQ_K_REUSE) ? RT_WALK_VIS : RT_WALK_RGB;
         uint wmask = kind == VQ_K_OCC ? (RT_MASK_WORLD_BLOCK & ~RT_MASK_BLEND)
                    : (kind == VQ_K_REUSE ? (RT_MASK_SHADOW & ~RT_MASK_BLEND)
-                                         : (giSlim ? (RTR_PROJ_MASK & ~RT_MASK_BLEND) : RTR_PROJ_MASK));
+                                         : (giSlim ? (RTR_PROJ_MASK & ~RT_MASK_BLEND)
+                                                   : ((ef & VQ_EF_FRONT) != 0u ? RT_MASK_SHADOW : RTR_PROJ_MASK)));
         rt_walk_why = 0u;
 
         // Compute ray origin/dir/tmax + flags once, then invoke rtVisQueued at ONE single call site
@@ -9638,8 +9686,9 @@ bool rfsWaterBand(float z0, float z1)
 #define RFS_KEY_REFLECT 0x00080000u   // (clean_bs_common.glsl BSK_REFLECT)
 // The split's layer at render pixel px along the texel's camera ray R: its distance (the point of the ray at the layer's
 // view depth at px -- the texel's sample stays on its own ray, as the camera ray's hit did), 0 = no layer there.
-float rfsLayerDist(ivec2 px, vec3 R)
+float rfsLayerDist(ivec2 px, vec3 R, out vec3 relOut)
 {
+    relOut = vec3(0.0);
     if ((texelFetch(uRfsKey, px, 0).x & RFS_KEY_VALID) == 0u) return 0.0;
     const float z = texelFetch(uRfsDepth, px, 0).r;
     if (!(z > 0.0)) return 0.0;
@@ -9649,16 +9698,19 @@ float rfsLayerDist(ivec2 px, vec3 R)
     const vec3 rel = h.xyz / h.w;   // (camera-relative)
     const float vz = dot(rel, linfo.cam_fwd.xyz), rf = dot(R, linfo.cam_fwd.xyz);
     const float t = rf > 1e-4 ? vz / rf : length(rel);
-    return t > 0.0 && t < 1e6 ? t : 0.0;
+    if (!(t > 0.0 && t < 1e6)) return 0.0;
+    relOut = rel;
+    return t;
 }
 // Front record i: the layer at distance t along R from o -- the water (water: the camera ray met it in front of the split
 // layer; MAT's water surface is the flat plane, REQ moves it onto the waves) or the split layer at pixel px (its decoded
 // surface) -- as MAT would hand it to REQ: q0 R + RFW flags, q1..q4 the RT LIT RECORD, q5.x the distance, q5.y the alpha,
 // q6 the cone + the texel's entry, q7 the quality word + the camera; onto bin 0.
-void rfsRecLayer(RtrRecords rec, uint i, vec3 R, vec3 o, bool water, float t, ivec2 px)
+void rfsRecLayer(RtrRecords rec, uint i, vec3 R, vec3 o, bool water, float t, vec3 relSplit, ivec2 px)
 {
     RtLitSurface s;
-    s.P = o + R * t;
+    s.P = water ? (o + R * t) : (o + relSplit);
+    const float recT = water ? t : length(relSplit);
     s.N = s.Ng = s.Nv = vec3(0.0, 0.0, 1.0);
     s.tlift = vec3(0.0); s.tw = 0.0;
     s.model = RT_SURF_WATER;
@@ -9680,13 +9732,13 @@ void rfsRecLayer(RtrRecords rec, uint i, vec3 R, vec3 o, bool water, float t, iv
         else s.fb_env = g0.a;
         flags |= RFW_SPLIT | ((texelFetch(uRfsKey, px, 0).x & RFS_KEY_REFLECT) != 0u ? RFW_SREFL : 0u);
     }
-    rt_surf_foot = t * rt_cone_spread;
+    rt_surf_foot = recT * rt_cone_spread;
     uvec4 a, b, c, d;
     rtLitPack(s, a, b, c, d);
     const uint q = rtrRecordBase() + i * RTR_REC_WORDS;
     rec.q[q] = uvec4(floatBitsToUint(R), flags);
     rec.q[q + 1u] = a; rec.q[q + 2u] = b; rec.q[q + 3u] = c; rec.q[q + 4u] = d;
-    rec.q[q + 5u] = uvec4(floatBitsToUint(t), floatBitsToUint(1.0), floatBitsToUint(o.yz));
+    rec.q[q + 5u] = uvec4(floatBitsToUint(recT), floatBitsToUint(1.0), floatBitsToUint(o.yz));
     rec.q[q + 6u] = uvec4(floatBitsToUint(rt_cone_width0), floatBitsToUint(rt_cone_spread), floatBitsToUint(rt_cone_aniso),
                           rttRayEntry(uvec2(px)));
     rec.q[q + 7u] = uvec4(rtrOpts() & ~1u, floatBitsToUint(o));
@@ -9728,6 +9780,7 @@ void DEFER_MAIN()
     const bool layer = mode == (RFW_PUSH_FRONT | RFW_PUSH_LAYER), front = mode == RFW_PUSH_FRONT;
     const bool split = layer && (g_draw_push.rtr3.y & RFW_PUSH_SPLIT) != 0u;   // (rt-front-split: uniform)
     float tSplit = 0.0;   // (split) the split layer's distance along the camera ray; 0: none at this texel
+    vec3 relSplit = vec3(0.0);   // (split) exact camera-relative position of the picked pixel px
     bool walk = true;     // (split) false: the segment never reaches the water band -- no walk
     const bool probe = (g_draw_push.rtr3.y & RPR_PUSH_PROBE) != 0u;
     uint quality = rtrOpts();
@@ -9771,14 +9824,18 @@ void DEFER_MAIN()
                 // Check all 4 pixels of the 2x2 block if the corner pixel missed so 1-px thin hair strands still get
                 // resolved GI, light, and reflection records.
                 kmask = RT_MASK_WATER;
-                tSplit = rfsLayerDist(px, R);
+                tSplit = rfsLayerDist(px, R, relSplit);
                 if (tSplit == 0.0)
                 {
-                    for (int k = 1; k < 4; ++k)
+                    // Stay strictly inside this 2x2 half-res block (hp * 2 + {0,1}^2) so qx >> 1 == hp
+                    // and HIT_REQ never overwrites a neighboring half-res texel's light/normal rows.
+                    const ivec2 basePx = hp * 2;
+                    for (int k = 0; k < 3; ++k)
                     {
-                        const ivec2 qx = min(px + ivec2(k & 1, k >> 1), full - 1);
-                        const float qt = rfsLayerDist(qx, R);
-                        if (qt > 0.0) { px = qx; tSplit = qt; break; }
+                        const ivec2 qx = min(basePx + ivec2(k & 1, k >> 1), full - 1);
+                        vec3 qrel = vec3(0.0);
+                        const float qt = rfsLayerDist(qx, R, qrel);
+                        if (qt > 0.0) { px = qx; tSplit = qt; relSplit = qrel; break; }
                     }
                 }
                 if (tSplit > 0.0) tmax = min(tmax, tSplit);
@@ -9939,7 +9996,7 @@ void DEFER_MAIN()
             {
                 // (rt-front-split) the water in front of the split layer, else the split layer: its RT LIT RECORD here
                 // (no MAT), every record onto bin 0 (REQ's one dispatch)
-                if (h.hit || tSplit > 0.0) rfsRecLayer(rec, i, R, o, h.hit, h.hit ? h.dist : tSplit, px);
+                if (h.hit || tSplit > 0.0) rfsRecLayer(rec, i, R, o, h.hit, h.hit ? h.dist : tSplit, relSplit, px);
                 else rec.q[rtrRecordBase() + i * RTR_REC_WORDS] = uvec4(floatBitsToUint(R), 0u);
             }
             else if (h.hit)
@@ -10818,6 +10875,7 @@ shared float s_rfz[64];   // the layer's view depth (0: no blend layer, or no GI
 // THE LAYER'S LIGHT (rfvLight, below): this frame's r sun visibility, g local ratio, b occlusion visibility, a alpha
 // (a 0: none here)
 shared vec4  s_rfv[64];
+shared vec4  s_rfl[64];   // this frame's per-channel RGB local visibility ratio (a = layer alpha, 0: none)
 // THE HISTORY of the layer point Xr (camera-relative) -- or, on a smooth flat layer, of its reflection's virtual image
 // Xv (the view ray continued past the layer by the reflection's hit distance: where the reflection appears to be, the
 // point that moves with it as the camera moves) -- in the previous frame's resolved region, accepted on the stored
@@ -10916,6 +10974,7 @@ void DEFER_MAIN()
     vec3 rfgP = vec3(0.0);
     vec4 giv = vec4(0.0);
     vec4 lv = vec4(0.0);       // (THE LAYER'S LIGHT) this frame's (a 0: none)
+    vec4 lrgb = vec4(0.0);     // per-channel RGB local visibility ratio (a = lv.a)
     if (inGrid)
     {
         const ivec2 px = rfwPixel(hp);
@@ -10931,7 +10990,7 @@ void DEFER_MAIN()
         {
             const vec3 hitP = uintBitsToFloat(q7.yzw);
             const vec4 ngw = imageLoad(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_NG)));
-            const vec3 ngf = dot(ngw.xyz, ngw.xyz) > 1e-6 ? normalize(ngw.xyz) : vec3(0.0, 0.0, 1.0);
+            const vec3 ngf = any(isnan(ngw.xy)) || any(isinf(ngw.xy)) ? vec3(0.0, 0.0, 1.0) : gbOctDecode(ngw.xy);
             const float zl = max(dot(hitP - linfo.cam_pos.xyz, linfo.cam_fwd.xyz), 1e-3);
             if ((flags & RFW_LZ) != 0u)
             {
@@ -10941,6 +11000,14 @@ void DEFER_MAIN()
                 giv = imageLoad(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_GI)));
                 lv = imageLoad(uRtFwd, DS_TEXEL(rfwRow(hp, RFW_ROW_LIGHT)));
                 if (!(lv.a > 0.0) || any(isnan(lv)) || any(isinf(lv))) lv = vec4(0.0);
+                else
+                {
+                    const uint pk = uint(clamp(ngw.z, 0.0, 2047.0) + 0.5);
+                    const vec3 rr = vec3(float((pk >> 6u) & 31u) * (1.0 / 31.0),
+                                         float(pk & 63u) * (1.0 / 63.0),
+                                         clamp(ngw.w, 0.0, 1.0));
+                    lrgb = (any(isnan(rr)) || any(isinf(rr))) ? vec4(vec3(lv.g), lv.a) : vec4(rr, lv.a);
+                }
                 if (any(isnan(giv)) || any(isinf(giv))) giv = vec4(0.0);
             }
             if ((flags & RFW_RAY) != 0u)
@@ -10990,6 +11057,7 @@ void DEFER_MAIN()
     s_rft[lid] = outv;
     s_rfg[lid] = giv;
     s_rfv[lid] = lv;
+    s_rfl[lid] = lrgb;
     s_rfz[lid] = layerZ;
     barrier();
     if (!inGrid) return;
@@ -11068,9 +11136,10 @@ void DEFER_MAIN()
     // point's history; a its alpha (this frame's)
     vec4 vres = vec4(0.0);   // (a 0: no record here -- the FS lights the layer itself)
     vec4 vmom = vec4(0.0);
+    vec4 lres = vec4(0.0);   // resolved per-channel RGB local visibility ratio -> RFW_ROW_NG after resolve
     if (layerZ > 0.0 && regions && lv.a > 0.0)
     {
-        vec3 v1 = vec3(0.0), v2 = vec3(0.0);
+        vec3 v1 = vec3(0.0), v2 = vec3(0.0), c1 = vec3(0.0);
         float vn = 0.0;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx)
@@ -11080,7 +11149,7 @@ void DEFER_MAIN()
                 const int qi = q.y * 8 + q.x;
                 if (!rftSameLayer(s_rfz[qi], layerZ) || !(s_rfv[qi].a > 0.0)) continue;
                 const vec3 t = s_rfv[qi].rgb;
-                v1 += t; v2 += t * t; vn += 1.0;
+                v1 += t; v2 += t * t; c1 += s_rfl[qi].rgb; vn += 1.0;
             }
         const vec3 mu = v1 / max(vn, 1.0);
         const vec3 sg = sqrt(max(v2 / max(vn, 1.0) - mu * mu, vec3(0.0)));
@@ -11093,12 +11162,17 @@ void DEFER_MAIN()
         const vec3 ve = clamp(rftResolve(lv.rgb, mu, sg, vn, vh.rgb, vm.rgb, vm.a, vhok, vmom.rgb, vmom.a, wV),
                               vec3(0.0), vec3(1.0));
         vres = vec4(ve, lv.a);
+        const vec3 muRgb = clamp(c1 / max(vn, 1.0), vec3(0.0), vec3(1.0));
+        const float spread = max(max(muRgb.r, muRgb.g), muRgb.b) - min(min(muRgb.r, muRgb.g), muRgb.b);
+        const vec3 cRgb = clamp(mix(vec3(ve.g), muRgb, smoothstep(0.02, 0.12, spread)), vec3(0.0), vec3(1.0));
+        lres = vec4(cRgb, lv.a);
     }
     if (regions)
     {
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * 10)), vres);
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * int(11u + par))), vres);
         imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * int(13u + par))), min(vmom, vec4(60000.0)));
+        imageStore(uRtFwd, DS_TEXEL(hp + ivec2(0, hsz.y * RFW_ROW_NG)), lres);
     }
 }
 #elif CLEAN_DEFER_PASS == 15
@@ -17390,7 +17464,7 @@ void DEFER_MAIN()
     if (!inside || !surf) return;
     if (litDbg(LDBG_NO_LOCAL)) return;
 #ifdef CLEAN_SURFACE_DEBUG
-    const int dbg = (!xlu && !mirrorPass()) ? litDebugView() : 0;
+    const int dbg = !mirrorPass() ? litDebugView() : 0;
     const bool dbg21 = dbg == 21;
     // Shading-term debug views (except 21: legacy specular = sunSpec + local) and view 27 (lit guards) take no local add.
     if (dbg > 0 && ((!dbgViewElsewhere(dbg) && !dbg21) || dbg == 27)) return;
@@ -17428,11 +17502,20 @@ void DEFER_MAIN()
     vec3 local = localLights(P, s.N, V, pbr, ll_base, metal, rough, ls, glare);
     if (xlu)
     {
-        vec4 lv;
-        if (deferXluLightIn(P, lv))
+        vec3 visRgb;
+        if (deferXluLocalVis(P, visRgb))
         {
-            local *= lv.g;
-            glare *= lv.g;
+            local *= visRgb;
+            glare *= dot(visRgb, vec3(0.2126, 0.7152, 0.0722));
+        }
+        else
+        {
+            vec4 lv;
+            if (deferXluLightIn(P, lv))
+            {
+                local *= lv.g;
+                glare *= lv.g;
+            }
         }
     }
     CLK_MARK(LOCAL);
@@ -17441,12 +17524,8 @@ void DEFER_MAIN()
     const vec4 base = imageLoad(uHdrOut, ivec3(px, DEFER_LAYER));
     if (xlu)
     {
-        float gain = atmosClassic() ? 0.9 : 1.0;
-        if (!cmOn() && !litDbg(LDBG_NO_HAZE))
-        {
-            if (waterFogged(P)) gain *= waterFogLL(P - camPos, camPos.z - waterHeight()).a;
-            else if (atmosEnabled()) { vec3 hAdd, hAtt; atmosScatterHaze(P - camPos, hAdd, hAtt); gain *= hAtt.r; }
-        }
+        // Stage D applies bsTailApply (haze/water fog/veil) once over uBsLit; keep uHdrOut un-hazed here.
+        const float gain = atmosClassic() ? 0.9 : 1.0;
         float outA = base.a;
         if (glareA > 0.0) outA = clamp(min(base.a + glare * glareA, glareA), 0.0, 1.0);
         imageStore(uHdrOut, ivec3(px, DEFER_LAYER), vec4(lgFinite(base.rgb + local * gain, LG_OUT), outA));

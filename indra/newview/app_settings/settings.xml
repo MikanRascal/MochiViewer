@@ -13609,7 +13609,7 @@ newui:upload</string></map>
     <key>Type</key>
     <string>F32</string>
     <key>Value</key>
-    <real>0.35</real>
+    <real>0.1</real>
   </map>
   <key>RenderVKBlendSplitFrontReflect</key>
   <map>

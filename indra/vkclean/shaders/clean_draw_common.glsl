@@ -1330,7 +1330,7 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
             vec3 speccol = (slit * atten * scol) * cf.rgb * ls.spec;
             if (blend) speccol = clamp(speccol, vec3(0.0), vec3(1.0));
             speccol *= pvs;
-            glare = max(glare, speccol.r) + max(max(speccol.r, speccol.g), speccol.b);   // LL materialF, verbatim
+            glare += max(max(speccol.r, speccol.g), speccol.b);
             col += speccol;
         }
         return col;
@@ -1452,7 +1452,7 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
             float slit;
             const float scol = legacySpecular(N, V, l, ls.gloss, slit);
             const vec3 speccol = clamp((stoch ? dlit0 * visS : dlit) * (slit * atten * scol) * ls.spec, vec3(0.0), vec3(1.0));
-            glare = max(glare, speccol.r) + max(max(speccol.r, speccol.g), speccol.b);
+            glare += max(max(speccol.r, speccol.g), speccol.b);
             sum += speccol;
         }
         // Legacy shiny: the projector's image mirrored in the surface (spotLightF

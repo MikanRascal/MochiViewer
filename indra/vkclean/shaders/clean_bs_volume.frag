@@ -167,7 +167,7 @@ bool bsLightRayParams(uint li, vec3 P, out vec3 dir, out float tmax)
         return true;
     }
     const vec3 O = L.proj_origin.xyz, A = L.proj_axis.xyz;
-    const float nearP = L.tex.z != 0u ? pshadow[L.tex.z - 1u].params.y : 0.0;
+    const float nearP = L.tex.z != 0u ? pshadow[L.tex.z - 1u].params.y : 0.05;
     const vec3 toL = O - P;
     const float len = length(toL);
     if (len <= 1e-4) return false;
@@ -373,6 +373,13 @@ void bsLocal(vec3 P, ivec3 cell, inout vec4 shR, inout vec4 shG, inout vec4 shB
                 }
                 else E *= bsProjShadowMap(L, L.tex.z - 1u, P);
             }
+#ifdef CLEAN_PROJ_SHADOW_RAYQUERY
+            else if (L.tex.z == 0u)
+            {
+                // Record-less projectors are ray-traced in Pass 15 ReSTIR DI and rtHitLocalLights.
+                traced = trace;
+            }
+#endif
         }
         if (any(isnan(E)) || any(isinf(E))) continue;
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
@@ -476,6 +483,12 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
     Eu = au; Ed = ad;
     if ((bs.flags.y & BSF_PROBES) != 0u)
         bsSampleProbesDual(P, au, ad, Eu, Ed);
+    if (atmosClassic())
+    {
+        // Volume SH stores linear HDR alongside bsLocal and GI; convert classic sRGB ambient once here.
+        Eu = atmosSrgbToLinear(Eu * 0.9);
+        Ed = atmosSrgbToLinear(Ed * 0.9);
+    }
     giOn = false;
     EgU = vec3(0.0); EgD = vec3(0.0);
     wfU = 0.0; wfD = 0.0;
@@ -531,11 +544,6 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
             wantSkyRay = true;
         }
 #endif
-        if (atmosClassic())
-        {
-            EgU = atmosLinearToSrgb(EgU);
-            EgD = atmosLinearToSrgb(EgD);
-        }
     }
 }
 
@@ -626,7 +634,7 @@ void main()
     // SUN / MOON (uniform sunlit term directly: no unused atmosScatterHaze per cell)
     const vec3 L = atmosLightDir();
     vec3 sunlit = ssr.atmos_k[5].rgb;
-    if (atmosClassic()) sunlit *= 1.35;
+    if (atmosClassic()) sunlit = atmosSrgbToLinear(sunlit * (1.35 * 0.7));
     float vis = 1.0;
     vec3 tint = vec3(1.0);
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
@@ -679,7 +687,11 @@ void main()
     }
     if (needLocalRay && localVis < 1.0)
     {
-        const vec3 Eocc = localPickE * (localSumW * (1.0 - localVis));
+        // Bound subtracted reservoir energy to available L0 energy per channel so multi-light
+        // occlusion never drives L0 negative or inverts L1 direction onto back-facing surfaces.
+        const vec3 Eraw = localPickE * (localSumW * (1.0 - localVis));
+        const vec3 Emax = max(vec3(shR.x, shG.x, shB.x), vec3(0.0)) * (1.0 / BS_Y0);
+        const vec3 Eocc = min(Eraw, Emax);
         shR -= bsShDelta(Eocc.r, localPickL); shG -= bsShDelta(Eocc.g, localPickL); shB -= bsShDelta(Eocc.b, localPickL);
     }
     if (giOn)
@@ -690,8 +702,7 @@ void main()
         {
             if (occSky > 0.5)
             {
-                vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * max(gi.prm.x, 0.0);
-                if (atmosClassic()) skyE = atmosLinearToSrgb(skyE);
+                const vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * max(gi.prm.x, 0.0);
                 missU = skyE;
                 missD = skyE * 0.2;
             }

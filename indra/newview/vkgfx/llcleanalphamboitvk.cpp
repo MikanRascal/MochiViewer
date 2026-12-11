@@ -297,8 +297,7 @@ bool LLCleanAlphaMBOITVK::ensurePipelines(const Build& b)
         VkShaderModule fs = mod(kWorldFragMbMomentsSpv, kWorldFragMbMomentsSpv_bytes, "FragMbMoments");
         GraphicsPipelineDesc d = rig ? b.rigDesc : b.statDesc[0];
         d.vert = vs; d.frag = fs; d.layout = mLayout; d.fragSpec = &mbSpecInfo;
-        d.views = 1; d.depthFormat = b.depthFormat; d.depthTest = true; d.depthWrite = false;
-        d.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL; d.reverseZ = true;
+        d.views = 1; d.depthFormat = VK_FORMAT_UNDEFINED; d.depthTest = false; d.depthWrite = false;
         d.cullMode = VK_CULL_MODE_NONE; d.blend = false; d.reactFormat = VK_FORMAT_UNDEFINED; d.reactWriteMask = 0;
         d.dynamicShadingRate = false; d.fsrAttachment = false;
         d.mrtCount = 3; d.mrtFormats[0] = kMomAFormat; d.mrtFormats[1] = bm == 2u ? kMomB2Format : kMomB1Format;
@@ -713,13 +712,9 @@ void LLCleanAlphaMBOITVK::beginMoments(VkCommandBuffer cmd)
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ca[i].clearValue.color = {{c, c, c, c}};
     }
-    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    da.imageView = mMomDepth.view; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-    da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {mMw, mMh}}; ri.layerCount = 1;
     ri.colorAttachmentCount = 3; ri.pColorAttachments = ca;
-    ri.pDepthAttachment = &da;
     vkCmdBeginRendering(cmd, &ri);
     const VkViewport vp{0.f, 0.f, (float)mMw, (float)mMh, 0.f, 1.f};
     const VkRect2D sc{{0, 0}, {mMw, mMh}};
