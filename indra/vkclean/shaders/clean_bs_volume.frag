@@ -486,6 +486,30 @@ void bsSampleProbesDual(vec3 P, vec3 au, vec3 ad, inout vec3 Eu, inout vec3 Ed)
     Ed = lgFinite(isD, LG_PROBE);
 }
 
+// Volume GI cache read with one extra coarse level fallback (level + 2) on total miss so moving
+// avatars and shifting camera clipmap levels reuse nearby converged GI bounce without growing AuxBase.
+vec3 bsGiCacheRead(vec3 P, vec3 N, float giScale, out float wf)
+{
+    bool inSph;
+    vec3 E = giCacheForward(P, N, linfo.cam_pos.xyz, wf, inSph);
+    if (wf < 1e-3)
+    {
+        float edge;
+        const int level = giCellLevel(P, linfo.cam_pos.xyz, edge);
+        if (level < 6)
+        {
+            const uint axis = giCellAxis(N);
+            const uint bucket = giCellBucket(N, axis);
+            const uint mode = (gi.cfg.x >> GI_FWD_FILTER_SHIFT) & 3u;
+            float w2;
+            bool sp2;
+            const vec3 E2 = giCacheForwardLevel(P, level + 2, edge * 4.0, axis, bucket, mode, false, w2, sp2);
+            if (w2 > 0.0) { E = E2; wf = w2; }
+        }
+    }
+    return max(E, vec3(0.0)) * giScale;
+}
+
 // Prepare ambient irradiance (+Z, -Z) from probes and GI cache, deferring optional sky occlusion
 // ray to main()'s unified ray-query loop so BsVolumeRt keeps a single ray-query traversal site.
 void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out vec3 Ed,
@@ -515,37 +539,39 @@ void bsAmbientPrep(vec3 P, uvec3 nh, uint frame, bool accum, out vec3 Eu, out ve
     wantSkyRay = false;
     skyDir = vec3(0.0, 0.0, 1.0);
 #endif
-    if (giFrameOn() && (gi.cfg.x & GI_F_ON) != 0u && (gi.cfg.x & GI_F_CACHE) != 0u && giCacheSlots() != 0u)
+    if (giFrameOn() && (gi.cfg.x & GI_F_ON) != 0u)
     {
         giOn = true;
         floorA = clamp(gi.prm.y, 0.0, 1.0);
         const float giScale = max(gi.prm.x, 0.0);
-        bool inSph;
-        EgU = max(giCacheForward(P, vec3(0.0, 0.0, 1.0), linfo.cam_pos.xyz, wfU, inSph), vec3(0.0)) * giScale;
-        EgD = max(giCacheForward(P, vec3(0.0, 0.0, -1.0), linfo.cam_pos.xyz, wfD, inSph), vec3(0.0)) * giScale;
-        // Vertical surfaces (walls, avatars, hair) populate +-X / +-Y cache buckets rather than +-Z.
-        // When either vertical bucket has low coverage, sample one stratified horizontal bucket to fill
-        // the missing share before falling back to sky-occluded ambient.
-        if (wfU < 0.5 || wfD < 0.5)
+        if ((gi.cfg.x & GI_F_CACHE) != 0u && giCacheSlots() != 0u)
         {
-            const uint hi = (nh.y + (accum ? frame : 0u)) & 3u;
-            const vec3 Nh = hi == 0u ? vec3(1.0, 0.0, 0.0) : hi == 1u ? vec3(-1.0, 0.0, 0.0)
-                          : hi == 2u ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
-            float wfH;
-            vec3 Eh = max(giCacheForward(P, Nh, linfo.cam_pos.xyz, wfH, inSph), vec3(0.0)) * giScale;
-            if (wfH > 0.0)
+            EgU = bsGiCacheRead(P, vec3(0.0, 0.0, 1.0), giScale, wfU);
+            EgD = bsGiCacheRead(P, vec3(0.0, 0.0, -1.0), giScale, wfD);
+            // Vertical surfaces (walls, avatars, hair) populate +-X / +-Y cache buckets rather than +-Z.
+            // When either vertical bucket has low coverage, sample one stratified horizontal bucket to fill
+            // the missing share before falling back to sky-occluded ambient.
+            if (wfU < 0.5 || wfD < 0.5)
             {
-                if (wfU < 0.5)
+                const uint hi = (nh.y + (accum ? frame : 0u)) & 3u;
+                const vec3 Nh = hi == 0u ? vec3(1.0, 0.0, 0.0) : hi == 1u ? vec3(-1.0, 0.0, 0.0)
+                              : hi == 2u ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+                float wfH;
+                vec3 Eh = bsGiCacheRead(P, Nh, giScale, wfH);
+                if (wfH > 0.0)
                 {
-                    const float wNew = clamp(wfU + (1.0 - wfU) * wfH, 0.0, 1.0);
-                    EgU = (EgU * wfU + Eh * ((1.0 - wfU) * wfH)) / max(wNew, 1e-4);
-                    wfU = wNew;
-                }
-                if (wfD < 0.5)
-                {
-                    const float wNew = clamp(wfD + (1.0 - wfD) * wfH, 0.0, 1.0);
-                    EgD = (EgD * wfD + Eh * ((1.0 - wfD) * wfH)) / max(wNew, 1e-4);
-                    wfD = wNew;
+                    if (wfU < 0.5)
+                    {
+                        const float wNew = clamp(wfU + (1.0 - wfU) * wfH, 0.0, 1.0);
+                        EgU = (EgU * wfU + Eh * ((1.0 - wfU) * wfH)) / max(wNew, 1e-4);
+                        wfU = wNew;
+                    }
+                    if (wfD < 0.5)
+                    {
+                        const float wNew = clamp(wfD + (1.0 - wfD) * wfH, 0.0, 1.0);
+                        EgD = (EgD * wfD + Eh * ((1.0 - wfD) * wfH)) / max(wNew, 1e-4);
+                        wfD = wNew;
+                    }
                 }
             }
         }
@@ -712,24 +738,25 @@ void main()
     }
     if (giOn)
     {
-        vec3 missU = Eu * occSky;
-        vec3 missD = Ed * (occSky * 0.25);
+        const float giScale = max(gi.prm.x, 0.0);
+        vec3 missU = Eu * (occSky * min(giScale, 1.0));
+        vec3 missD = Ed * (occSky * 0.25 * min(giScale, 1.0));
         if (wantSkyRay)
         {
             if (occSky > 0.5)
             {
-                const float giScale = max(gi.prm.x, 0.0);
+                // Match opaque giShadeMiss: sky radiance along skyDir, overridden by probe far-field
+                // radiance only when a reflection probe actually covers P (never legacy_haze.ambient).
+                vec3 skyE = cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir);
                 if ((gi.cfg.x & GI_F_MISS_PROBES) != 0u && (bs.flags.y & BSF_PROBES) != 0u)
                 {
-                    missU = Eu * giScale;
-                    missD = Ed * giScale;
+                    vec3 pr, pr2, pirr;
+                    if (sampleProbesEx(P, skyDir, skyDir, 0.5 * phdr.info.y, 0.0, skyE, true, false, false, pr, pr2, pirr))
+                        skyE = pr;
                 }
-                else
-                {
-                    const vec3 skyE = max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * giScale;
-                    missU = skyE;
-                    missD = skyE * 0.2;
-                }
+                skyE = max(skyE, vec3(0.0)) * giScale;
+                missU = skyE;
+                missD = skyE * 0.2;
             }
             else
             {
@@ -737,8 +764,9 @@ void main()
                 missD = vec3(0.0);
             }
         }
-        Eu = max(mix(missU, EgU, wfU), Eu * floorA);
-        Ed = max(mix(missD, EgD, wfD), Ed * floorA);
+        const float floorK = floorA * min(giScale, 1.0);
+        Eu = max(mix(missU, EgU, wfU), Eu * floorK);
+        Ed = max(mix(missD, EgD, wfD), Ed * floorK);
     }
 #else
     if ((bs.flags.y & BSF_LOCAL) != 0u)
