@@ -1,5 +1,21 @@
 # Mochi Viewer Changelog
 
+## v1.7.9 (2026-12-12)
+
+### Alpha-Blend Lighting & Shadow Fixes
+- **Stage D translucency volume local-light shadows (`clean_bs_volume.frag`):**
+  - Replaced the subtractive clamped local-light reservoir with unbiased positive weighted reservoir sampling (matching `clean_vol_light.comp`), eliminating multi-light color leaks through walls and floors onto feathered alpha hair and translucent meshes.
+  - Enabled static `RT_MASK_BLEND` shadow tracing with `RT_WALK_GREY`, blend-shadow parity, and `RT_WALK_OFIRST` hardware opaque-first pre-rays, while passing over moving avatar blend layers (`RT_WALK_MOVER_FILTER = 1u`) so opaque-alpha curtains, frosted walls, and blinds shadow translucent hair without self-shadowing inside coarse volume cells.
+  - Respected `GI_F_MISS_PROBES` on GI cache misses instead of falling back to unoccluded zenith sky radiance.
+- **Stage C front-layer local lights & glossy RT reflections (`clean_hit_wave.glsl`, `clean_deferred_light.comp`, `clean_draw_common.glsl`, `clean_surface_light.glsl`):**
+  - Packed shadowed local RGB chromaticity (`sh / sum(sh)`) into `RFW_ROW_NG` instead of dividing by the stochastic 2-pick NEE denominator `vqHitLocalSum()`, resolving luminance-weighted chromaticity with temporally accumulated `ve.g` so blocked colored lights no longer bias or tint alpha-blend overlays.
+  - Split incident diffuse irradiance and specular luminance in `AuxLocal`, damping blocked-light specular highlights and legacy glare alpha lift by `visL`.
+  - Applied opaque `GIX_CACHE_SPEC` roughness cutoff and legacy `glossenv` strength fade to forward PBR and legacy RT reflection weights so glossy alpha overlays match adjacent opaque surfaces.
+
+### Offline Render Benchmark (v2 Rigged Captures)
+- **Rigged avatars, skins, poses, and worn attachments (`slbenchcapture.h/.cpp`, `slbenchreplay.cpp`, `slbench.h/.cpp`, `llcleanskinstore.h/.cpp`, `llcleananimstore.cpp`):**
+  - Extended `--bench` scene capture to format version 2, serializing rigged meshes (`kFlagRigged`), skin weight mirrors, joint palettes, 30 Hz armature pose deltas, and rigid worn attachments for deterministic offline replay of avatar rendering bugs.
+
 ## v1.7.8 (2026-12-12)
 
 ### Sky, Horizon & Draw Distance Fixes
