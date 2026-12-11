@@ -1,5 +1,14 @@
 # Mochi Viewer Changelog
 
+## v1.7.11 (2026-12-12)
+
+### Ray-Traced Avatar Shadow & Packaging Fixes
+- **Open-mouth rigged head shadow holes (`settings.xml`, `llcleanrtvk.cpp`, `llcleanrenderervk.cpp`):**
+  - Disabled `RenderVKRTRiggedFacingParity` by default (`0` / `false`) so single-sided rigged meshes and worn attachments occlude ray-traced shadows from both sides, closing light holes punched through open-mouth mesh heads onto the neck and collar and restoring shadow casting on single-sided bangs and clothing. Inverted-hull cel outlines remain excluded from ray tracing by `RenderVKRTOutlineHullExclude`.
+- **Faster Windows installer builds (`slipstream_installer.nsi`, `scripts/winbuild.ps1`):**
+  - Switched the NSIS Windows installer from single-threaded `/SOLID lzma` to `zlib` for ~20 s packaging and faster user extraction.
+  - Added automatic CMake reconfiguration in `scripts/winbuild.ps1` whenever `VIEWER_VERSION.txt` changes.
+
 ## v1.7.10 (2026-12-12)
 
 ### Alpha-Blend Motion Stability
