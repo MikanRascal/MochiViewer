@@ -1,5 +1,13 @@
 # Mochi Viewer Changelog
 
+## v1.7.10 (2026-12-12)
+
+### Alpha-Blend Motion Stability
+- **Stage D volume GI cache-miss stability (`clean_bs_volume.frag`):**
+  - Matched opaque `giShadeMiss` (`skyColor` / `cmMissSky`, overridden by `sampleProbesEx` radiance only when a reflection probe covers `P`) on GI cache misses instead of falling back to `legacy_haze.ambient`, preventing alpha-blended hair bangs from brightening during avatar or camera movement.
+  - Kept GI sky occlusion active when `GI_F_CACHE` is off and scaled the GI floor clamp by `min(giScale, 1.0)`.
+  - Added a volume-local `level + 2` coarse GI cache fallback (`bsGiCacheRead`) so moving avatars and shifting camera clipmap levels reuse nearby converged GI bounce (`g_bs_volume` reduced from `0.91 ms` to `0.51 ms` on the rooftop capture while keeping `AuxBase` under its 160k SPIR-V word ceiling).
+
 ## v1.7.9 (2026-12-12)
 
 ### Alpha-Blend Lighting & Shadow Fixes
