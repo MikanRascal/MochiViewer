@@ -3187,6 +3187,7 @@ void LLViewerWindow::shutdownViews()
     RecordToChatConsole::getInstance()->stopRecorder();
     LL_INFOS() << "Warning logger is cleaned." << LL_ENDL ;
 
+    gFocusMgr.setDefaultKeyboardFocus(NULL);
     gFocusMgr.unlockFocus();
     gFocusMgr.setMouseCapture(NULL);
     gFocusMgr.setKeyboardFocus(NULL);
@@ -3210,6 +3211,12 @@ void LLViewerWindow::shutdownViews()
 
     LLNotificationsUI::LLToast::cleanupToasts();
     LL_INFOS() << "Leftover toast cleaned up." << LL_ENDL;
+
+    // Destroy notification channels before deleting mRootView and LLUI so late
+    // LLSingletonBase::deleteAll() teardown cannot delete LLUICtrl instances
+    // after views and focus targets are gone.
+    LLNotificationsUI::LLChannelManager::deleteSingleton();
+    LL_INFOS() << "LLChannelManager destroyed." << LL_ENDL;
 
     // DEV-40930: Clear sModalStack. Otherwise, any LLModalDialog left open
     // will crump with LL_ERRS.
@@ -3237,6 +3244,11 @@ void LLViewerWindow::shutdownViews()
     delete mRootView;
     mRootView = NULL;
     mNearbyChatConsole = nullptr;
+    gFocusMgr.setDefaultKeyboardFocus(NULL);
+    gFocusMgr.unlockFocus();
+    gFocusMgr.setMouseCapture(NULL);
+    gFocusMgr.setKeyboardFocus(NULL);
+    gFocusMgr.setTopCtrl(NULL);
     LL_INFOS() << "RootView deleted." << LL_ENDL ;
 
     LLMenuOptionPathfindingRebakeNavmesh::getInstance()->quit();

@@ -11369,6 +11369,10 @@ void LLAppViewer::recordMarkerVersion(LLAPRFile& marker_file)
 
     // record the viewer version in the marker file
     marker_file.write(marker_version.data(), static_cast<S32>(marker_version.length()));
+    if (apr_file_t* handle = marker_file.getFileHandle())
+    {
+        apr_file_flush(handle);
+    }
 }
 
 bool LLAppViewer::markerIsSameVersion(const std::string& marker_name) const
@@ -11549,9 +11553,12 @@ void LLAppViewer::processMarkerFiles()
             gLastAgentSessionId = getMarkerSessionId(mMarkerFileName);
         }
 
-        // now test to see if this file is locked by a running process (try to open for write)
+        // now test to see if this file is locked by a running process.
+        // Do not pass APR_TRUNCATE before acquiring the lock: on Windows, a second
+        // instance would truncate the running instance's marker to 0 bytes before
+        // apr_file_lock fails, hiding a later crash as a version mismatch.
         marker_log_stream << "Checking exec marker file for lock...";
-        mMarkerFile.open(mMarkerFileName, LL_APR_WB);
+        mMarkerFile.open(mMarkerFileName, APR_CREATE | APR_WRITE | APR_BINARY, true);
         apr_file_t* fMarker = mMarkerFile.getFileHandle() ;
         if (!fMarker)
         {
@@ -11563,12 +11570,14 @@ void LLAppViewer::processMarkerFiles()
             // We were able to open it, now try to lock it ourselves...
             if (apr_file_lock(fMarker, APR_FLOCK_NONBLOCK | APR_FLOCK_EXCLUSIVE) != APR_SUCCESS)
             {
+                mMarkerFile.close();
                 marker_log_stream << "Locking exec marker failed.";
                 mSecondInstance = true; // lost a race? be conservative
             }
             else
             {
-                // No other instances; we've locked this file now, so record our version; delete on quit.
+                // No other instances; we've locked this file now, so truncate and record our version; delete on quit.
+                apr_file_trunc(fMarker, 0);
                 recordMarkerVersion(mMarkerFile);
                 marker_log_stream << "Exec marker file existed but was not locked; rewritten.";
             }

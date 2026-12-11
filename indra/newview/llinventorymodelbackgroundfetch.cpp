@@ -600,6 +600,7 @@ void LLInventoryModelBackgroundFetch::recoverModelReads()
         auto* folder = gInventory.getCategory(mReadWalkFolder);
         if (!folder) { mReadWalkFolder.setNull(); continue; }
         auto* base = readIntent(mReadWalkFolder, true);
+        if (!base) { mReadWalkFolder.setNull(); continue; }
         auto& intent = folder->mReadAdmission;
         if (base->needed && !base->queued && !base->paused)
             if (!queueRead(false, folder->getUUID(), static_cast<EFetchType>(base->kind), true, true)) return;
@@ -609,8 +610,9 @@ void LLInventoryModelBackgroundFetch::recoverModelReads()
         if ((mReadRecoveryKinds & 2U) && items && intent.walkItems < items->size())
         {
             auto* item = (*items)[intent.walkItems++].get();
+            if (!item) continue;
             auto* item_intent = readIntent(item->getUUID(), false);
-            if (item_intent->needed && !item_intent->queued && !item_intent->paused
+            if (item_intent && item_intent->needed && !item_intent->queued && !item_intent->paused
                 && !queueRead(false, item->getUUID(), static_cast<EFetchType>(item_intent->kind), false, true))
             { --intent.walkItems; return; }
             continue;
@@ -618,9 +620,11 @@ void LLInventoryModelBackgroundFetch::recoverModelReads()
         if (categories && intent.walkCategories < categories->size())
         {
             auto* child = (*categories)[intent.walkCategories++].get();
+            if (!child) continue;
+            auto* wanted = readIntent(child->getUUID(), true);
+            if (!wanted) continue;
             if (intent.children)
             {
-                auto* wanted = readIntent(child->getUUID(), true);
                 if (child->getVersion() == LLViewerInventoryCategory::VERSION_UNKNOWN)
                 {
                     if (!wanted->needed)

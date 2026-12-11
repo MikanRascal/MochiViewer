@@ -214,13 +214,13 @@ def main():
     data = build()
     outputs = {ROOT / 'indra/newview/ssnewuiprefslayoutdata.h': settings_layout.header(data['features']), ROOT / 'indra/newview/ssnewuimetricscatalog.h': settings_meta.metrics_header(ROOT, data['controls']), HEADER: header(data), CATALOG: json.dumps(data, indent=2, ensure_ascii=False) + '\n'}
     if args.check:
-        stale = [str(p.relative_to(ROOT)) for p, value in outputs.items() if not p.exists() or p.read_text() != value]
+        stale = [str(p.relative_to(ROOT)) for p, value in outputs.items() if not p.exists() or p.read_text(encoding='utf-8') != value]
         if stale:
             sys.exit('Stale Preferences catalog; run scripts/ui/prefs_catalog.py: ' + ', '.join(stale))
     else:
         for p, value in outputs.items():
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(value)
+            p.write_text(value, encoding='utf-8', newline='\n')
     print('Preferences coverage: %d current placements / %d keys; baseline %d / %d retained' %
           (len(data['controls']), len({c['binding'] for c in data['controls'] if c['binding']}), data['baseline_placements'], data['baseline_keys']))
 

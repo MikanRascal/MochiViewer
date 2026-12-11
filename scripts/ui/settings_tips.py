@@ -63,6 +63,7 @@ TIPS = {
  'RenderVKGodRays': T('Shafts of sun and moon light through gaps in trees, windows and buildings.', low='Low · fastest', high='High · smoothest', cost='Needs shadows on. Costs GPU time.'),
  'RenderVKGodRaysIntensity': T('How strong the light shafts are. They also follow how hazy the sky is.', low='Fainter', high='Stronger'),
  'RenderVKSkyAltitudeOffset': T('Lowers the height the sky sees, so a skybox high up gets a ground-level sky. Buildings, terrain and water do not change.', low='Your real height', high='Sky as if lower down'),
+ 'RenderVKDistanceFade': T('How much of the draw distance fades distant objects into the sky near the far clip. Zero turns the fade off.', low='Off · hard far clip', high='Softer far fade'),
  'RenderVKWeatherVramTier': T('Detail of rain and snow: the snow cover, how far it reaches, and snow and wetness on avatars.', low='Low · about 25 MB', high='High · about 95 MB', cost='Changing it starts the lying snow over.'),
  'RenderReflectionsEnabled': T('Reflections of the sky and surroundings on shiny surfaces, from reflection probes.', cost='Costs GPU time.'),
  'RenderVKRTReflections': T('Where screen reflections cannot see (off screen or behind something), a traced ray fills the reflection in.', cost='Needs hardware ray tracing. Costs GPU time.'),

@@ -175,6 +175,26 @@ LLFocusMgr::~LLFocusMgr()
 
 void LLFocusMgr::releaseFocusIfNeeded( LLView* view )
 {
+    if (mDefaultKeyboardFocus)
+    {
+        if (mDefaultKeyboardFocus == view)
+        {
+            mDefaultKeyboardFocus = NULL;
+        }
+        else if (LLView* default_view = dynamic_cast<LLView*>(mDefaultKeyboardFocus))
+        {
+            if (default_view->hasAncestor(view))
+            {
+                mDefaultKeyboardFocus = NULL;
+            }
+        }
+    }
+
+    if (mLastKeyboardFocus == view)
+    {
+        mLastKeyboardFocus = NULL;
+    }
+
     if( childHasMouseCapture( view ) )
     {
         setMouseCapture( NULL );

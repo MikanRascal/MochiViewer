@@ -1358,7 +1358,7 @@
       ],
       "instance_name": "DistanceFade",
       "occurrence": 0,
-      "tooltip": "Fraction of draw distance over which far objects fade into the sky at the far clip (0 disables; automatically disabled inside enclosing skyboxes).",
+      "tooltip": "How much of the draw distance fades distant objects into the sky near the far clip. Zero turns the fade off.",
       "restart": "",
       "minimum": "0.0",
       "maximum": "0.6",
@@ -1371,10 +1371,10 @@
       "action_owner": "",
       "numeric": false,
       "tab": "Rendering",
-      "tip_low": "",
-      "tip_high": "",
+      "tip_low": "Off · hard far clip",
+      "tip_high": "Softer far fade",
       "tip_cost": "",
-      "tip_own": false
+      "tip_own": true
     },
     {
       "file": "floater_preferences_graphics_advanced.xml",
