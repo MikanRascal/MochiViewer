@@ -11,7 +11,8 @@
 ; install_list.nsh / uninstall_list.txt), APP_NAME (optional, default Mochi).
 
 Unicode true
-SetCompressor /SOLID lzma
+; Non-solid zlib builds in ~20s (vs ~14 min for single-threaded /SOLID lzma) and unpacks faster.
+SetCompressor zlib
 ManifestDPIAware true
 RequestExecutionLevel user
 

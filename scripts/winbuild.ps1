@@ -114,7 +114,18 @@ try {
     }
 
     $buildNinja = Join-Path $buildDir "build.ninja"
-    if ($Reconfigure -or -not (Test-Path $buildNinja)) {
+    $versionStale = $false
+    $srcVerFile = Join-Path $repoRoot "indra\newview\VIEWER_VERSION.txt"
+    $genVerFile = Join-Path $buildDir "newview\viewer_version.txt"
+    if ((Test-Path $srcVerFile) -and (Test-Path $genVerFile)) {
+        $wantVer = (Get-Content $srcVerFile -Raw).Trim()
+        $haveVer = (Get-Content $genVerFile -Raw).Trim()
+        if ($haveVer -notlike "$wantVer.*") {
+            Write-Host "[winbuild] Version changed ($haveVer -> $wantVer.$BuildId); reconfiguring..."
+            $versionStale = $true
+        }
+    }
+    if ($Reconfigure -or $versionStale -or -not (Test-Path $buildNinja)) {
         Write-Host "[winbuild] Configuring preset windows-native..."
         $cmakeArgs = @(
             "-S", "indra",
