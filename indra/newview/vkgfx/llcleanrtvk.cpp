@@ -4144,7 +4144,7 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
         // leaves (#735; RenderVKRTFoliageTransmission 0 = off, its 3 = auto is never 0).
         bool rig_facing = true, leaf_facing = true;
 #if defined(LL_HAS_CLEAN_PIPELINE)
-        static LLCachedControl<bool> s_rig_facing(gSavedSettings, "RenderVKRTRiggedFacingParity", true);
+        static LLCachedControl<bool> s_rig_facing(gSavedSettings, "RenderVKRTRiggedFacingParity", false);
         static LLCachedControl<U32> s_fol(gSavedSettings, "RenderVKRTFoliageTransmission", 3);
         rig_facing = s_rig_facing;
         leaf_facing = s_fol != 0u;

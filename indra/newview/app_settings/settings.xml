@@ -23510,13 +23510,13 @@ newui:upload</string></map>
   <key>RenderVKRTRiggedFacingParity</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan (debug / A/B): ray-traced shadows (sun / moon, point lights and projectors) treat single-sided rigged meshes (bodies, worn rigged clothing, animesh) and worn attachments as the shadow map does -- faces whose front side faces away from the light do not occlude (inverted-hull outlines stop shadowing the face they wrap). Double-sided materials occlude from both sides. 0 = every avatar face occludes from both sides (the old behaviour). Live</string>
+    <string>Vulkan (debug / A/B): 0 (default) = single-sided rigged meshes and worn attachments occlude ray-traced shadows from both sides, preventing light holes through open-mouth mesh heads and single-sided clothing/hair (inverted-hull cel outlines are excluded separately by RenderVKRTOutlineHullExclude). 1 = cull front-facing rigged triangles on shadow rays to match shadow-map back-face culling. Live</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
     <string>Boolean</string>
     <key>Value</key>
-    <integer>1</integer>
+    <integer>0</integer>
   </map>
   <key>RenderVKRTOutlineHullExclude</key>
   <map>

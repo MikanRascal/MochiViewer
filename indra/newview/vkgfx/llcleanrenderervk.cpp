@@ -48767,7 +48767,7 @@ void LLCleanRendererVK::recordWorld(VkCommandBuffer cmd, VkImageView colorView,
                 // RIGGED / WORN FACING PARITY (clean_rt_common.glsl rt_fol_rig; the TLAS side:
                 // llcleanrtvk.cpp dbg_on bit 2): single-sided avatar casters' away-facing faces
                 // pass the sun / moon rays as the shadow pass culls them -- whatever the mode.
-                static LLCachedControl<bool> s_fol_rig(gSavedSettings, "RenderVKRTRiggedFacingParity", true);
+                static LLCachedControl<bool> s_fol_rig(gSavedSettings, "RenderVKRTRiggedFacingParity", false);
                 static LLCachedControl<bool> s_fol_trans(gSavedSettings, "RenderVKTranslucentShadows", true);
                 static LLCachedControl<F32> s_fol_str(gSavedSettings, "RenderVKRTFoliageTransmissionStrength", 0.35f);
                 static LLCachedControl<F32> s_fol_tint(gSavedSettings, "RenderVKRTFoliageTransmissionTint", 0.5f);
