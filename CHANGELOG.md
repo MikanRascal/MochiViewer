@@ -12,6 +12,7 @@
 - **Draw distance & fade tuning (`clean_atmos_common.glsl`, `llappviewer.cpp`, `settings.xml`, `app_settings/graphic/*.xml`):**
   - Raised `RenderFarClip` in `3 - High RT Daily` (`128 -> 256 m`) and `2 - Mid Fast Raster` (`128 -> 192 m`).
   - Changed outdoor distance fade from cubic `x^3` at `0.15` to quadratic `x^2` at `0.25` (retaining enclosing skybox suppression).
+  - Disabled experimental `RenderVKSkinningCoR` in `4 - Ultra Photo` so all shipping presets default to standard linear blend skinning.
 
 ### Transparency, GI & Crash Fixes
 - **MBOIT zoom-collision tile dropouts (`llcleanalphamboitvk.cpp`, `llcleanrenderervk.cpp`, `clean_draw.frag`):**
