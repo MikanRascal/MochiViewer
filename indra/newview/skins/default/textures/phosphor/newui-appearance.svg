@@ -1,0 +1,4 @@
+<!-- Slipstream interface icon set, drawn in the design (doc/design/mockups.html): Appearance. 24-unit grid, round caps and joins. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 3.5l-4.5 3 2 4 2-1V20h9V9.5l2 1 2-4-4.5-3c-.4 1.6-1.8 2.7-3.5 2.7S8.4 5.1 8 3.5z"/>
+</svg>

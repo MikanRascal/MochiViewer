@@ -1,0 +1,262 @@
+// Actual producer, fixed queue, packet and arrival bodies. Inventory, RLVa,
+// message packing/send, clock and UI are inert boundaries; no live UDP or viewer.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <vector>
+using U8 = std::uint8_t;
+using U64 = std::uint64_t;
+using S32 = int;
+using F32 = float;
+using F64 = double;
+long failAt = -1, allocations = 0;
+[[gnu::noinline]] void* operator new(size_t count)
+{
+    if (failAt >= 0 && allocations++ == failAt) throw std::bad_alloc();
+    if (void* value = std::malloc(count ? count : 1)) return value;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* value) noexcept { std::free(value); }
+[[gnu::noinline]] void operator delete(void* value, size_t) noexcept { std::free(value); }
+struct LLUUID
+{
+    std::uint64_t value = 0, padding = 0;
+    LLUUID() = default;
+    LLUUID(unsigned id) : value(id) {}
+    static const LLUUID null;
+    bool isNull() const { return value == 0; }
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator!=(const LLUUID& other) const { return value != other.value; }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+    void generate() { value = 999; }
+};
+const LLUUID LLUUID::null;
+@ADMISSION@
+struct LLTimer
+{
+    inline static double now = 0;
+    double start = now;
+    static double getTotalSeconds() { return now; }
+    void reset() { start = now; }
+    float getElapsedTimeF32() const { return float(now - start); }
+};
+struct LLSD
+{
+    std::map<std::string, LLSD> fields;
+    std::string text;
+    LLUUID uuid;
+    int integer = 0;
+    bool boolean = false;
+    LLSD() = default;
+    LLSD(const char* value) : text(value) {}
+    LLSD(const std::string& value) : text(value) {}
+    LLSD(const LLUUID& value) : uuid(value) {}
+    LLSD(int value) : integer(value) {}
+    LLSD(bool value) : boolean(value) {}
+    LLSD& operator[](const char* key) { return fields[key]; }
+    const LLSD& operator[](const char* key) const
+    { static const LLSD missing; auto found = fields.find(key); return found == fields.end() ? missing : found->second; }
+    LLUUID asUUID() const { return uuid; }
+    int asInteger() const { return integer; }
+    bool asBoolean() const { return boolean; }
+};
+struct LLNotificationsUtil
+{
+    inline static unsigned calls = 0;
+    using Callback = std::function<bool(const LLSD&, const LLSD&)>;
+    inline static Callback callback;
+    inline static bool autoYes = false, throwAfter = false;
+    static void add(const char*, const LLSD&) { ++calls; }
+    static void add(const char*, const LLSD&, const LLSD&, const Callback& value)
+    { ++calls; callback = value; if (autoYes) { LLSD answer("yes"); value(LLSD(), answer); } if (throwAfter) throw std::bad_alloc(); }
+    static int getSelectedOption(const LLSD&, const LLSD& response) { return response.text == "yes" ? 0 : 1; }
+};
+struct Sink { template<class T> Sink& operator<<(const T&) { return *this; } };
+#define LL_WARNS(...) Sink{}
+#define LL_DEBUGS(...) Sink{}
+#define LL_ENDL 0
+#define llassert(value) assert(value)
+template<class T> T llmin(T left, T right) { return std::min(left, right); }
+bool gDisconnected = false;
+struct LLApp { inline static bool exiting = false; static bool isExiting() { return exiting; } };
+struct Permissions { LLUUID getOwner() const { return 1000; } };
+struct LLInventoryItem
+{
+    LLUUID id, linked;
+    LLUUID getLinkedUUID() const { return linked.isNull() ? id : linked; }
+    const char* getName() const { return "synthetic item"; }
+    const char* getDescription() const { return "synthetic description"; }
+    Permissions getPermissions() const { return {}; }
+    unsigned getFlags() const { return 0; }
+};
+using LLViewerInventoryItem = LLInventoryItem;
+struct Model
+{
+    std::map<LLUUID, LLInventoryItem> items;
+    LLInventoryItem* getItem(const LLUUID& id)
+    { auto found = items.find(id); return found == items.end() ? nullptr : &found->second; }
+} gInventory;
+struct LLViewerJointAttachment { int index = 3, objects = 1; int getNumObjects() const { return objects; } } point;
+constexpr int RLV_LOCK_ANY = 1, RLV_WEAR_ADD = 1, RLV_WEAR_REPLACE = 2;
+struct RlvActions { inline static bool enabled = false; static bool isRlvEnabled() { return enabled; } };
+struct Locks
+{
+    bool locked = false;
+    int mask = RLV_WEAR_ADD | RLV_WEAR_REPLACE;
+    bool hasLockedAttachmentPoint(int) const { return locked; }
+    int canAttach(LLInventoryItem*, LLViewerJointAttachment** output) { *output = &point; return mask; }
+    int canAttach(LLViewerJointAttachment*) { return mask; }
+    bool isLockedAttachmentPoint(U8, int) const { return false; }
+} gRlvAttachmentLocks;
+struct RlvAttachPtLookup
+{
+    static U8 getAttachPointIndex(LLViewerJointAttachment* value) { return U8(value->index); }
+    static LLViewerJointAttachment* getAttachPoint(LLInventoryItem*) { return &point; }
+};
+struct RlvAttachmentLockWatchdog
+{
+    unsigned attempts = 0, commits = 0;
+    bool oom = false;
+    static RlvAttachmentLockWatchdog& instance() { static RlvAttachmentLockWatchdog value; return value; }
+    void onWearAttachment(LLInventoryItem*, int)
+    { ++attempts; if (oom) throw std::bad_alloc(); ++commits; }
+};
+struct Wearables { bool areInitialAttachmentsRequested() const { return true; } } gAgentWearables;
+struct Region { int getHost() const { return 1; } } region;
+struct Agent
+{
+    bool connected = true;
+    Region* getRegion() { return connected ? &region : nullptr; }
+    LLUUID getID() const { return 1000; }
+    LLUUID getSessionID() const { return 2000; }
+} gAgent;
+enum Field { _PREHASH_RezMultipleAttachmentsFromInv, _PREHASH_AgentData, _PREHASH_AgentID,
+    _PREHASH_SessionID, _PREHASH_HeaderData, _PREHASH_CompoundMsgID, _PREHASH_TotalObjects,
+    _PREHASH_FirstDetachAll, _PREHASH_ObjectData, _PREHASH_ItemID, _PREHASH_OwnerID,
+    _PREHASH_AttachmentPt, _PREHASH_Name, _PREHASH_Description };
+constexpr int ATTACHMENT_ADD = 128;
+struct LLMessageSystem
+{
+    std::vector<unsigned> packet;
+    std::vector<std::vector<unsigned>> handed;
+    int packingFailureAtObject = -1, objectIndex = 0;
+    bool sendThrows = false, effectBeforeThrow = false;
+    int sendResult = 1;
+    unsigned calls = 0;
+    void newMessageFast(Field) { packet.clear(); objectIndex = 0; }
+    void nextBlockFast(Field field)
+    { if (field == _PREHASH_ObjectData && objectIndex++ == packingFailureAtObject) throw std::bad_alloc(); }
+    void addUUIDFast(Field field, const LLUUID& id) { if (field == _PREHASH_ItemID) packet.push_back(unsigned(id.value)); }
+    void addU8Fast(Field, int) {}
+    void addBOOLFast(Field, bool) {}
+    void addStringFast(Field, const char*) {}
+    int sendReliable(int)
+    {
+        ++calls;
+        if (sendThrows && !effectBeforeThrow) throw std::bad_alloc();
+        handed.push_back(packet);
+        if (sendThrows) throw std::bad_alloc();
+        return sendResult;
+    }
+} message;
+LLMessageSystem* gMessageSystem = &message;
+void pack_permissions_slam(LLMessageSystem*, unsigned, const Permissions&) {}
+struct LLStartUp { static int getStartupState() { return 0; } };
+constexpr int STATE_WEARABLES_WAIT = 1;
+constexpr float MAX_ATTACHMENT_REQUEST_LIFETIME = 30;
+struct LLAttachmentsMgr
+{
+    @INFO@
+    @QUEUE@
+    @TIMES@
+    attachments_vec_t mPendingAttachments;
+    LLItemRequestTimes mAttachmentRequests{"attach", 5.f};
+    std::set<LLUUID> mRecentlyArrivedAttachments;
+    LLTimer mCOFLinkBatchTimer;
+    static LLAttachmentsMgr& instance() { static LLAttachmentsMgr value; return value; }
+    LLAdmission tryAddAttachmentRequest(const LLUUID&, U8, bool, bool = false);
+    void addAttachmentRequest(const LLUUID&, U8, bool, bool = false);
+    void resumeAttachmentRequest(U64, bool);
+    void pauseAttachmentRequest(AttachmentsInfo&, bool);
+    bool prepareAttachmentRequest(AttachmentsInfo&);
+    void requestAttachments(attachments_vec_t&);
+    void onAttachmentArrived(const LLUUID&);
+};
+@METHODS@
+void reset()
+{
+    failAt = -1; LLTimer::now = 0;
+    LLAttachmentsMgr::instance().mPendingAttachments = {};
+    LLAttachmentsMgr::instance().mAttachmentRequests.clear();
+    LLAttachmentsMgr::instance().mRecentlyArrivedAttachments.clear();
+    message = {};
+    gAgent.connected = true; gDisconnected = LLApp::exiting = false;
+    RlvActions::enabled = false; gRlvAttachmentLocks = {};
+    RlvAttachmentLockWatchdog::instance() = {};
+    LLNotificationsUtil::callback = {}; LLNotificationsUtil::calls = 0;
+    gInventory.items.clear();
+    for (unsigned id = 1; id <= 300; ++id) gInventory.items[id].id = id;
+}
+int main()
+{
+    auto& manager = LLAttachmentsMgr::instance(); auto& queue = manager.mPendingAttachments;
+    reset();
+    for (unsigned id = 1; id <= queue.CAPACITY; ++id) assert(manager.tryAddAttachmentRequest(id, 0, true).accepted());
+    assert(queue.retainedSize() == queue.CAPACITY && queue.idBytes() == queue.MAX_ID_BYTES);
+    assert(queue.retainedBytes() <= queue.MAX_RECORD_BYTES);
+    assert(manager.tryAddAttachmentRequest(300, 0, true).code() == LLAdmission::Code::Busy);
+    assert(manager.tryAddAttachmentRequest(1, 0, true).accepted() && queue.size() == queue.CAPACITY);
+    assert(manager.tryAddAttachmentRequest(1, 2, true).code() == LLAdmission::Code::Busy);
+    for (long point = 0; point < 8; ++point)
+    {
+        reset(); allocations = 0; failAt = point;
+        const auto status = manager.tryAddAttachmentRequest(1, 0, true); failAt = -1;
+        assert(status.accepted() ? queue.size() == 1 : queue.empty());
+        if (!status.accepted()) assert(manager.mAttachmentRequests.empty());
+        assert(RlvAttachmentLockWatchdog::instance().attempts == 0);
+    }
+    reset(); RlvActions::enabled = true; gRlvAttachmentLocks.locked = true; gRlvAttachmentLocks.mask = 0;
+    assert(!manager.tryAddAttachmentRequest(1, 0, true).accepted() && queue.empty());
+    gRlvAttachmentLocks.mask = RLV_WEAR_ADD;
+    assert(manager.tryAddAttachmentRequest(1, 0, true).accepted());
+    assert(queue.front().mAttachmentPt == 3 && queue.front().mNeedsWatchdog);
+    auto& watchdog = RlvAttachmentLockWatchdog::instance(); watchdog.oom = true;
+    for (unsigned index = 0; index < 3; ++index) { manager.requestAttachments(queue); LLTimer::now += 0.2; }
+    assert(queue.front().mPaused && queue.size() == 1 && message.calls == 0);
+    const U64 token = queue.front().mToken;
+    manager.resumeAttachmentRequest(token, false); manager.requestAttachments(queue); assert(message.calls == 0);
+    watchdog.oom = false; manager.resumeAttachmentRequest(token, true); manager.requestAttachments(queue);
+    assert(message.calls == 1 && queue.empty() && queue.retainedSize() == 1 && watchdog.commits == 1);
+    manager.onAttachmentArrived(1); assert(queue.retainedSize() == 0);
+    manager.resumeAttachmentRequest(token, true); assert(queue.empty());
+    reset(); for (unsigned id = 1; id <= 5; ++id) assert(manager.tryAddAttachmentRequest(id, 0, true).accepted());
+    message.packingFailureAtObject = 2; manager.requestAttachments(queue);
+    assert(queue.size() == 5 && message.calls == 0);
+    message.packingFailureAtObject = -1; LLTimer::now += 0.2; manager.requestAttachments(queue);
+    assert(queue.empty() && queue.retainedSize() == 5 && message.handed.size() == 2);
+    assert(message.handed[0] == std::vector<unsigned>({1,2,3,4}) && message.handed[1] == std::vector<unsigned>({5}));
+    for (bool effect : {false, true})
+    {
+        reset(); for (unsigned id = 1; id <= 5; ++id) assert(manager.tryAddAttachmentRequest(id, 0, true).accepted());
+        message.sendThrows = true; message.effectBeforeThrow = effect;
+        manager.requestAttachments(queue);
+        assert(queue.size() == 1 && queue.front().mPaused && queue.retainedSize() == 5 && message.calls == 1);
+        manager.requestAttachments(queue); assert(message.calls == 1);
+        assert(manager.tryAddAttachmentRequest(1, 0, true).accepted() && queue.size() == 1);
+        manager.mAttachmentRequests.clear(); assert(queue.retainedSize() == 5);
+    }
+    reset(); assert(manager.tryAddAttachmentRequest(1, 0, true).accepted());
+    gDisconnected = true; manager.requestAttachments(queue); assert(queue.size() == 1 && message.calls == 0);
+    assert(manager.tryAddAttachmentRequest(2, 0, true).code() == LLAdmission::Code::Closed);
+    reset();
+    std::cout << "actual fixed attachment producer/packet/arrival passed; inert message transport, no live writes\n";
+}

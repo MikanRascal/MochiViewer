@@ -1,0 +1,241 @@
+{
+  "A / task pages": {
+    "Preferences": {
+      "Graphics & Display": [
+        "Display & frame rate",
+        "Avatars",
+        "Textures & memory",
+        "Lighting & atmosphere",
+        "Reflections",
+        "Geometry & terrain",
+        "Post & upscaling",
+        "Rez Effects"
+      ],
+      "Audio & Voice": [
+        "Levels & devices",
+        "Spatial audio",
+        "UI sounds"
+      ],
+      "Chat & People": [
+        "Conversation layout",
+        "Chat bar",
+        "Names & appearance",
+        "Alerts",
+        "Groups",
+        "Images",
+        "Commands",
+        "Reject",
+        "Autoresponse"
+      ],
+      "Camera & Movement": [
+        "Movement",
+        "Camera",
+        "Key bindings",
+        "Game controllers",
+        "Combat"
+      ],
+      "Privacy & Safety": [
+        "Privacy & sharing",
+        "Safety",
+        "RLVa",
+        "Telemetry"
+      ],
+      "Building & Uploads": [
+        "Building defaults",
+        "Uploads"
+      ],
+      "Interface": [
+        "Language & interface",
+        "Colors",
+        "Skins"
+      ],
+      "Network & Cache": [
+        "Connection & proxy",
+        "Caches"
+      ],
+      "Advanced & Updates": [
+        "Updates",
+        "Diagnostics & advanced"
+      ]
+    }
+  },
+  "B / one ledger": {
+    "Filters": [
+      "Graphics & Display",
+      "Audio & Voice",
+      "Chat & People",
+      "Camera & Movement",
+      "Privacy & Safety",
+      "Building & Uploads",
+      "Interface",
+      "Network & Cache",
+      "Advanced & Updates",
+      "Changed",
+      "Global / account",
+      "Settings / actions"
+    ],
+    "Rows": "Every control, with human-readable context"
+  },
+  "C / two tiers": {
+    "Everyday": {
+      "See the world": [
+        "RenderFarClip",
+        "RenderVKUpscaler",
+        "RenderVSyncEnable",
+        "RenderVKSunShadows",
+        "RenderVKRTReflections",
+        "RenderVKDisplayHDR",
+        "RenderVKGI",
+        "RenderExposure",
+        "RenderFPSLimit",
+        "BackgroundFPSLimit"
+      ],
+      "Hear & talk": [
+        "ChatFontSize",
+        "ChatShiftEnterNewline",
+        "UseChatBubbles",
+        "PlainTextChatHistory",
+        "FSSecondsinChatTimestamps",
+        "ChatImagePreviews",
+        "AudioLevelMaster",
+        "EnableVoiceChat",
+        "FSKeywordInChat",
+        "AudioStreamingMusic"
+      ],
+      "Feel at home": [
+        "ShowFavoritesOnLogin",
+        "SlipstreamSLTClock24Hour",
+        "NameTagShowFriends",
+        "ChatAutocompleteGestures",
+        "ChatSystemMessageBrackets",
+        "ShowDeviceSettings",
+        "UpdateCheckEnabled",
+        "BrowserJavascriptEnabled",
+        "InventorySearchPerTab",
+        "ChatHistoryCtrlFSearch"
+      ]
+    },
+    "Show all": {
+      "Graphics & Display": [
+        "Display & frame rate",
+        "Avatars",
+        "Textures & memory",
+        "Lighting & atmosphere",
+        "Reflections",
+        "Geometry & terrain",
+        "Post & upscaling",
+        "Rez Effects"
+      ],
+      "Audio & Voice": [
+        "Levels & devices",
+        "Spatial audio",
+        "UI sounds"
+      ],
+      "Chat & People": [
+        "Conversation layout",
+        "Chat bar",
+        "Names & appearance",
+        "Alerts",
+        "Groups",
+        "Images",
+        "Commands",
+        "Reject",
+        "Autoresponse"
+      ],
+      "Camera & Movement": [
+        "Movement",
+        "Camera",
+        "Key bindings",
+        "Game controllers",
+        "Combat"
+      ],
+      "Privacy & Safety": [
+        "Privacy & sharing",
+        "Safety",
+        "RLVa",
+        "Telemetry"
+      ],
+      "Building & Uploads": [
+        "Building defaults",
+        "Uploads"
+      ],
+      "Interface": [
+        "Language & interface",
+        "Colors",
+        "Skins"
+      ],
+      "Network & Cache": [
+        "Connection & proxy",
+        "Caches"
+      ],
+      "Advanced & Updates": [
+        "Updates",
+        "Diagnostics & advanced"
+      ]
+    },
+    "Search": "Entire inventory, including hidden second-tier controls"
+  },
+  "D / ownership": {
+    "Hub / feature links": {
+      "Graphics & Display": [
+        "Display & frame rate",
+        "Avatars",
+        "Textures & memory",
+        "Lighting & atmosphere",
+        "Reflections",
+        "Geometry & terrain",
+        "Post & upscaling",
+        "Rez Effects"
+      ],
+      "Audio & Voice": [
+        "Levels & devices",
+        "Spatial audio",
+        "UI sounds"
+      ],
+      "Chat & People": [
+        "Conversation layout",
+        "Chat bar",
+        "Names & appearance",
+        "Alerts",
+        "Groups",
+        "Images",
+        "Commands",
+        "Reject",
+        "Autoresponse"
+      ],
+      "Camera & Movement": [
+        "Movement",
+        "Camera",
+        "Key bindings",
+        "Game controllers",
+        "Combat"
+      ],
+      "Privacy & Safety": [
+        "Privacy & sharing",
+        "Safety",
+        "RLVa",
+        "Telemetry"
+      ],
+      "Building & Uploads": [
+        "Building defaults",
+        "Uploads"
+      ]
+    },
+    "Hub / viewer-wide": {
+      "Interface": [
+        "Language & interface",
+        "Colors",
+        "Skins"
+      ],
+      "Network & Cache": [
+        "Connection & proxy",
+        "Caches"
+      ],
+      "Advanced & Updates": [
+        "Updates",
+        "Diagnostics & advanced"
+      ]
+    },
+    "Search": "Open the existing feature at the matching control"
+  }
+}

@@ -1,0 +1,214 @@
+// Actual production class/controllers with inert typed inventory/settings/queue.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+#include <boost/function.hpp>
+static long fault=-1,allocations=0;
+void* operator new(size_t n){if(fault>=0&&allocations++==fault){fault=-1;throw std::bad_alloc();}if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+using U32=unsigned;using S32=int;using U64=unsigned long long;using F64=double;using KEY=int;using MASK=int;
+struct LLUUID
+{
+    int value=0;static const LLUUID null;
+    bool notNull()const{return value!=0;}bool isNull()const{return value==0;}
+    std::string asString()const{return std::to_string(value);}
+    bool operator==(const LLUUID&r)const{return value==r.value;}bool operator!=(const LLUUID&r)const{return !(*this==r);}
+    bool operator<(const LLUUID&r)const{return value<r.value;}
+};
+const LLUUID LLUUID::null{};using uuid_vec_t=std::vector<LLUUID>;
+@ADMISSION@
+using inventory_func_type=boost::function<void(const LLUUID&)>;
+template<class T>struct LLSingleton
+{
+    static inline T* current=nullptr;static inline unsigned recreations=0;
+    static bool instanceExists(){return current;}
+    static T&instance(){if(!current){++recreations;assert(false);}return *current;}
+};
+#define LLSINGLETON(T) public:T()=default
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+template<class T>struct LLHandle{};
+struct LLApp{static inline bool exiting=false;static bool isExiting(){return exiting;}};
+namespace LLFolderType{enum EType{FT_NONE,FT_TRASH};}
+struct LLInventoryObject{using const_object_list_t=std::vector<const LLInventoryObject*>;int value=0;explicit LLInventoryObject(int n):value(n){}virtual~LLInventoryObject()=default;};
+struct LLViewerInventoryItem:LLInventoryObject{using LLInventoryObject::LLInventoryObject;};
+static unsigned notices=0;
+static bool inventory_operation_admitted(const LLAdmission&a){if(!a.accepted())++notices;return a.accepted();}
+static const char*kFolderNames[]={"Equipment","Loadouts","Outdated"};
+static const char*kFolderSettings[]={"SLLoadoutFolderEquipment","SLLoadoutFolderLoadouts","SLLoadoutFolderOutdated"};
+static LLUUID folderIds[3]{};
+struct Agent{LLUUID session{1};LLUUID getSessionID() const{return session;}}gAgent;
+struct Settings
+{
+    unsigned worn=0;LLUUID wornId;bool throwFolder=false,throwWorn=false;
+    void setString(const char*key,const std::string&value)
+    {
+        if(std::string(key)=="SLLoadoutWorn"){if(std::exchange(throwWorn,false))throw std::bad_alloc();++worn;wornId={std::stoi(value)};return;}
+        if(std::exchange(throwFolder,false))throw std::bad_alloc();
+        for(int f=0;f<3;++f)if(std::string(key)==kFolderSettings[f])folderIds[f]={std::stoi(value)};
+    }
+}gSavedPerAccountSettings;
+struct Inventory
+{
+    struct Request{LLUUID parent;std::string name;inventory_func_type complete;};
+    LLAdmission::Code code=LLAdmission::Code::Accepted;unsigned attempts=0,writes=0;bool synchronous=false,throwBefore=false;
+    std::vector<Request>pending;std::set<int>categories;std::map<int,LLViewerInventoryItem>items;
+    LLUUID getRootFolderID()const{return {1};}const void*getCategory(LLUUID id)const{return categories.count(id.value)?this:nullptr;}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType)const{return {99};}bool isObjectDescendentOf(LLUUID,LLUUID)const{return false;}
+    LLViewerInventoryItem*getItem(LLUUID id){auto it=items.find(id.value);return it==items.end()?nullptr:&it->second;}
+    LLAdmission createNewCategory(LLUUID parent,LLFolderType::EType,const std::string&name,const inventory_func_type&complete,LLUUID=LLUUID::null,size_t bytes=0)
+    {
+        ++attempts;if(std::exchange(throwBefore,false))throw std::bad_alloc();
+        if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);
+        assert(bytes<8*1024*1024);pending.push_back({parent,name,complete});++writes;
+        if(synchronous){const LLUUID id{int(100+writes)};categories.insert(id.value);complete(id);}
+        return LLAdmission::admitted();
+    }
+    void reply(size_t n,LLUUID id){assert(n<pending.size());auto cb=std::move(pending[n].complete);pending[n].complete.clear();if(id.notNull())categories.insert(id.value);cb(id);}
+}gInventory;
+static LLAdmission::Code linkCode=LLAdmission::Code::Busy;static unsigned linkAttempts=0,linkWrites=0;static LLUUID linkTarget;static std::function<void()>onLink;
+static LLAdmission link_inventory_array(const LLUUID&id,LLInventoryObject::const_object_list_t&objects,std::nullptr_t)
+{++linkAttempts;assert(!objects.empty());if(linkCode!=LLAdmission::Code::Accepted)return LLAdmission::refused(linkCode);++linkWrites;linkTarget=id;if(onLink)onLink();return LLAdmission::admitted();}
+namespace LLStringUtil{static void trim(std::string&s){auto a=s.find_first_not_of(' ');auto b=s.find_last_not_of(' ');s=a==std::string::npos?"":s.substr(a,b-a+1);}}
+@CLASS@
+GMDXLoadouts::~GMDXLoadouts()=default;
+LLUUID GMDXLoadouts::folder(EFolder f)const{return folderIds[f];}
+struct LLUploadQueue
+{
+    struct Job{std::string mName;size_t mRetainedBytes=0;std::function<LLAdmission(std::function<void()>)>mAfter;};
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline std::vector<std::shared_ptr<Job>>jobs;static inline unsigned released=0;
+    static LLUploadQueue&instance(){static LLUploadQueue q;return q;}
+    LLAdmission submit(const Job&job)
+    {assert(job.mRetainedBytes&&job.mRetainedBytes<9*1024*1024);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);jobs.push_back(std::make_shared<Job>(job));return LLAdmission::admitted();}
+    static LLAdmission tick(size_t n)
+    {auto keep=jobs.at(n);assert(keep);return keep->mAfter([n]{if(jobs[n]){jobs[n].reset();++released;}});}
+};
+@CLEAN@
+@CONTROLLER@
+@METHODS@
+struct ThrowCopy
+{
+    static inline bool fail=false;int*called;
+    explicit ThrowCopy(int&n):called(&n){}ThrowCopy(const ThrowCopy&o):called(o.called){if(fail)throw std::bad_alloc();}
+    void operator()(const LLUUID&)const{++*called;}
+};
+static void reset()
+{
+    fault=-1;LLUploadQueue::jobs.clear();LLUploadQueue::released=0;LLUploadQueue::code=LLAdmission::Code::Accepted;
+    onLink={};gAgent.session={1};gInventory=Inventory{};gSavedPerAccountSettings=Settings{};linkCode=LLAdmission::Code::Busy;linkWrites=linkAttempts=0;
+    for(auto&id:folderIds) { id={}; }
+    gInventory.items.emplace(7,LLViewerInventoryItem(7));gInventory.items.emplace(8,LLViewerInventoryItem(8));
+}
+static GMDXLoadouts::slots_t slots()
+{
+    GMDXLoadouts::Weapon weapon;weapon.id={4};weapon.name="fake weapon";weapon.group="fake group";weapon.parts={{7},{8}};
+    return {{"fake slot",weapon}};
+}
+int main()
+{
+    using C=LLAdmission::Code;
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;auto intent=slots();LLUploadQueue::code=C::Busy;
+        owner.createLoadout(" fake |loadout ",intent,true);assert(LLUploadQueue::jobs.empty()&&gInventory.writes==0&&gSavedPerAccountSettings.worn==0);
+        LLUploadQueue::code=C::Accepted;owner.createLoadout(" fake |loadout ",intent,true);assert(LLUploadQueue::jobs.size()==1&&gInventory.writes==0);
+        const auto source=owner.mCreateSources[0].lock();assert(source&&source->slots.size()==1&&LLUploadQueue::jobs[0]->mRetainedBytes>sizeof(GMDXLoadouts::Weapon));
+        gInventory.code=C::Busy;assert(LLUploadQueue::tick(0).code()==C::Busy&&!source->parentAdmitted&&owner.mFolderWaiters[1].empty());
+        gInventory.throwBefore=true;assert(LLUploadQueue::tick(0).code()==C::AllocationDeferred&&!source->parentAdmitted&&owner.mFolderWaiterBytes[1]==0);
+        gInventory.code=C::Accepted;assert(!LLUploadQueue::tick(0).accepted()&&gInventory.writes==1);(void)LLUploadQueue::tick(0);assert(gInventory.writes==1);
+        gInventory.reply(0,{10});gInventory.code=C::Busy;assert(!LLUploadQueue::tick(0).accepted()&&source->parent==LLUUID{10}&&gInventory.writes==1);
+        gInventory.code=C::Accepted;assert(!LLUploadQueue::tick(0).accepted()&&gInventory.writes==2);gInventory.reply(1,{20});
+        assert(!LLUploadQueue::tick(0).accepted()&&linkWrites==0&&gSavedPerAccountSettings.worn==0);
+        owner.createLoadout(" fake |loadout ",intent,true);assert(LLUploadQueue::jobs.size()==1&&gInventory.writes==2); // exact pending reask
+        intent.clear();assert(source->slots.size()==1); // source owns the original graph
+        (void)LLUploadQueue::tick(0);assert(source->category==LLUUID{20}&&gInventory.writes==2&&linkWrites==0);
+        linkCode=C::Accepted;gSavedPerAccountSettings.throwWorn=true;assert(LLUploadQueue::tick(0).code()==C::AllocationDeferred&&linkWrites==1&&gSavedPerAccountSettings.worn==0);
+        assert(LLUploadQueue::tick(0).accepted()&&linkWrites==1&&linkTarget==LLUUID{20}&&gSavedPerAccountSettings.wornId==LLUUID{20}&&LLUploadQueue::released==1);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;
+        // Accepted unknown parent is held, including repeated Save and callers
+        // entering the typed helper after its null completion.
+        owner.createLoadout("fake unknown parent",slots(),true);(void)LLUploadQueue::tick(0);gInventory.reply(0,{});
+        assert(LLUploadQueue::tick(0).code()==C::Unavailable&&gInventory.writes==1);
+        owner.createLoadout("fake unknown parent",slots(),true);assert(LLUploadQueue::jobs.size()==1&&gInventory.writes==1);
+        int called=0;assert(!owner.tryWithFolder(GMDXLoadouts::LOADOUTS,[&](const LLUUID&){++called;},0).accepted()&&called==0);
+        owner.withFolder(GMDXLoadouts::LOADOUTS,[&](const LLUUID&id){assert(id.isNull());++called;});assert(called==1&&gInventory.writes==1);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;folderIds[1]={10};gInventory.categories.insert(10);
+        owner.createLoadout("fake unknown category",slots(),false);(void)LLUploadQueue::tick(0);gInventory.reply(0,{});
+        assert(LLUploadQueue::tick(0).code()==C::Unavailable);owner.createLoadout("fake unknown category",slots(),false);
+        assert(gInventory.writes==1&&LLUploadQueue::jobs.size()==1&&linkWrites==0&&gSavedPerAccountSettings.worn==0);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;gInventory.synchronous=true;linkCode=C::Accepted;
+        owner.createLoadout("fake synchronous",slots(),false);assert(LLUploadQueue::tick(0).accepted()&&gInventory.writes==2&&linkWrites==1&&gSavedPerAccountSettings.worn==0);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;int called=0;
+        const std::function<void(const LLUUID&)> cb=[&](const LLUUID&){++called;};gInventory.code=C::Busy;
+        assert(!owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,0).accepted()&&called==0&&owner.mFolderWaiterBytes[1]==0);
+        gInventory.code=C::Accepted;for(unsigned i=0;i<32;++i)assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,0).accepted());
+        assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,0).code()==C::Busy&&called==0&&gInventory.writes==1);
+        gSavedPerAccountSettings.throwFolder=true;gInventory.reply(0,{30});assert(called==32&&owner.mFolderWaiterBytes[1]==0);
+        // Persisting the optional setting failed, but the confirmed receipt
+        // still prevents creating another empty Loadouts parent.
+        assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,0).accepted()&&called==33&&gInventory.writes==1);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;int called=0;std::function<void(const LLUUID&)> cb=ThrowCopy(called);
+        ThrowCopy::fail=true;assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,0).code()==C::AllocationDeferred);ThrowCopy::fail=false;
+        assert(called==0&&owner.mFolderWaiters[1].empty()&&owner.mFolderWaiterBytes[1]==0&&gInventory.writes==0);
+        assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,cb,8*1024*1024).code()==C::TooLarge&&called==0);
+        std::string huge(8*1024*1024+1,'f');owner.createLoadout(huge,{},false);assert(LLUploadQueue::jobs.empty()&&gInventory.writes==0);
+    }
+    {
+        reset();alignas(GMDXLoadouts)unsigned char memory[sizeof(GMDXLoadouts)];auto*old=new(memory)GMDXLoadouts;GMDXLoadouts::current=old;
+        old->createLoadout("fake retiring",slots(),true);(void)LLUploadQueue::tick(0);auto callback=gInventory.pending[0].complete;old->~GMDXLoadouts();GMDXLoadouts::current=nullptr;
+        auto*now=new(memory)GMDXLoadouts;GMDXLoadouts::current=now;callback({40});assert(LLUploadQueue::tick(0).code()==C::Closed&&gSavedPerAccountSettings.worn==0&&GMDXLoadouts::recreations==0);now->~GMDXLoadouts();GMDXLoadouts::current=nullptr;
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;
+        owner.createLoadout("fake old session",slots(),true);(void)LLUploadQueue::tick(0);auto cb=gInventory.pending[0].complete;
+        gAgent.session={2};cb({50});assert(LLUploadQueue::tick(0).code()==C::Closed&&gSavedPerAccountSettings.worn==0&&gInventory.writes==1);
+        int delivered=0;assert(owner.tryWithFolder(GMDXLoadouts::LOADOUTS,[&](const LLUUID&){++delivered;},0).code()==C::Closed&&delivered==0);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;auto intent=slots();intent.begin()->second.parts.reserve(4096);
+        owner.createLoadout("fake charged graph",intent,false);
+        assert(LLUploadQueue::jobs[0]->mRetainedBytes>=intent.begin()->second.parts.capacity()*sizeof(LLUUID)+intent.begin()->first.capacity()+intent.begin()->second.name.capacity()+intent.begin()->second.group.capacity());
+    }
+    {
+        reset();auto owner=std::make_unique<GMDXLoadouts>();GMDXLoadouts::current=owner.get();gInventory.synchronous=true;linkCode=C::Accepted;
+        owner->createLoadout("fake callback retires owner",slots(),true);
+        onLink=[&]{owner.reset();GMDXLoadouts::current=nullptr;};
+        assert(LLUploadQueue::tick(0).code()==C::Closed&&linkWrites==1&&gSavedPerAccountSettings.worn==0&&GMDXLoadouts::recreations==0);
+    }
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;gInventory.synchronous=true;linkCode=C::Accepted;
+        owner.createLoadout("fake callback changes session",slots(),true);onLink=[] {gAgent.session={2};};
+        assert(LLUploadQueue::tick(0).code()==C::Closed&&linkWrites==1&&gSavedPerAccountSettings.worn==0);
+    }
+    // One-shot allocation failures during actual source construction/admission
+    // cannot start parent/category writes or mutate the original intent.
+    unsigned refused=0;
+    for(long site=0;site<22;++site)
+    {
+        reset();GMDXLoadouts owner;GMDXLoadouts::current=&owner;const auto intent=slots();const std::string name(64,'f');const auto before=notices;
+        fault=site;allocations=0;owner.createLoadout(name,intent,true);fault=-1;
+        assert(gInventory.writes==0&&intent.size()==1&&gSavedPerAccountSettings.worn==0);
+        if(LLUploadQueue::jobs.empty()){++refused;assert(notices==before+1);}
+    }
+    assert(refused>=8);GMDXLoadouts::current=nullptr;
+    std::cout<<"actual loadout source/parent/category/links/unknown/lifetime/graph cases passed\n";
+}

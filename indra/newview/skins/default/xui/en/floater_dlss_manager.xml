@@ -1,0 +1,272 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<floater
+  name="dlss_manager"
+  title="DLSS Runtime Manager"
+  width="640"
+  height="500"
+  can_resize="false"
+  layout="topleft"
+  save_rect="true">
+  <text
+    name="installed_heading"
+    font="SansSerifBold"
+    left="16"
+    top="28"
+    width="260"
+    height="16"
+    layout="topleft">Installed libraries</text>
+  <button
+    name="copy_build_btn"
+    label="Copy shim build cmd"
+    tool_tip="Copies the local build command for slipstream_ngx.dll to the clipboard."
+    left="346"
+    top="24"
+    width="160"
+    height="22"
+    visible="false"
+    layout="topleft" />
+  <button
+    name="open_folder_btn"
+    label="Open folder"
+    left="514"
+    top="24"
+    width="110"
+    height="22"
+    layout="topleft" />
+
+  <text
+    name="dlss_dir_label"
+    left="16"
+    top="54"
+    width="140"
+    height="16"
+    layout="topleft">Folder:</text>
+  <text
+    name="dlss_dir_value"
+    left="162"
+    top="54"
+    width="462"
+    height="16"
+    use_ellipses="true"
+    layout="topleft">-</text>
+
+  <text
+    name="shim_label"
+    left="16"
+    top="76"
+    width="140"
+    height="16"
+    layout="topleft">DLSS add-on shim:</text>
+  <text
+    name="shim_value"
+    left="162"
+    top="76"
+    width="462"
+    height="16"
+    use_ellipses="true"
+    layout="topleft">-</text>
+
+  <text
+    name="sr_label"
+    left="16"
+    top="98"
+    width="140"
+    height="16"
+    layout="topleft">Super Resolution:</text>
+  <text
+    name="sr_value"
+    left="162"
+    top="98"
+    width="462"
+    height="16"
+    use_ellipses="true"
+    layout="topleft">-</text>
+
+  <text
+    name="rr_label"
+    left="16"
+    top="120"
+    width="140"
+    height="16"
+    layout="topleft">Ray Reconstruction:</text>
+  <text
+    name="rr_value"
+    left="162"
+    top="120"
+    width="462"
+    height="16"
+    use_ellipses="true"
+    layout="topleft">-</text>
+
+  <text
+    name="fg_label"
+    left="16"
+    top="142"
+    width="140"
+    height="16"
+    layout="topleft">Frame Generation:</text>
+  <text
+    name="fg_value"
+    left="162"
+    top="142"
+    width="462"
+    height="16"
+    use_ellipses="true"
+    layout="topleft">-</text>
+
+  <text
+    name="pending_status"
+    left="16"
+    top="168"
+    width="608"
+    height="32"
+    word_wrap="true"
+    layout="topleft">No pending update.</text>
+
+  <text
+    name="download_heading"
+    font="SansSerifBold"
+    left="16"
+    top="208"
+    width="460"
+    height="16"
+    layout="topleft">Update from official NVIDIA/DLSS releases</text>
+
+  <text
+    name="release_label"
+    left="16"
+    top="234"
+    width="76"
+    height="18"
+    layout="topleft">Release:</text>
+  <combo_box
+    name="release_combo"
+    left="96"
+    top="232"
+    width="410"
+    height="22"
+    layout="topleft" />
+  <button
+    name="refresh_releases_btn"
+    label="Refresh"
+    left="514"
+    top="232"
+    width="110"
+    height="22"
+    layout="topleft" />
+
+  <check_box
+    name="dl_sr_chk"
+    label="Super Resolution (nvngx_dlss)"
+    initial_value="true"
+    left="16"
+    top="262"
+    width="608"
+    height="18"
+    layout="topleft" />
+  <check_box
+    name="dl_rr_chk"
+    label="Ray Reconstruction (nvngx_dlssd)"
+    initial_value="true"
+    left="16"
+    top="284"
+    width="608"
+    height="18"
+    layout="topleft" />
+  <check_box
+    name="dl_fg_chk"
+    label="Frame Generation (nvngx_dlssg)"
+    initial_value="true"
+    left="16"
+    top="306"
+    width="608"
+    height="18"
+    layout="topleft" />
+
+  <check_box
+    name="accept_license_chk"
+    label="I accept the NVIDIA RTX SDKs License"
+    tool_tip="Downloads directly from github.com/NVIDIA/DLSS under the NVIDIA RTX SDKs License."
+    initial_value="false"
+    left="16"
+    top="334"
+    width="480"
+    height="18"
+    layout="topleft" />
+  <button
+    name="view_license_btn"
+    label="View License"
+    left="514"
+    top="332"
+    width="110"
+    height="22"
+    layout="topleft" />
+
+  <button
+    name="download_stage_btn"
+    label="Download &amp; Stage"
+    left="16"
+    top="362"
+    width="150"
+    height="24"
+    layout="topleft" />
+  <button
+    name="cancel_btn"
+    label="Cancel"
+    left="174"
+    top="362"
+    width="86"
+    height="24"
+    layout="topleft" />
+
+  <text
+    name="local_heading"
+    font="SansSerifBold"
+    left="16"
+    top="400"
+    width="300"
+    height="16"
+    layout="topleft">Local files and rollback</text>
+
+  <button
+    name="import_files_btn"
+    label="Import DLLs..."
+    left="16"
+    top="422"
+    width="146"
+    height="24"
+    layout="topleft" />
+  <button
+    name="import_folder_btn"
+    label="Import Folder..."
+    left="170"
+    top="422"
+    width="146"
+    height="24"
+    layout="topleft" />
+  <button
+    name="rollback_btn"
+    label="Rollback Previous"
+    left="324"
+    top="422"
+    width="146"
+    height="24"
+    layout="topleft" />
+  <button
+    name="clear_pending_btn"
+    label="Clear Pending"
+    left="478"
+    top="422"
+    width="146"
+    height="24"
+    layout="topleft" />
+
+  <text
+    name="activity_text"
+    left="16"
+    top="456"
+    width="608"
+    height="34"
+    word_wrap="true"
+    layout="topleft">Changes are verified and applied automatically on next startup.</text>
+</floater>

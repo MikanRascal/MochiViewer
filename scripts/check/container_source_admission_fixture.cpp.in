@@ -1,0 +1,130 @@
+// Shared boundary prefix above; source controller/arrival below are verbatim.
+#include <list>
+#include <type_traits>
+using S32 = int;
+using inventory_func_type = boost::function<void(const LLUUID&)>;
+template<class T> struct LLPointer {
+    std::shared_ptr<T> ptr;
+    LLPointer()=default;LLPointer(T* v):ptr(v){}
+    template<class U> LLPointer(const LLPointer<U>& other):ptr(other.ptr){}
+    T*get()const{return ptr.get();}T*operator->()const{return ptr.get();}explicit operator bool()const{return bool(ptr);}
+};
+namespace LLAssetType {enum EType{AT_CATEGORY,AT_OBJECT};}
+namespace LLFolderType {enum EType{FT_NONE};static EType assetTypeToFolderType(LLAssetType::EType){return FT_NONE;}}
+struct LLSaleInfo {static const LLSaleInfo DEFAULT;};const LLSaleInfo LLSaleInfo::DEFAULT{};
+struct Permissions {};
+struct LLInventoryObject {
+    using object_list_t=std::list<LLPointer<LLInventoryObject>>;
+    LLUUID id{900};LLAssetType::EType type=LLAssetType::AT_CATEGORY;
+    virtual ~LLInventoryObject()=default;
+    virtual LLAssetType::EType getType()const{return type;}
+};
+struct LLInventoryItem:LLInventoryObject {
+    std::string name="item",description="description";
+    LLInventoryItem(){type=LLAssetType::AT_OBJECT;}
+    Permissions getPermissions()const{return {};}
+    LLUUID getAssetUUID()const{return {55};}int getInventoryType()const{return 6;}
+    const std::string& getName()const{return name;}const std::string& getDescription()const{return description;}
+    unsigned getFlags()const{return 0;}
+};
+static LLAdmission::Code itemAdmission=LLAdmission::Code::Busy;
+static unsigned sends=0,attempts=0;static size_t itemCharge=1024;
+static std::map<LLUUID,unsigned> itemSends,itemAttempts;
+static std::vector<LLUUID> admittedParents;
+struct LLViewerInventoryItem:LLInventoryItem {
+    LLUUID parent;
+    LLViewerInventoryItem(LLUUID key,LLUUID folder,Permissions,LLUUID,LLAssetType::EType,int,const std::string& n,const std::string& d,LLSaleInfo,unsigned,long){id=key;parent=folder;name=n;description=d;}
+    void setParent(LLUUID id){parent=id;}
+    LLSD asLLSD()const{LLSD value;value.retained=itemCharge;return value;}
+    LLAdmission updateServer(bool isNew)const{
+        assert(isNew);++attempts;++itemAttempts[id];
+        if(itemAdmission!=LLAdmission::Code::Accepted)return LLAdmission::refused(itemAdmission);
+        ++sends;++itemSends[id];admittedParents.push_back(parent);return LLAdmission::admitted(id);
+    }
+};
+struct LLViewerObject {LLUUID id{22};LLUUID getID()const{return id;}};
+struct Inventory {
+    LLAdmission::Code categoryAdmission=LLAdmission::Code::Busy;
+    unsigned categoryCalls=0,categorySends=0,modelUpdates=0,notifies=0;
+    bool failModel=false,failNotify=false,syncCategory=false;
+    inventory_func_type terminal;
+    const inventory_func_type* borrowed=nullptr;
+    std::vector<LLUUID> modelIds;
+    LLUUID getRootFolderID()const{return {100};}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType)const{return {123};}
+    LLAdmission createNewCategory(const LLUUID& root,LLFolderType::EType,const std::string&,const inventory_func_type& fn,const LLUUID&,size_t bytes){
+        assert(root==LLUUID{100}&&bytes==0);++categoryCalls;borrowed=&fn;
+        if(categoryAdmission!=LLAdmission::Code::Accepted)return LLAdmission::refused(categoryAdmission);
+        ++categorySends;if(syncCategory)fn({333});else terminal=fn;return LLAdmission::admitted();
+    }
+    void updateItem(const LLPointer<LLViewerInventoryItem>& item){if(std::exchange(failModel,false))throw std::bad_alloc();++modelUpdates;modelIds.push_back(item->id);}
+    void notifyObservers(){if(std::exchange(failNotify,false))throw std::bad_alloc();++notifies;}
+} gInventory;
+struct Camera {bool cameraMouselook(){return false;}void changeCameraToDefault(){}}gAgentCamera;
+struct LLTrans {static std::string getString(const char*){return "Acquired items";}};
+static long time_corrected(){return 123;}
+@NOTICE@
+@CONSTANTS@
+@METHODS@
+static LLInventoryObject::object_list_t incoming(unsigned count){
+    LLInventoryObject::object_list_t data;data.push_back(LLPointer<LLInventoryObject>(new LLInventoryObject));
+    for(unsigned i=0;i<count;++i){auto*item=new LLInventoryItem;item->id={i+1};data.push_back(LLPointer<LLInventoryObject>(item));}return data;
+}
+static void respondContainer(bool yes){
+    auto source=containerInventorySource;assert(source&&source->prompt.notNull());const auto id=source->prompt;
+    auto n=LLNotifications::instance().find(id);assert(n);LLSD notice,response;notice["id"]=id;response.integer=yes?0:1;n->fn(notice,response);LLNotifications::instance().live.erase(id);
+}
+static void category(LLUUID id){auto fn=gInventory.terminal;gInventory.terminal.clear();assert(fn);fn(id);}
+static void reset(){containerInventorySource.reset();LLNotifications::instance().live.clear();gInventory={};itemAdmission=LLAdmission::Code::Busy;itemCharge=1024;sends=attempts=0;itemSends.clear();itemAttempts.clear();admittedParents.clear();}
+int main(){
+    using Code=LLAdmission::Code;const Code refusals[]={Code::Busy,Code::AllocationDeferred,Code::Closed,Code::TooLarge,Code::Unavailable,Code::Unsupported};
+    LLViewerObject object;
+    for(auto code:refusals){
+        reset();auto data=incoming(2);gInventory.categoryAdmission=code;
+        container_inventory_arrived(&object,&data,1,reinterpret_cast<void*>(1));
+        auto source=containerInventorySource;assert(source&&source->cursor==0&&!source->categoryRequested&&!source->waitingForCategory);
+        assert(gInventory.categorySends==0&&sends==0&&gInventory.modelUpdates==0&&gInventory.notifies==0&&data.size()==3);
+        const auto*callback=gInventory.borrowed;auto id0=source->rows[0].item->id;
+        respondContainer(true);assert(gInventory.borrowed==callback&&source->rows[0].item->id==id0&&!source->categoryRequested);
+        respondContainer(false);assert(!containerInventorySource&&data.size()==3);
+    }
+    // A confirmed folder is reused; only a refused item is retried with its original UUID.
+    for(auto code:refusals){
+        reset();auto data=incoming(2);gInventory.categoryAdmission=Code::Accepted;itemAdmission=code;
+        container_inventory_arrived(&object,&data,2,reinterpret_cast<void*>(1));auto source=containerInventorySource;
+        assert(source->waitingForCategory&&gInventory.categorySends==1&&sends==0);
+        category({333});assert(!source->waitingForCategory&&source->category==LLUUID{333}&&source->cursor==0&&gInventory.modelUpdates==0);
+        auto id0=source->rows[0].item->id;auto generation=source->generation;
+        LLViewerObject other;other.id={23};auto otherData=incoming(1);
+        container_inventory_arrived(&other,&otherData,3,reinterpret_cast<void*>(1));assert(containerInventorySource->generation==generation&&otherData.size()==2);
+        itemAdmission=Code::Accepted;respondContainer(true);
+        assert(source->allAdmitted&&source->cursor==2&&sends==2&&gInventory.modelUpdates==2&&gInventory.categorySends==1);
+        assert(itemSends[id0]==1&&admittedParents[0]==LLUUID{333}&&data.size()==3);
+        // Repeated object inventory delivery is not permission to replay accepted work.
+        container_inventory_arrived(&object,&data,2,reinterpret_cast<void*>(1));assert(sends==2&&gInventory.categorySends==1);
+        respondContainer(true);assert(!containerInventorySource);
+    }
+    // Single-item/fake-root path preserves the asset-type destination, not the source fake root.
+    reset();{auto data=incoming(1);itemAdmission=Code::Busy;container_inventory_arrived(&object,&data,1,reinterpret_cast<void*>(1));auto source=containerInventorySource;auto id=source->rows[0].item->id;
+        assert(!source->multi&&gInventory.categoryCalls==0&&gInventory.modelUpdates==0);itemAdmission=Code::Accepted;respondContainer(true);
+        assert(source->allAdmitted&&sends==1&&itemSends[id]==1&&admittedParents[0]==LLUUID{123}&&gInventory.notifies==1);respondContainer(true);}
+    // Local model OOM after Accepted cannot cause a second send.
+    reset();{auto data=incoming(1);itemAdmission=Code::Accepted;gInventory.failModel=true;container_inventory_arrived(&object,&data,1,nullptr);auto source=containerInventorySource;auto id=source->rows[0].item->id;
+        assert(source->rows[0].admitted&&!source->rows[0].modelApplied&&source->cursor==0&&sends==1);respondContainer(true);
+        assert(source->allAdmitted&&itemSends[id]==1&&gInventory.modelUpdates==1);respondContainer(true);}
+    reset();{auto data=incoming(1);itemAdmission=Code::Accepted;gInventory.failNotify=true;container_inventory_arrived(&object,&data,1,nullptr);auto source=containerInventorySource;
+        assert(source->cursor==1&&source->modelDirty&&sends==1);respondContainer(true);assert(source->allAdmitted&&sends==1&&gInventory.notifies==1);respondContainer(true);}
+    // Unknown accepted category outcome is never retried. Stale generation cannot claim a later source.
+    reset();{auto data=incoming(2);gInventory.categoryAdmission=Code::Accepted;container_inventory_arrived(&object,&data,1,nullptr);auto generation=containerInventorySource->generation;
+        category({});assert(containerInventorySource->uncertain&&gInventory.categorySends==1);respondContainer(false);assert(containerInventorySource&&gInventory.categorySends==1);showContainerInventoryPrompt();respondContainer(true);assert(!containerInventorySource);
+        gInventory.categoryAdmission=Code::Busy;container_inventory_arrived(&object,&data,1,nullptr);auto current=containerInventorySource;containerCategoryCreated(generation,{333});assert(current->category.isNull());respondContainer(false);}
+    // 16 rows per explicit turn; a source prefix remains accepted exactly once.
+    reset();{auto data=incoming(40);gInventory.categoryAdmission=Code::Accepted;gInventory.syncCategory=true;itemAdmission=Code::Accepted;container_inventory_arrived(&object,&data,1,reinterpret_cast<void*>(1));auto source=containerInventorySource;
+        assert(source->cursor==16&&sends==16&&!source->allAdmitted);respondContainer(true);assert(source->cursor==32&&sends==32);respondContainer(true);assert(source->allAdmitted&&sends==40);for(const auto&row:itemSends)assert(row.second==1);respondContainer(true);}
+    // Too-large source and allocation/notification failures preserve the original object/list.
+    reset();{auto data=incoming(1025);container_inventory_arrived(&object,&data,1,reinterpret_cast<void*>(1));assert(!containerInventorySource&&gInventory.categoryCalls==0&&sends==0&&data.size()==1026);}
+    reset();{auto data=incoming(1025);data.pop_front();container_inventory_arrived(&object,&data,1,nullptr);assert(!containerInventorySource&&gInventory.categoryCalls==0&&sends==0&&data.size()==1025);}
+    reset();{auto data=incoming(1);itemCharge=MAX_CONTAINER_BYTES+1;container_inventory_arrived(&object,&data,1,nullptr);assert(!containerInventorySource&&sends==0&&gInventory.modelUpdates==0);}
+    reset();{auto data=incoming(1);failNotice=true;container_inventory_arrived(&object,&data,1,nullptr);auto source=containerInventorySource;assert(source&&sends==0);showContainerInventoryPrompt();respondContainer(false);assert(!containerInventorySource&&data.size()==2);}
+    reset();std::cout<<"PASS actual container admission source: bounded/refused/accepted cursor, confirmed category, root, OOM, no delete/complete inference\n";
+}

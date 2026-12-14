@@ -1,0 +1,86 @@
+// Actual observer implementation. Model/timer/UI values and BGF typed admission
+// are declared inert boundaries, not a native background-service proof.
+@VALUES@
+using U8 = unsigned char;
+using U32 = unsigned;
+using F32 = float;
+using uuid_vec_t = std::vector<LLUUID>;
+#define LL_DEBUGS(...) Sink{}
+#define llassert(value) assert(value)
+struct LLInventoryObserver { virtual ~LLInventoryObserver() = default; };
+bool inventory_operation_admitted(const LLAdmission& status)
+{ if (!status.accepted()) LLNotificationsUtil::add("GenericAlert"); return status.accepted(); }
+struct AISAPI { static bool isAvailable() { return true; } };
+void fetch_items_from_llsd(const LLSD&) {}
+struct LLInventoryModelBackgroundFetch
+{
+    static LLInventoryModelBackgroundFetch* getInstance() { static LLInventoryModelBackgroundFetch value; return &value; }
+    LLAdmission requestItemFetch(const LLUUID& id) try { return admit({unsigned(id.value)}); }
+    catch (const std::bad_alloc&) { return LLAdmission::refused(LLAdmission::Code::AllocationDeferred); }
+    void scheduleItemFetch(const LLUUID&) {}
+    void scheduleFolderFetch(const LLUUID&, bool) {}
+    bool isEverythingFetched() const { return true; }
+};
+#define private public
+#define protected public
+@API@
+#undef protected
+#undef private
+const S32 LLInventoryFetchItemsObserver::MAX_INDIVIDUAL_ITEM_REQUESTS = 7;
+const F32 LLInventoryFetchItemsObserver::FETCH_TIMER_EXPIRY = 60.f;
+@METHODS@
+struct Observer : LLInventoryFetchItemsObserver
+{
+    using LLInventoryFetchItemsObserver::LLInventoryFetchItemsObserver;
+    unsigned completions = 0;
+    void done() override { ++completions; }
+};
+void resetObserver()
+{
+    failAt = -1; allocation = 0;
+    replies.clear(); accepted.clear(); attempted.clear(); callbacks.clear(); replyIndex = 0;
+    LLTimer::now = 0; gIdleCallbacks = {}; gInventory = {}; LLApp::exiting = gDisconnected = false;
+}
+void tick(Observer& source) { LLTimer::now += .2; source.serviceItemAdmissions(); }
+int main()
+{
+    resetObserver();
+    {
+        Observer source(uuid_vec_t{1001,1002});
+        replies = {Code::Accepted,Code::Busy,Code::AllocationDeferred,Code::AllocationDeferred,Code::AllocationDeferred};
+        source.startFetch(); assert(accepted.size() == 1 && source.mAdmissionCursor == 1 && !source.isFinished());
+        tick(source); tick(source); tick(source);
+        assert(source.mAdmissionPaused && source.mIncomplete.size() == 2 && source.mAdmissionPending);
+        LLTimer::now = 120; source.changed(0);
+        assert(source.completions == 0 && source.mIncomplete.size() == 2 && !source.isFinished());
+        source.startFetch(); assert(accepted.size() == 2 && !source.mAdmissionPending && source.mAdmissionCursor == 2);
+        assert(accepted[0][0] == 1001 && accepted[1][0] == 1002);
+        for (unsigned id : {1001,1002})
+        { LLPointer<LLViewerInventoryItem> item = new LLViewerInventoryItem; item->id = id; item->finished = true; gInventory.items[id] = item; }
+        source.changed(0); source.changed(0); assert(source.completions == 1 && source.isFinished());
+    }
+    resetObserver();
+    { Observer source(uuid_vec_t{1001}); replies.assign(10,Code::Busy); source.startFetch(); assert(source.mAdmissionIdle); }
+    assert(!gIdleCallbacks.function);
+    resetObserver();
+    { Observer source(uuid_vec_t(65537,LLUUID(1))); source.startFetch(); assert(source.mSourceRefused && source.mIDs.empty() && !source.isFinished() && accepted.empty()); }
+    resetObserver();
+    {
+        LLPointer<LLViewerInventoryItem> item = new LLViewerInventoryItem; item->id = 1; item->parent = 700;
+        gInventory.items[1] = item;
+        LLPointer<LLViewerInventoryCategory> cat = new LLViewerInventoryCategory; cat->id = 700; cat->version = -1;
+        gInventory.categories[700] = cat;
+        Observer source(uuid_vec_t{1});
+        LLViewerInventoryCategory::duringFetch = [&]() { assert(source.mPreparing); source.changed(0); assert(source.completions == 0); };
+        source.startFetch(); LLViewerInventoryCategory::duringFetch = {};
+        assert(!source.isFinished() && source.completions == 0);
+        item->finished = true; source.changed(0); assert(source.completions == 1);
+    }
+    for (long failure = 0; failure < 20; ++failure)
+    {
+        resetObserver(); Observer source(uuid_vec_t{1001,1002});
+        allocation = 0; failAt = failure; source.startFetch(); failAt = -1;
+        if (source.mAdmissionPending) assert(!source.isFinished() && source.completions == 0);
+    }
+    std::cout << "actual observer admission/timeout/lifetime passed; inert BGF boundary\n";
+}

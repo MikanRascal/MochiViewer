@@ -1,0 +1,6 @@
+<!-- Slipstream interface icon set, drawn in the design (doc/design/mockups.html): HiddenAvatars. 24-unit grid, round caps and joins. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 4l16 16"/>
+  <path d="M2.5 12c2.2-4 5.4-6 9.5-6s7.3 2 9.5 6c-2.2 4-5.4 6-9.5 6s-7.3-2-9.5-6z"/>
+  <circle cx="12" cy="12" r="3"/>
+</svg>

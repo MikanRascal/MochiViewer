@@ -1,0 +1,383 @@
+// Production caller methods and exact submission tails; inventory/UI/transport are inert.
+#include <array>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+using S32 = int; using U32 = unsigned; using MASK = unsigned;
+struct LLUUID
+{
+    unsigned value = 0; static const LLUUID null;
+    bool isNull() const { return !value; } bool notNull() const { return value; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return !(*this == other); }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+using Code = LLAdmission::Code;
+static Code nextCode = Code::Busy;
+static unsigned alerts = 0, apiCalls = 0, previewed = 0;
+static bool synchronousCategory = false, synchronousUpdate = false, terminalCategoryOK = true;
+static std::function<void()> beforeCall;
+LLAdmission apiAdmission()
+{
+    ++apiCalls; if (beforeCall) beforeCall();
+    return nextCode == Code::Accepted ? LLAdmission::admitted({apiCalls}) : LLAdmission::refused(nextCode);
+}
+bool inventory_operation_admitted(const LLAdmission& result) { if (result.accepted()) return true; ++alerts; return false; }
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } };
+#define LL_DEBUGS(...) QuietLog()
+#define LL_WARNS(...) QuietLog()
+#define LL_ENDL 0
+#define llassert(value) assert(value)
+namespace boost { using std::bind; }
+using std::placeholders::_1;
+struct LLSD { std::map<std::string, std::string> fields; std::string& operator[](const std::string& key) { return fields[key]; } };
+struct LLStringUtil { static inline std::string null; static void trim(std::string&) {} };
+struct LLFolderType { enum EType { FT_NONE, FT_CALLINGCARD, FT_MARKETPLACE_LISTINGS, FT_OBJECT, FT_CLOTHING }; static EType lookup(const char*) { return FT_NONE; } };
+struct LLNotificationsUtil { static void add(const char*, const LLSD& = {}) { ++alerts; } };
+struct Control { std::string text = "draft"; bool enabled = true, checked = true; const std::string& getText() const { return text; } bool get() const { return checked; } void setEnabled(bool value) { enabled = value; } };
+using LLUICtrl = Control; using LLLineEditor = Control;
+struct LLPanel;
+template<class T> struct LLHandle
+{
+    T* pointer = nullptr; std::weak_ptr<bool> alive;
+    T* get() const { auto token = alive.lock(); return token && *token ? pointer : nullptr; }
+};
+struct LLPanel
+{
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true); Control control;
+    virtual ~LLPanel() { *alive = false; }
+    LLHandle<LLPanel> getHandle() { return {this, alive}; }
+    template<class T> T* getChild(const char*)
+    {
+        if constexpr (std::is_same_v<T, Control>) return &control;
+        else { static T child; return &child; }
+    }
+};
+struct LLFloater : LLPanel
+{
+    unsigned closed = 0;
+    LLHandle<LLFloater> getHandle() { return {this, alive}; }
+    void closeFloater() { ++closed; }
+};
+template<class T> struct LLPointer
+{
+    std::shared_ptr<T> ptr;
+    LLPointer() = default; LLPointer(T* value) : ptr(value) {}
+    template<class U> LLPointer(const LLPointer<U>& other) : ptr(other.ptr) {}
+    T* get() const { return ptr.get(); } T* operator->() const { return get(); }
+    operator T*() const { return get(); }
+    bool isNull() const { return !ptr; }
+};
+struct LLInventoryCallback { virtual ~LLInventoryCallback() = default; virtual void fire(const LLUUID&) = 0; };
+struct LLBoostFuncInventoryCallback : LLInventoryCallback
+{
+    std::function<void(const LLUUID&)> fn;
+    explicit LLBoostFuncInventoryCallback(std::function<void(const LLUUID&)> value) : fn(std::move(value)) {}
+    void fire(const LLUUID& id) override { fn(id); }
+};
+struct Permissions { LLUUID getOwner() const { return {9}; } };
+struct LLViewerInventoryItem
+{
+    LLUUID id{1}; std::string name = "original", desc = "old description";
+    LLViewerInventoryItem() = default;
+    explicit LLViewerInventoryItem(LLViewerInventoryItem* other) : id(other->id), name(other->name), desc(other->desc) {}
+    void rename(const std::string& text) { name = text; } void setDescription(const std::string& text) { desc = text; }
+    void setComplete(bool) {}
+    LLUUID getUUID() const { return id; } Permissions getPermissions() const { return {}; }
+    LLAdmission updateServer(bool) const { return apiAdmission(); }
+};
+struct ViewerObject
+{
+    LLUUID getAttachmentItemID() const { return {1}; } LLUUID getID() const { return {2}; }
+    bool isSelected() const { return false; }
+    void updateInventory(LLViewerInventoryItem*, int, bool) {} void dirtyInventory() {}
+};
+using LLViewerObject = ViewerObject;
+struct ObjectList { LLViewerObject object; LLViewerObject* findObject(LLUUID) { return &object; } } gObjectList;
+constexpr int TASK_INVENTORY_ITEM_KEY = 0;
+struct Node { std::string mName = "contents"; LLViewerObject object; LLViewerObject* getObject() { return &object; } };
+using LLSelectNode = Node;
+struct Selection
+{
+    bool attachment = true; Node node;
+    bool isAttachment() const { return attachment; } S32 getNumNodes() const { return 1; }
+    ViewerObject* getFirstObject() { return &node.object; }
+    S32 getRootObjectCount() const { return 1; } Node* getFirstRootNode() { return &node; }
+};
+using LLObjectSelectionHandle = std::shared_ptr<Selection>;
+struct LLSelectMgr
+{
+    LLObjectSelectionHandle selection = std::make_shared<Selection>(); unsigned names = 0, descriptions = 0;
+    static LLSelectMgr* getInstance() { static LLSelectMgr mgr; return &mgr; }
+    LLObjectSelectionHandle getSelection() { return selection; }
+    void selectionSetObjectName(const std::string&) { ++names; }
+    void selectionSetObjectDescription(const std::string&) { ++descriptions; }
+};
+using inventory_func_type = std::function<void(const LLUUID&)>;
+struct Observer {};
+struct Inventory
+{
+    struct Request { inventory_func_type callback; std::string name; LLFolderType::EType kind = LLFolderType::FT_NONE; bool done = false; };
+    std::array<Request, 16> requests{}; unsigned count = 0, updates = 0, notices = 0;
+    LLUUID friends, all, marketplace; LLViewerInventoryItem model;
+    LLUUID getRootFolderID() const { return {10}; }
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type) const { return type == LLFolderType::FT_MARKETPLACE_LISTINGS ? marketplace : LLUUID{7}; }
+    LLUUID findUserDefinedCategoryUUIDForType(LLFolderType::EType) const { return {8}; }
+    bool isInventoryUsable() const { return true; }
+    bool containsObserver(Observer*) const { return false; } void removeObserver(Observer*) {}
+    void updateItem(const LLPointer<LLViewerInventoryItem>& item) { ++updates; model = *item.get(); }
+    void notifyObservers() { ++notices; }
+    LLAdmission createNewCategory(LLUUID, LLFolderType::EType kind, const std::string& name, const inventory_func_type& callback)
+    {
+        const auto result = apiAdmission();
+        if (!result.accepted()) return result;
+        assert(count < requests.size()); const auto index = count++;
+        requests[index] = {callback, name, kind, false};
+        if (synchronousCategory) finish(index, terminalCategoryOK);
+        return result;
+    }
+    void finish(unsigned index, bool ok)
+    {
+        auto& request = requests[index]; LLUUID id = ok ? LLUUID{100 + index} : LLUUID{};
+        if (ok)
+        {
+            if (request.name == "Friends") friends = id;
+            if (request.name == "All") all = id;
+            if (request.kind == LLFolderType::FT_MARKETPLACE_LISTINGS) marketplace = id;
+        }
+        auto callback = request.callback; callback(id); request.done = true;
+    }
+} gInventory;
+static LLPointer<LLInventoryCallback> pendingUpdate;
+LLAdmission update_inventory_item(LLViewerInventoryItem*, LLPointer<LLInventoryCallback> callback)
+{
+    const auto result = apiAdmission();
+    if (result.accepted()) { pendingUpdate = callback; if (synchronousUpdate) callback->fire({1}); }
+    return result;
+}
+LLAdmission copy_inventory_item(LLUUID, LLUUID, LLUUID, LLUUID, const std::string&, const LLPointer<LLInventoryCallback>& callback)
+{
+    const auto result = apiAdmission(); if (result.accepted()) callback->fire({5}); return result;
+}
+struct Agent { LLUUID getID() const { return {1}; } } gAgent;
+struct LLPanelPermissions : LLPanel
+{
+    static LLViewerInventoryItem* findItem(LLUUID) { return &gInventory.model; }
+    static void onCommitName(LLUICtrl*, void*); static void onCommitDesc(LLUICtrl*, void*);
+};
+struct LLSidepanelItemInfo : LLPanel
+{
+    LLUUID mObjectID, mItemID{1}; S32 mUpdatePendingId = -1; bool fieldsEnabled = true; unsigned refreshed = 0;
+    LLPointer<LLViewerInventoryItem> draft{new LLViewerInventoryItem()};
+    void setPropertiesFieldsEnabled(bool value) { fieldsEnabled = value; }
+    void refresh() { ++refreshed; fieldsEnabled = true; }
+    void onCommitChanges(LLPointer<LLViewerInventoryItem>);
+    void onUpdateCallback(const LLUUID&, S32);
+    void onCommitPermissions(LLUICtrl*); void onCommitSaleInfo(LLUICtrl*);
+    void updatePermissions() { onCommitChanges(draft); } void updateSaleInfo() { onCommitChanges(draft); }
+};
+@PROPERTIES@
+std::string get_friend_folder_name() { return "Friends"; }
+std::string get_friend_all_subfolder_name() { return "All"; }
+struct LLFriendCardsManager
+{
+    @FRIENDSTATES@
+    static inline LLFriendCardsManager* current = nullptr;
+    LLFriendCardsManager() { current = this; }
+    ~LLFriendCardsManager() { if (current == this) current = nullptr; }
+    static bool instanceExists() { return current; }
+    static LLFriendCardsManager& instance() { assert(current); return *current; }
+    EManagerState mState = INIT; unsigned synced = 0;
+    LLUUID findFriendFolderUUIDImpl() const { return gInventory.friends; }
+    LLUUID findFriendAllSubfolderUUIDImpl() const { return gInventory.all; }
+    void fetchAndCheckFolderDescendents(LLUUID, std::function<void()> callback) { callback(); }
+    void syncFriendsFolder() { mState = MANAGER_READY; ++synced; }
+    EManagerState getManagerState() const { return mState; }
+    void syncFriendCardsFolders() { ensureFriendsFolderExists(); }
+    void ensureFriendsFolderExists(); void ensureFriendsAllFolderExists();
+};
+struct Folder { unsigned renames = 0; void setNeedsAutoRename(bool) { ++renames; } };
+struct LLFocusableElement {};
+struct LLInventoryPanel : LLPanel
+{
+    static inline LLInventoryPanel* active = nullptr; Folder folder; unsigned selections = 0;
+    static LLInventoryPanel* getActiveInventoryPanel() { return active; }
+    void setSelectionByID(LLUUID, bool) { ++selections; }
+    void setSelection(LLUUID, int) { ++selections; }
+    void openSelected() { ++previewed; } Folder* getRootFolder() { return &folder; }
+};
+static LLInventoryPanel listingPanel;
+struct LLTabContainer { LLPanel* getCurrentPanel() { return &listingPanel; } };
+struct LLPanelMarketplaceListings : LLPanel { void onAddButtonClicked(); };
+namespace MarketplaceStatusCodes { constexpr int MARKET_PLACE_MERCHANT = 1, MARKET_PLACE_MIGRATED_MERCHANT = 2; }
+struct LLMarketplaceData { static LLMarketplaceData& instance() { static LLMarketplaceData data; return data; } int getSLMStatus() const { return 1; } };
+struct LLFloaterMarketplaceListings : LLFloater
+{
+    bool mRootFolderCreating = false; LLUUID mRootFolderId; Observer* mCategoryAddedObserver = nullptr; unsigned updated = 0;
+    void setRootFolder(); void updateView() { ++updated; setRootFolder(); }
+};
+static std::function<void()> idleOnce;
+template<class Fn> void doOnIdleOneTime(Fn fn) { assert(!idleOnce); idleOnce = std::move(fn); }
+struct LLFloaterModelPreview { unsigned uploads = 0; bool isBulkMode() const { return true; } bool isModelUploadAllowed() const { return true; } void uploadNow() { ++uploads; } };
+struct LLFloaterMeshBulkUpload : LLFloater
+{
+    enum { ST_UPLOADING = 1 }; struct Entry { int mStatus = 0; };
+    bool mFolderResolved = false, mCreatingFolder = false, mFolderCreationFailed = false, mUploadAfterFolder = true;
+    LLUUID mParentFolder{8}, mDestFolder; S32 mCurrent = 0;
+    std::vector<Entry> mEntries{Entry{}};
+    Control check; Control* mNewFolderCheck = &check;
+    LLFloaterModelPreview preview; unsigned logs = 0, refreshes = 0;
+    void log(const std::string&) { ++logs; } void refreshButtons() { ++refreshes; }
+    LLFloaterModelPreview* getPreview(bool) { return &preview; }
+    void ensureFolder();
+};
+struct LLFloaterOpenObject : LLFloater
+{
+    LLObjectSelectionHandle mObjectSelection = std::make_shared<Selection>(); static inline unsigned moves = 0;
+    bool moveToInventory(bool, bool = false); void onClickMoveToInventory();
+    static void callbackCreateInventoryCategory(const LLUUID& category_id, LLUUID, bool, bool)
+    { @OPENCALLBACK@
+      ++moves; }
+};
+struct FocusMgr { LLFocusableElement* getKeyboardFocus() { return nullptr; } void setKeyboardFocus(LLFocusableElement*) {} } gFocusMgr;
+constexpr int TAKE_FOCUS_NO = 0, ACCEPT_NO = 0, ACCEPT_YES_SINGLE = 1;
+void menuUpdate(LLPointer<LLViewerInventoryItem> item)
+{
+    const LLUUID item_id{1};
+    @MENU@
+}
+@DROPS@
+@METHODS@
+static void friendModelChanged(LLFriendCardsManager& cards_manager)
+{
+    constexpr auto INIT = LLFriendCardsManager::INIT;
+    @FRIENDRECOVERY@
+}
+
+static void reset()
+{
+    nextCode = Code::Busy; alerts = apiCalls = previewed = 0; beforeCall = {};
+    synchronousCategory = synchronousUpdate = false; terminalCategoryOK = true;
+    gInventory = {}; pendingUpdate = {}; idleOnce = {};
+    LLSelectMgr::getInstance()->names = LLSelectMgr::getInstance()->descriptions = 0;
+    LLInventoryPanel::active = &listingPanel; listingPanel.selections = listingPanel.folder.renames = 0;
+    LLFloaterOpenObject::moves = 0;
+}
+static void modelAndDropRefusal()
+{
+    for (auto code : {Code::Busy, Code::AllocationDeferred, Code::Closed, Code::TooLarge, Code::Unavailable, Code::Accepted})
+    {
+        reset(); nextCode = code; const bool accepted = code == Code::Accepted;
+        LLPanelPermissions panel;
+        LLPanelPermissions::onCommitName(nullptr, &panel);
+        LLPanelPermissions::onCommitDesc(nullptr, &panel);
+        assert(gInventory.updates == 2 * accepted && gInventory.notices == 2 * accepted);
+        assert(LLSelectMgr::getInstance()->names == accepted && LLSelectMgr::getInstance()->descriptions == accepted);
+        assert(panel.control.text == "draft");
+        LLPointer<LLViewerInventoryItem> item = new LLViewerInventoryItem();
+        menuUpdate(item); assert(previewed == accepted && listingPanel.selections == accepted);
+        unsigned fired = 0; LLPointer<LLInventoryCallback> callback = new LLBoostFuncInventoryCallback([&](const LLUUID&) { ++fired; });
+        assert(drop0(item.get(), callback) == (accepted ? ACCEPT_YES_SINGLE : ACCEPT_NO));
+        assert(drop1(item.get(), callback) == (accepted ? ACCEPT_YES_SINGLE : ACCEPT_NO));
+        assert(fired == 2 * accepted && item->name == "original");
+        LLFloaterOpenObject opened; opened.onClickMoveToInventory(); assert(opened.closed == accepted);
+        if (accepted) { const auto index = gInventory.count - 1; gInventory.finish(index, false); assert(!LLFloaterOpenObject::moves); }
+        gInventory.marketplace = {22};
+        LLPanelMarketplaceListings listings; listings.onAddButtonClicked();
+        if (accepted)
+        {
+            const auto selections = listingPanel.selections;
+            gInventory.finish(gInventory.count - 1, false); assert(listingPanel.selections == selections);
+        }
+    }
+}
+static void propertiesOwnership()
+{
+    for (const bool synchronous : {false, true})
+    {
+        reset(); LLSidepanelItemInfo side;
+        side.draft->name = "draft name"; const auto original = gInventory.model.name;
+        side.onCommitChanges(side.draft);
+        assert(side.mUpdatePendingId == -1 && side.fieldsEnabled && !side.refreshed && gInventory.model.name == original);
+        assert(!pendingUpdate.get());
+        side.onCommitPermissions(&side.control); side.onCommitSaleInfo(&side.control);
+        assert(side.control.enabled && side.fieldsEnabled && side.mUpdatePendingId == -1);
+        synchronousUpdate = synchronous; nextCode = Code::Accepted;
+        beforeCall = [&] { assert(side.fieldsEnabled && side.mUpdatePendingId == -1 && gInventory.updates == 0); };
+        side.onCommitChanges(side.draft); beforeCall = {};
+        assert(gInventory.model.name == "draft name" && gInventory.updates == 1);
+        if (synchronous) assert(side.mUpdatePendingId == -1 && side.refreshed == 1 && side.fieldsEnabled);
+        else { assert(!side.fieldsEnabled && side.mUpdatePendingId == 0); pendingUpdate->fire({1}); }
+        pendingUpdate->fire({1}); assert(side.refreshed == 1 && side.mUpdatePendingId == -1);
+    }
+    reset(); nextCode = Code::Accepted;
+    auto side = std::make_unique<LLSidepanelItemInfo>(); side->onCommitChanges(side->draft); side.reset();
+    pendingUpdate->fire({1}); // Weak handle ignores a dead owner.
+}
+static void folderStates()
+{
+    for (const bool synchronous : {false, true})
+    {
+        reset(); LLFloaterMarketplaceListings market;
+        market.setRootFolder(); assert(!market.mRootFolderCreating && gInventory.count == 0);
+        nextCode = Code::Accepted; synchronousCategory = synchronous;
+        market.setRootFolder(); assert(gInventory.count == 1);
+        if (!synchronous) { assert(market.mRootFolderCreating); gInventory.finish(0, true); }
+        assert(!market.mRootFolderCreating && market.mRootFolderId.notNull());
+        market.setRootFolder(); assert(gInventory.count == 1);
+        reset(); nextCode = Code::Accepted; synchronousCategory = synchronous; terminalCategoryOK = false;
+        LLFloaterMarketplaceListings uncertain; uncertain.setRootFolder();
+        if (!synchronous) gInventory.finish(0, false);
+        assert(uncertain.mRootFolderCreating); uncertain.setRootFolder(); assert(gInventory.count == 1);
+        reset(); LLFloaterMeshBulkUpload mesh;
+        mesh.ensureFolder(); assert(!mesh.mCreatingFolder && !mesh.mFolderResolved && mesh.mCurrent == 0 && mesh.mUploadAfterFolder);
+        nextCode = Code::Accepted; synchronousCategory = synchronous;
+        mesh.ensureFolder(); if (!synchronous) { assert(mesh.mCreatingFolder); gInventory.finish(0, true); }
+        assert(mesh.mFolderResolved && !mesh.mCreatingFolder && mesh.mDestFolder.notNull() && idleOnce);
+        auto fn = std::move(idleOnce); fn(); assert(mesh.preview.uploads == 1);
+        gInventory.finish(0, true); assert(!idleOnce); // Duplicate callback must not replay model upload.
+        reset(); nextCode = Code::Accepted;
+        LLFloaterMeshBulkUpload failed; failed.ensureFolder(); gInventory.finish(0, false);
+        assert(failed.mFolderCreationFailed && !failed.mFolderResolved && !failed.mUploadAfterFolder && failed.mDestFolder.isNull());
+        failed.ensureFolder(); assert(gInventory.count == 1 && !idleOnce);
+        reset(); nextCode = Code::Accepted;
+        LLFloaterMeshBulkUpload switched; switched.ensureFolder(); switched.mCurrent = 1;
+        gInventory.finish(0, true); auto switchedTick = std::move(idleOnce); assert(switchedTick); switchedTick();
+        assert(!switched.preview.uploads); // A folder callback cannot upload a newly selected model.
+    }
+}
+static void friendsNestedSource()
+{
+    reset(); LLFriendCardsManager friends;
+    friends.ensureFriendsFolderExists(); assert(friends.mState == LLFriendCardsManager::INIT && !gInventory.count);
+    nextCode = Code::Accepted; friends.ensureFriendsFolderExists();
+    assert(friends.mState == LLFriendCardsManager::CREATING_FRIENDS_FOLDER && gInventory.count == 1);
+    friends.ensureFriendsFolderExists(); assert(gInventory.count == 1);
+    nextCode = Code::Busy; gInventory.finish(0, true);
+    assert(gInventory.friends.notNull() && friends.mState == LLFriendCardsManager::INIT && gInventory.count == 1);
+    nextCode = Code::Accepted; friendModelChanged(friends);
+    assert(gInventory.count == 2 && friends.mState == LLFriendCardsManager::CREATING_ALL_FOLDER);
+    gInventory.finish(1, true); assert(friends.synced == 1 && friends.mState == LLFriendCardsManager::MANAGER_READY);
+    gInventory.finish(1, true); assert(friends.synced == 1);
+    reset(); nextCode = Code::Accepted; synchronousCategory = true;
+    LLFriendCardsManager immediate; immediate.ensureFriendsFolderExists();
+    assert(gInventory.count == 2 && immediate.synced == 1 && immediate.mState == LLFriendCardsManager::MANAGER_READY);
+    reset(); nextCode = Code::Accepted; LLFriendCardsManager uncertain;
+    uncertain.ensureFriendsFolderExists(); gInventory.finish(0, false);
+    uncertain.ensureFriendsFolderExists(); assert(gInventory.count == 1 && uncertain.mState == LLFriendCardsManager::CREATION_FAILED);
+    reset(); nextCode = Code::Accepted;
+    auto gone = std::make_unique<LLFriendCardsManager>(); gone->ensureFriendsFolderExists(); gone.reset();
+    gInventory.finish(0, true); assert(gInventory.count == 1); // A late callback never recreates a singleton or advances another owner.
+}
+int main()
+{
+    modelAndDropRefusal(); propertiesOwnership(); folderStates(); friendsNestedSource();
+    std::cout << "actual misc typed caller model/draft/callback/folder/drop admission state PASS\n";
+}

@@ -1,0 +1,90 @@
+// Actual AIS and seed log statements, all levels enabled, inert values only.
+#include "llsafeurldisplay.h"
+#include <cstdio>
+#include <sstream>
+#include <string>
+using S32 = int;
+static std::ostringstream output;
+#define LL_INFOS(...) output
+#define LL_DEBUGS(...) output
+#define LL_WARNS(...) output
+#define LL_ENDL '\n'
+struct Data
+{
+    std::string text;
+    unsigned size() const { return 7; }
+    const Data& operator[](const char*) const { return *this; }
+    const std::string& asStringRef() const { return text; }
+};
+struct Record
+{
+    std::string getName() const { return "FAKE_USERNAME"; }
+    int getVersion() const { return 4; }
+    int getDescendentCount() const { return 5; }
+    int getViewerDescendentCount() const { return 6; }
+    int getRegionID() const { return 42; }
+};
+struct Status
+{
+    std::string toString() const { return "FAKE_STATUS_PII https://caps.invalid/cap/FAKE_BEARER"; }
+    std::string toTerseString() const { return "Http_403"; }
+};
+static void ais(const std::string& url)
+{
+    const Data newInventory{"FAKE_INVENTORY_BODY"}, result{"FAKE_RESULT_BODY"};
+    const Status status;
+    const S32 type = 3;
+    const Record record;
+    const auto cat = &record;
+    /* ACTUAL_AIS_LOGS */
+}
+static void seeds(const std::string& url)
+{
+    const auto& seedCap = url;
+    const auto& gFirstSimSeedCap = url;
+    const Data input{url};
+    const Record record;
+    const auto regionp = &record;
+    const unsigned sim_ip = 1, sim_port = 2, region_handle = 3, teleport_flags = 4;
+    /* ACTUAL_SEED_LOGS */
+}
+static void chat()
+{
+    const Data postData{"FAKE_PARTICIPANT_AND_SESSION_IDS"}, result{"https://caps.invalid/cap/FAKE_RESULT_URL"};
+    const Status status;
+    [[maybe_unused]] const auto& sessionID = postData;
+    [[maybe_unused]] const auto& tempSessionId = postData;
+    /* ACTUAL_CHAT_LOGS */
+}
+static void chatHistory(const std::string& url)
+{
+    const Data postData{"FAKE_HISTORY_SESSION_ID"}, history{"FAKE_HISTORY_MESSAGE_BODY"};
+    [[maybe_unused]] const Data httpResults{"https://caps.invalid/cap/FAKE_HISTORY_RESPONSE_URL"};
+    [[maybe_unused]] const std::string sessionId = "FAKE_HISTORY_UUID";
+    [[maybe_unused]] const std::string from = "FAKE_HISTORY_SENDER", message = "FAKE_HISTORY_OPENING_MESSAGE";
+    [[maybe_unused]] const unsigned timestamp = 999;
+    const Status status;
+    /* ACTUAL_HISTORY_LOGS */
+}
+int main()
+{
+    unsigned cases = 0, failures = 0;
+    for (const auto& url : {
+        std::string("https://caps.invalid/cap/FAKE_PATH?key=FAKE_QUERY#FAKE_FRAGMENT"),
+        std::string("https://FAKE_USER:FAKE_PASSWORD@caps.invalid/cap/FAKE_PATH"),
+        std::string("https://caps.invalid/FAKE_%GG"),
+        std::string("https://caps.invalid/") + std::string(5000, 'x') + "?token=FAKE_QUERY",
+        std::string()})
+    {
+        output.str(""); output.clear();
+        ais(url); seeds(url); chat(); chatHistory(url);
+        ++cases;
+        if (output.str().find("FAKE_") != std::string::npos || output.str().find("/cap/") != std::string::npos)
+        {
+            ++failures;
+            std::fprintf(stderr,"capability log site fixture %u failed (input withheld)\n", cases);
+        }
+    }
+    std::printf("%u fake all-level AIS/seed/chat/history log cases, %u failures\n",cases,failures);
+    return failures ? 1 : 0;
+}

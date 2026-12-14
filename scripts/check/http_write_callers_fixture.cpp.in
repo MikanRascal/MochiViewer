@@ -1,0 +1,122 @@
+// Actual caller option block and full chat helper, with synthetic coroutine replies.
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <ctime>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#define _LLCORE_HTTP_COMMON_H_
+#define LLCOREINT__REFCOUNTED_H_
+namespace boost { struct noncopyable {}; }
+namespace LLCore { using HttpTime = std::uint64_t; }
+#include "httpoptions.cpp"
+struct LogSink { template<typename T> LogSink& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) LogSink{}
+#define LL_ENDL 0
+struct LLSD
+{
+    std::string text;
+    int code = 200;
+    std::map<std::string, LLSD> fields;
+    LLSD& operator[](const std::string& key) { return fields[key]; }
+    const LLSD& operator[](const std::string& key) const { return fields.at(key); }
+    std::string asString() const { return text; }
+};
+namespace LLCore
+{
+struct HttpRequest { using ptr_t = std::shared_ptr<HttpRequest>; };
+struct HttpStatus
+{
+    int code;
+    explicit HttpStatus(int value) : code(value) {}
+    bool operator==(const HttpStatus& other) const { return code == other.code; }
+};
+}
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    static constexpr const char* HTTP_RESULTS = "synthetic_status";
+    std::array<int, 2> replies = {200, 200};
+    std::array<std::string, 2> urls;
+    unsigned calls = 0;
+    LLSD postAndSuspend(const LLCore::HttpRequest::ptr_t&, const std::string& url,
+                        const LLSD&, const LLCore::HttpOptions::ptr_t& options = {})
+    {
+        assert(options && options->getRetries() == 0);
+        assert(calls < replies.size());
+        urls[calls] = url;
+        LLSD response;
+        response[HTTP_RESULTS].code = replies[calls++];
+        return response;
+    }
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& result)
+    { return LLCore::HttpStatus(result.code); }
+};
+}
+struct LLApp { inline static bool exiting = false; static bool isExiting() { return exiting; } };
+bool gDisconnected = false;
+constexpr int HTTP_NOT_FOUND = 404;
+constexpr float CHAT_SESSION_CAP_WAIT_SECS = 20.f;
+std::string currentCap = "synthetic-b";
+unsigned capQueries = 0;
+std::string agent_chat_session_cap(float seconds)
+{ assert(seconds == 20.f); ++capQueries; return currentCap; }
+
+// PRODUCTION_CHAT_HELPER
+// PRODUCTION_AIS_COMMANDS
+constexpr int HTTP_TIMEOUT = @AIS_TIMEOUT@;
+bool configureAIS(COMMAND_TYPE type, const LLCore::HttpOptions::ptr_t& httpOptions)
+{
+// PRODUCTION_AIS_OPTIONS
+    return read_only_command;
+}
+
+int main()
+{
+    for (int code = COPYINVENTORY; code <= FETCHCATEGORYLINKS; ++code)
+    {
+        auto options = std::make_shared<LLCore::HttpOptions>();
+        const bool read_only_command = configureAIS(static_cast<COMMAND_TYPE>(code), options);
+        assert(options->getPriority() == LLCore::HttpOptions::Priority::Normal);
+        const bool fetch = code == FETCHITEM || code == FETCHCATEGORYCHILDREN ||
+            code == FETCHCATEGORYCATEGORIES || code == FETCHCATEGORYSUBSET ||
+            code == FETCHCOF || code == FETCHORPHANS || code == FETCHCATEGORYLINKS;
+        assert(read_only_command == fetch);
+        assert(options->getRetries() == (fetch ? LLCore::HTTP_RETRY_COUNT_DEFAULT : 0));
+        assert(options->getTimeout() == 180);
+    }
+    auto unknownOptions = std::make_shared<LLCore::HttpOptions>();
+    assert(!configureAIS(static_cast<COMMAND_TYPE>(999), unknownOptions));
+    assert(unknownOptions->getRetries() == 0);
+    assert(unknownOptions->getPriority() == LLCore::HttpOptions::Priority::Normal);
+
+    auto request = std::make_shared<LLCore::HttpRequest>();
+    for (const char* method : {"start conference", "start p2p voice", "accept invitation", "unknown"})
+    for (int status : {200, 400, 403, 404, 499, 500, 502, 503, 504, 599, 1, 7, 28, 56})
+    for (const char* cap : {"synthetic-a", "synthetic-b", ""})
+    for (int disconnected = 0; disconnected < 2; ++disconnected)
+    for (int exiting = 0; exiting < 2; ++exiting)
+    {
+        auto adapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();
+        adapter->replies = {status, 503}; // A second failure must never cause a third call.
+        LLSD body;
+        body["method"].text = method;
+        currentCap = cap;
+        capQueries = 0;
+        gDisconnected = disconnected;
+        LLApp::exiting = exiting;
+        LLSD result = post_chat_session(adapter, request, "synthetic-a", body);
+        const bool reask = std::string(method) == "accept invitation" && status == 404 &&
+            !disconnected && !exiting && currentCap == "synthetic-b";
+        assert(adapter->calls == (reask ? 2u : 1u));
+        assert(result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS].code == (reask ? 503 : status));
+        assert(adapter->urls[0] == "synthetic-a");
+        if (reask) assert(adapter->urls[1] == "synthetic-b");
+        if (std::string(method) != "accept invitation") assert(capQueries == 0);
+    }
+    std::cout << "actual AIS options: every command + unknown; actual chat helper: starts never replay, bounded accept re-ask, exact result\n";
+}

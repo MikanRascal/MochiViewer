@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// vkclean -- MISS-SKY TABLE bake (#1713; LLCleanRendererVK::recordMissSky, clean_miss_sky.glsl). Per texel
+// (azimuth x elevation x altitude layer), the physical-air sky a ray leaving the scene sees,
+// cmBoundarySky from the layer's altitude (the water height + cmMissSkyLayerHeight) along the
+// texel's direction: the march every RT / GI / capture miss ran per ray. Recorded after the physical
+// sky's tables (it reads uPkTrans / uPkMs and the frame info), only when its inputs changed.
+// Set 0 = draw set 0 (frame info, the physical sky tables; binding 74 itself is not declared here),
+// set 1 binding 0 = the table as a storage image.
+#define CLEAN_MISS_SKY_BAKE   // (binding 74 undeclared: the bake writes it through set 1)
+#define CLEAN_VIEW 0u
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "clean_frame_info.glsl"
+#include "clean_atmos_common.glsl"
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D uMissSkyOut;
+
+void main()
+{
+    const ivec3 sz = imageSize(uMissSkyOut);
+    const ivec3 p = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(p, sz))) return;
+    const vec3 V = cmMissSkyDir((vec2(p.xy) + 0.5) / vec2(sz.xy));
+    const vec3 O = vec3(0.0, 0.0, ssr.haze_mode.z + cmMissSkyLayerHeight(float(p.z)));
+    const vec3 L = cmOn() ? cmBoundarySky(O, V) : vec3(0.0);
+    imageStore(uMissSkyOut, p, vec4(L, 1.0));
+}

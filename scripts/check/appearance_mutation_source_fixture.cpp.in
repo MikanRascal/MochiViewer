@@ -1,0 +1,212 @@
+// Boundaries: fake model/cache/avatar/UI/clock and typed native admissions;
+// all source/API/receipt/cleanup bodies and their field layout are production.
+#include <array>
+#include <algorithm>
+#include <set>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+#include <utility>
+using U32=unsigned;using S32=int;using nullary_func_t=std::function<void()>;
+static int allocationFault=-1;
+void*operator new(std::size_t n){if(allocationFault==0){allocationFault=-1;throw std::bad_alloc();}if(allocationFault>0)--allocationFault;if(auto*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,std::size_t)noexcept{std::free(p);}
+struct LLUUID{unsigned value=0;static const LLUUID null;bool isNull()const{return !value;}bool notNull()const{return value;}void setNull(){value=0;}void generate(){static unsigned n=1000;value=++n;}bool operator==(LLUUID o)const{return value==o.value;}bool operator!=(LLUUID o)const{return value!=o.value;}bool operator<(LLUUID o)const{return value<o.value;}};
+const LLUUID LLUUID::null{};using uuid_vec_t=std::vector<LLUUID>;
+@ADMISSION@
+static double clockSeconds=0;
+struct LLFrameTimer{double expiry=0;void setTimerExpirySec(float delay){expiry=clockSeconds+delay;}bool hasExpired()const{return clockSeconds>=expiry;}};
+using LLTimer=LLFrameTimer;
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}template<class U>LLPointer(const LLPointer<U>&p):std::shared_ptr<T>(p){}LLPointer&operator=(T*p){this->reset(p);return*this;}operator T*()const{return this->get();}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLSD{bool retainedBytes(size_t limit,size_t&bytes)const noexcept{size_t n=text.capacity()+sizeof(LLSD);if(n>limit)return false;bytes=n;return true;}std::map<std::string,LLSD> fields;std::string text;LLUUID uuid;int integer=0;LLSD&operator[](const std::string&k){return fields[k];}const LLSD&operator[](const std::string&k)const{static const LLSD empty;auto i=fields.find(k);return i==fields.end()?empty:i->second;}LLSD&operator=(const char*s){text=s;return*this;}LLSD&operator=(LLUUID id){uuid=id;return*this;}LLUUID asUUID()const{return uuid;}};
+namespace LLWearableType{enum EType{WT_INVALID=-1,WT_SHAPE,WT_SKIN,WT_HAIR,WT_EYES,WT_SHIRT,WT_PANTS,WT_SHOES,WT_SOCKS,WT_JACKET,WT_GLOVES,WT_UNDERSHIRT,WT_UNDERPANTS,WT_SKIRT,WT_UNIVERSAL,WT_COUNT};}
+namespace LLAssetType{enum EType{AT_CLOTHING,AT_LINK,AT_LINK_FOLDER,AT_BODYPART,AT_OBJECT,AT_GESTURE};}
+namespace LLFolderType{enum EType{FT_NONE,FT_OUTFIT,FT_CLOTHING,FT_GESTURE,FT_MY_OUTFITS,FT_LOST_AND_FOUND=9};int assetTypeToFolderType(LLAssetType::EType){return 4;}}
+struct LLFloaterPerms{static unsigned getNextOwnerPerms(const char*){return 7;}static unsigned getEveryonePerms(const char*){return 0;}static unsigned getGroupPerms(const char*){return 0;}};
+struct LLPermissions{LLUUID getOwner()const{return{1};}unsigned getMaskNextOwner()const{return 3;}void setMaskNext(unsigned){}void setMaskEveryone(unsigned){}void setMaskGroup(unsigned){}};
+static unsigned modelChanges=0,avatarChanges=0,oldReverts=0,assetCreates=0,notices=0;
+struct LLViewerWearable{LLUUID asset{51},item{10},transaction{52};std::string name="wearable",description="source-description";LLUUID getAssetID()const{return asset;}LLUUID getItemID()const{return item;}LLUUID getTransactionID()const{return transaction;}void setItemID(LLUUID id){item=id;}std::string getName()const{return name;}std::string getDescription()const{return description;}LLAssetType::EType getAssetType()const{return LLAssetType::AT_CLOTHING;}bool isDirty()const{return true;}bool isOldVersion()const{return false;}LLPermissions getPermissions()const{return{};}void revertValuesWithoutUpdate(){++oldReverts;}};
+struct LLInventoryCategory{static constexpr int FETCH_NONE=0;void setFetching(int){}LLUUID id{4};LLUUID getUUID()const{return id;}LLUUID getThumbnailUUID()const{return{5};}LLFolderType::EType getPreferredType()const{return LLFolderType::FT_OUTFIT;}const std::string&getName()const{static const std::string name="category";return name;}};
+namespace LLInventoryType{enum EType{IT_WEARABLE,IT_GESTURE};}
+struct LLViewerInventoryItem{LLUUID id{10},parent{4},asset{51},transaction,linked;std::string name="item",description="desc";LLPermissions perms;
+    LLAssetType::EType actualType=LLAssetType::AT_CLOTHING;
+    LLAssetType::EType getActualType()const{return actualType;}LLInventoryType::EType getInventoryType()const{return LLInventoryType::IT_WEARABLE;}LLInventoryCategory*getLinkedCategory()const{return nullptr;}LLUUID getAssetUUID()const{return asset;}
+    LLViewerInventoryItem()=default;LLViewerInventoryItem(const LLViewerInventoryItem*p):LLViewerInventoryItem(*p){}
+    bool isWearableType()const{return true;}bool getIsLinkType()const{return linked.notNull();}LLAssetType::EType getType()const{return LLAssetType::AT_CLOTHING;}LLWearableType::EType getWearableType()const{return LLWearableType::WT_SHIRT;}LLUUID getUUID()const{return id;}LLUUID getParentUUID()const{return parent;}LLUUID getLinkedUUID()const{return linked;}LLPermissions getPermissions()const{return perms;}const std::string&getName()const{return name;}const std::string&getActualDescription()const{return description;}
+    void setComplete(bool){}void rename(const std::string&n){name=n;}void setDescription(const std::string&d){description=d;}void setPermissions(LLPermissions p){perms=p;}void setAssetUUID(LLUUID a){asset=a;}void setTransactionID(LLUUID t){transaction=t;}LLAdmission updateServer(bool)const;
+};
+namespace LLInventoryObserver{enum{LABEL=1,INTERNAL=2};}
+struct LLInventoryModel{static constexpr bool EXCLUDE_TRASH=true;using cat_array_t=std::vector<int>;using item_array_t=std::vector<LLPointer<LLViewerInventoryItem>>;};
+struct Model{std::map<LLUUID,LLPointer<LLViewerInventoryItem>> items;LLInventoryModel::cat_array_t cats;LLInventoryModel::item_array_t links;bool failModel=false;
+    LLViewerInventoryItem*getItem(LLUUID id){auto i=items.find(id);return i==items.end()?nullptr:i->second.get();}LLUUID findCategoryUUIDForType(int n){return{unsigned(n)};}void getDirectDescendentsOf(LLUUID,LLInventoryModel::cat_array_t*&c,LLInventoryModel::item_array_t*&i){c=&cats;i=&links;}
+    void updateItem(LLViewerInventoryItem*p,int=0){if(failModel){failModel=false;throw std::bad_alloc();}++modelChanges;items[p->id]=new LLViewerInventoryItem(p);}void notifyObservers(){}
+    void add(unsigned n,unsigned link=0){auto p=LLPointer<LLViewerInventoryItem>(new LLViewerInventoryItem);p->id={n};p->linked={link};items[{n}]=p;if(link)links.push_back(p);}
+    bool isObjectDescendentOf(LLUUID,LLUUID){return true;}
+    void collectDescendents(LLUUID,LLInventoryModel::cat_array_t&,LLInventoryModel::item_array_t&out,bool){out=links;}
+    template<class Filter>void collectDescendentsIf(LLUUID,LLInventoryModel::cat_array_t&,LLInventoryModel::item_array_t&out,bool,const Filter&){out=links;}
+    void addChangedMask(int,LLUUID){++modelChanges;}
+    bool categoryReady=true;
+    bool isCategoryComplete(LLUUID){return categoryReady;}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType){return{4};}LLUUID getRootFolderID(){return{1};}
+    using Category=LLInventoryCategory;
+    Category*getCategory(LLUUID id){static Category c;c.id=id;return &c;}
+    LLAdmission createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const std::function<void(const LLUUID&)>&,LLUUID);
+}gInventory;
+struct Region{bool bakesOnMeshEnabled(){return true;}};
+struct Agent{LLUUID getID(){return{1};}LLUUID getSessionID(){return{2};}Region*getRegion(){static Region r;return&r;}}gAgent;
+static bool gDisconnected=false,exiting=false;bool isAgentAvatarValid(){return true;}struct LLApp{static bool isExiting(){return exiting;}};struct Avatar{LLPointer<LLInventoryCallback>mEndCustomizeCallback;void wearableUpdated(LLWearableType::EType){++avatarChanges;}} avatar;static Avatar*gAgentAvatarp=&avatar;
+struct LLWearableList{std::vector<std::unique_ptr<LLViewerWearable>>cache;static LLWearableList&instance(){static LLWearableList w;return w;}LLViewerWearable*createNewWearable(LLWearableType::EType,Avatar*){++assetCreates;cache.emplace_back(new LLViewerWearable);cache.back()->asset={100+assetCreates};return cache.back().get();}LLViewerWearable*createCopy(const LLViewerWearable*w,const std::string&name){auto*p=createNewWearable(LLWearableType::WT_SHIRT,nullptr);p->name=name;p->description=w->description;return p;}};
+struct Backend{using Code=LLAdmission::Code;Code copy=Code::Busy,create=Code::Busy,update=Code::Busy,link=Code::Busy,remove=Code::Busy,wear=Code::Busy;unsigned copies=0,creates=0,updates=0,links=0,removes=0,wears=0;std::vector<LLPointer<LLInventoryCallback>>callbacks;std::vector<std::string> sentNames;std::vector<LLUUID> removedIds;
+    LLAdmission send(Code status,unsigned&count,LLPointer<LLInventoryCallback>cb={}){if(status==Code::Accepted){++count;if(cb)callbacks.push_back(cb);return LLAdmission::admitted();}return LLAdmission::refused(status);}
+}backend;
+LLAdmission LLViewerInventoryItem::updateServer(bool)const{return backend.send(backend.update,backend.updates);}
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&name,LLPointer<LLInventoryCallback>cb){if(backend.copy==LLAdmission::Code::Accepted)backend.sentNames.push_back(name);return backend.send(backend.copy,backend.copies,cb);}
+LLAdmission create_inventory_wearable(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&name,const std::string&,LLAssetType::EType,LLWearableType::EType,unsigned,LLPointer<LLInventoryCallback>cb,size_t=0){if(backend.create==LLAdmission::Code::Accepted)backend.sentNames.push_back(name);return backend.send(backend.create,backend.creates,cb);}
+LLAdmission update_inventory_item(LLViewerInventoryItem*,LLPointer<LLInventoryCallback>cb){return backend.send(backend.update,backend.updates,cb);}
+LLAdmission link_inventory_object(LLUUID,LLPointer<LLViewerInventoryItem>,LLPointer<LLInventoryCallback>cb){return backend.send(backend.link,backend.links,cb);}
+LLAdmission remove_inventory_item(LLUUID id,LLPointer<LLInventoryCallback>cb,bool=false){if(backend.remove==LLAdmission::Code::Accepted)backend.removedIds.push_back(id);return backend.send(backend.remove,backend.removes,cb);}
+bool inventory_operation_admitted(const LLAdmission&a){if(!a.accepted())++notices;return a.accepted();}
+
+struct Prompt{LLUUID id;LLUUID getID(){return id;}};
+struct LLNotificationsUtil{static int getSelectedOption(const LLSD&,const LLSD&r){return r.integer;}static std::shared_ptr<Prompt>add(const char*,const LLSD&,const LLSD&,bool(*)(const LLSD&,const LLSD&)){++notices;auto p=std::make_shared<Prompt>();p->id.generate();return p;}};
+constexpr size_t DB_INV_ITEM_NAME_STR_LEN=63;
+
+using inventory_func_type=std::function<void(const LLUUID&)>;
+LLAdmission Model::createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const inventory_func_type&,LLUUID){return LLAdmission::refused(LLAdmission::Code::Busy);}
+LLAdmission link_inventory_object(LLUUID,LLUUID,LLPointer<LLInventoryCallback>cb){return backend.send(backend.link,backend.links,cb);}
+LLAdmission slam_inventory_folder(LLUUID,const LLSD&,LLPointer<LLInventoryCallback>cb){return backend.send(backend.update,backend.updates,cb);}
+LLAdmission update_inventory_item(LLUUID,const LLSD&,LLPointer<LLInventoryCallback>cb){return backend.send(backend.update,backend.updates,cb);}
+struct Wearables{bool canAddWearable(LLWearableType::EType){return false;}void notifyLoadingStarted(){}bool moveWearable(LLViewerInventoryItem*,bool){++avatarChanges;return true;}}gAgentWearables;
+struct LLFindWearablesOfType{explicit LLFindWearablesOfType(LLWearableType::EType){}};
+struct WearablesOrderComparator{explicit WearablesOrderComparator(LLWearableType::EType){}bool operator()(const LLPointer<LLViewerInventoryItem>&a,const LLPointer<LLViewerInventoryItem>&b)const{return a->description<b->description;}};
+void repair_cof_link_owner(LLViewerInventoryItem*){}
+struct rlv_handler_t{static bool isEnabled(){return false;}};
+bool rlvPredCanRemoveItem(const LLPointer<LLViewerInventoryItem>&){return true;}
+#define RLV_ASSERT(expr) assert(expr)
+using Code=LLAdmission::Code;
+using LLInventoryItem=LLViewerInventoryItem;using LLViewerInventoryCategory=LLInventoryCategory;
+#define LL_WARNS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_DEBUGS(...) std::cerr
+#define LL_ENDL std::endl
+#define llassert(expr) assert(expr)
+struct LLInvCreateLog{struct Site{explicit Site(const char*){}};};
+void selfStopPhase(const char*){}
+struct LLOutfitListBase{static bool isTreeFolder(LLUUID){return false;}};
+struct AISAPI{using completion_t=std::function<void(const LLUUID&)>;static inline bool available=true;static bool isAvailable(){return available;}static LLAdmission CopyLibraryCategory(LLUUID,LLUUID,bool,const completion_t&){return LLAdmission::refused(LLAdmission::Code::Busy);}};
+struct LLInventoryModelBackgroundFetch{static inline nullary_func_t held;static LLInventoryModelBackgroundFetch&instance(){static LLInventoryModelBackgroundFetch f;return f;}LLAdmission fetchFolderAndLinks(LLUUID,const nullary_func_t&cb){if(backend.create!=Code::Accepted)return LLAdmission::refused(backend.create);held=cb;++backend.creates;return LLAdmission::admitted();}LLAdmission fetchCOF(const nullary_func_t&cb){return fetchFolderAndLinks({},cb);}};
+void callAfterCategoryFetch(LLUUID,const nullary_func_t&cb){LLInventoryModelBackgroundFetch::held=cb;}
+@AFTER@
+struct LLAppearanceMgr{
+@FIELDS@
+@API@
+    void wearInventoryCategory(LLInventoryCategory*,bool,bool);
+    void addCOFItemLink(const LLInventoryItem*,LLPointer<LLInventoryCallback>,const std::string);
+    void addCOFItemLink(const LLUUID&,LLPointer<LLInventoryCallback>,const std::string);
+    void shallowCopyCategoryContents(const LLUUID&,const LLUUID&,LLPointer<LLInventoryCallback>);
+    void shallowCopyCategory(const LLUUID&,const LLUUID&,LLPointer<LLInventoryCallback>);
+    void makeNewOutfitLinks(const std::string&,bool,const LLUUID&);
+    void wearCategoryFinal(const LLUUID&,bool,bool);
+    static inline LLAppearanceMgr*current=nullptr;
+    LLAppearanceMgr(){current=this;}~LLAppearanceMgr(){cleanupMutationSources();current=nullptr;}
+    static bool instanceExists(){return current;}static LLAppearanceMgr&instance(){return *current;}
+    LLUUID getCOF(){return{3};}LLInventoryModel::item_array_t findCOFItemLinks(LLUUID){return gInventory.links;}
+    void removeCOFItemLinks(const LLUUID&,LLPointer<LLInventoryCallback> = {},bool=false);
+    bool moveWearable(LLViewerInventoryItem*,bool);void setOutfitDirty(bool){}
+    void onOutfitFolderCreated(LLUUID,bool){}void wearInventoryCategoryOnAvatar(Model::Category*,bool);void updatePanelOutfitName(const std::string&){}
+};
+@STATES@
+// Existing COF model-to-LLSD builder boundary. Its returned LLAdmission is the
+// REAL production source admission; no void result is manufactured by the test.
+void LLAppearanceMgr::wearInventoryCategoryOnAvatar(Model::Category*,bool)
+{
+    auto next=std::make_shared<MutationSource>();next->rows.emplace_back(MutationSource::Kind::Slam,LLUUID{3});next->rows[0].destination={3};
+    const auto status=admitMutationSource(next,{});if(!status.accepted())inventory_operation_admitted(status);
+}
+@METHODS@
+struct Counter:LLInventoryCallback{std::vector<LLUUID>fired;bool throws=false;std::function<void()>onDestroy;void fire(const LLUUID&id)override{fired.push_back(id);if(throws)throw std::bad_alloc();}~Counter(){if(onDestroy)onDestroy();}};
+static void reset(){allocationFault=-1;gInventory={};backend={};gDisconnected=exiting=false;modelChanges=avatarChanges=0;clockSeconds=0;gInventory.add(10);gInventory.add(20,10);gInventory.add(21,10);}
+static void tick(LLAppearanceMgr&mgr){clockSeconds+=.3;mgr.serviceMutationSources();}
+static LLPointer<LLInventoryCallback>deliver(unsigned id){assert(!backend.callbacks.empty());auto cb=backend.callbacks.front();backend.callbacks.erase(backend.callbacks.begin());cb->fire({id});return cb;}
+int main(){
+    reset();{LLAppearanceMgr mgr;LLPointer<Counter> cb=new Counter;mgr.removeCOFItemLinks({10},cb);auto source=mgr.mMutationSources[0];assert(source&&source->rows.size()==2&&!backend.removes&&!modelChanges&&cb.use_count()==2);
+        tick(mgr);tick(mgr);assert(!backend.removes&&!modelChanges);backend.remove=Code::Accepted;tick(mgr);assert(backend.removes==1);auto first=deliver(20);backend.remove=Code::Busy;tick(mgr);assert(source->cursor==1&&backend.removes==1&&cb->fired.size()==1);
+        backend.remove=Code::Accepted;tick(mgr);assert(backend.removes==2);first->fire({20});assert(source->cursor==1);deliver(21);tick(mgr);tick(mgr);assert(cb->fired.size()==2&&backend.removes==2);}
+    // Pair uses clones; the first Accepted server write never publishes model
+    // while the second is refused. A local model OOM never replays either.
+    reset();{LLAppearanceMgr mgr;gInventory.links[0]->description="a";gInventory.links[1]->description="b";assert(mgr.moveWearable(gInventory.links[0],false));auto source=mgr.mMutationSources[0];assert(source&&gInventory.links[0]->description=="a"&&!backend.updates&&!modelChanges);
+        backend.update=Code::Accepted;tick(mgr);assert(backend.updates==1&&!modelChanges);backend.update=Code::Busy;tick(mgr);assert(source->cursor==1&&!modelChanges&&!avatarChanges);backend.update=Code::Accepted;tick(mgr);gInventory.failModel=true;tick(mgr);assert(backend.updates==2&&!avatarChanges);tick(mgr);tick(mgr);assert(backend.updates==2&&avatarChanges==2&&gInventory.getItem({20})->description=="b");}
+    // Source bounds count and actual stored name/LLSD/clone capacity. Refusal borrows cb.
+    // #1771: a full service table is not a refusal. The whole unsent source
+    // waits in FIFO order; only a full wait queue refuses, before anything is taken.
+    reset();{LLAppearanceMgr mgr;notices=0;for(unsigned n=0;n<32;++n){auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{20});assert(mgr.admitMutationSource(job,{}).accepted());}
+        LLPointer<Counter>cb=new Counter;auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{21});const auto status=mgr.admitMutationSource(job,cb);assert(status.accepted()&&mgr.mMutationWaitingCount==1&&job->callback==cb&&!backend.removes&&notices==0);
+        mgr.cleanupMutationSources();assert(cb->fired.size()==1&&cb->fired[0].isNull()&&!mgr.mMutationWaitingCount&&!backend.removes);}
+    reset();{LLAppearanceMgr mgr;for(size_t n=0;n<LLAppearanceMgr::MAX_MUTATION_SOURCES+LLAppearanceMgr::MAX_MUTATION_WAITING;++n){auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{20});assert(mgr.admitMutationSource(job,{}).accepted());}
+        LLPointer<Counter>cb=new Counter;auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{21});const auto status=mgr.admitMutationSource(job,cb);assert(status.code()==Code::Busy&&cb.use_count()==1&&!job->callback&&!backend.removes);}
+    // #1771 replay: an outfit change of a large avatar (300 per-item COF link
+    // removals, as attachments detach) is admitted in full, sent once each in
+    // admission order, and never alerts. 40 per-item removeCOFItemLinks calls (the
+    // RlvForceWear take-off in the #1771 log refused 5 of 37 at 32 slots) ride along.
+    reset();{LLAppearanceMgr mgr;notices=0;const unsigned burst=300;std::vector<LLPointer<Counter>>cbs;
+        for(unsigned n=0;n<burst;++n){gInventory.add(5000+n);auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{5000+n});cbs.push_back(new Counter);assert(mgr.admitMutationSource(job,cbs.back()).accepted());}
+        for(unsigned n=0;n<40;++n)mgr.removeCOFItemLinks({10});
+        assert(notices==0&&!backend.removes&&mgr.mMutationWaitingCount==burst+40-32);
+        backend.remove=Code::Accepted;for(unsigned frame=0;frame<4000&&(mgr.mMutationBudget->count||!backend.callbacks.empty());++frame){tick(mgr);while(!backend.callbacks.empty())deliver(1);}
+        assert(notices==0&&backend.removes==burst+40*2&&!mgr.mMutationWaitingCount&&!mgr.mMutationBudget->count&&!mgr.mMutationBudget->bytes);
+        for(unsigned n=0;n<burst;++n){assert(backend.removedIds[n]==LLUUID{5000+n});assert(cbs[n]->fired.size()==1&&cbs[n]->fired[0]==LLUUID{1});}}
+    // #1771: a link already gone from the model (removed by the COF slam or an
+    // earlier source) is a satisfied removal; it never pauses the source behind a prompt.
+    reset();{LLAppearanceMgr mgr;notices=0;LLPointer<Counter>cb=new Counter;mgr.removeCOFItemLinks({10},cb);gInventory.items.erase(LLUUID{20});backend.remove=Code::Accepted;tick(mgr);tick(mgr);
+        assert(backend.removes==1&&backend.removedIds[0]==LLUUID{21}&&notices==0);deliver(21);tick(mgr);tick(mgr);assert(!mgr.mMutationBudget->count&&cb->fired.size()==1);}
+    reset();{LLAppearanceMgr mgr;auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Slam,LLUUID{3});job->rows[0].data.text.reserve(33*1024*1024);assert(mgr.admitMutationSource(job,{}).code()==Code::TooLarge);job->rows[0].data=LLSD();assert(mgr.admitMutationSource(job,{},33*1024*1024).code()==Code::TooLarge);}
+    // A source phase must get a REAL child admission; full count cannot
+    // deadlock the continuation because it reuses its owned slot.
+    reset();{LLAppearanceMgr mgr;auto parent=std::make_shared<LLAppearanceMgr::MutationSource>();unsigned actions=0;
+        LLPointer<LLInventoryCallback>phase=new LLAppearanceAfterMutation([&]{++actions;auto next=std::make_shared<LLAppearanceMgr::MutationSource>();next->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{20});auto status=mgr.admitMutationSource(next,{});assert(status.accepted());});
+        assert(mgr.admitMutationSource(parent,phase).accepted());for(unsigned n=1;n<32;++n){auto held=std::make_shared<LLAppearanceMgr::MutationSource>();held->paused=true;assert(mgr.admitMutationSource(held,{}).accepted());}
+        tick(mgr);assert(actions==1&&parent->rows.size()==1&&parent->generation==1&&mgr.mMutationBudget->count==32&&!backend.removes);backend.remove=Code::Accepted;tick(mgr);deliver(20);tick(mgr);assert(actions==1&&backend.removes==1);}
+    // Category API really owns the read/library source and caller graph before
+    // changing UI/model. Read wakeup with incomplete data never advances it.
+    reset();{LLAppearanceMgr mgr;LLPointer<Counter>cb=new Counter;auto*category=gInventory.getCategory({4});assert(mgr.tryWearInventoryCategory(category,false,true,cb,8192).accepted());auto source=mgr.mMutationSources[0];assert(source->finalCallback==cb&&source->finalBytes==8192&&!backend.creates&&!modelChanges);
+        tick(mgr);assert(!backend.creates);backend.create=Code::Accepted;tick(mgr);gInventory.categoryReady=false;LLInventoryModelBackgroundFetch::held();assert(source->paused&&!source->waiting&&source->cursor==0&&cb->fired.empty());tick(mgr);assert(backend.creates==1&&cb->fired.empty());}
+    // Positive category read -> actual legacy category-final body -> owned
+    // COF source -> real terminal receipt. The caller's original UUID and graph
+    // survive phase adoption and Busy, with no callback on mere source acceptance.
+    reset();{LLAppearanceMgr mgr;LLPointer<Counter>cb=new Counter;auto*category=gInventory.getCategory({4});assert(mgr.tryWearInventoryCategory(category,false,false,cb,8192).accepted());auto source=mgr.mMutationSources[0];backend.create=Code::Accepted;tick(mgr);LLInventoryModelBackgroundFetch::held();tick(mgr);assert(source->generation==1&&source->finalBytes==8192&&source->finalCallback==cb&&cb->fired.empty());tick(mgr);assert(!backend.updates&&cb->fired.empty());backend.update=Code::Accepted;tick(mgr);deliver(3);tick(mgr);assert(cb->fired.size()==1&&cb->fired[0]==LLUUID{4}&&backend.updates==1);}
+    // Both legacy read-helper adapters use real bounded read-source ownership.
+    // Getter Busy keeps the same callback and graph; no false empty/not-found callback.
+    // Reads are plain reads (no mutation source): admitted -> the fetch's callback; refused -> waits on the folder.
+    reset();{LLAppearanceMgr mgr;unsigned fired=0;nullary_func_t callback=[&]{++fired;};callAfterCategoryLinksFetch({4},callback,8192);assert(!mgr.mMutationSources[0]&&!fired&&!backend.creates);LLInventoryModelBackgroundFetch::held();assert(fired==1);backend.create=Code::Accepted;callAfterCategoryLinksFetch({4},callback,0);assert(backend.creates==1);LLInventoryModelBackgroundFetch::held();assert(fired==2);}
+    reset();{LLAppearanceMgr mgr;unsigned fired=0;backend.create=Code::Accepted;callAfterCOFFetch([&]{++fired;},0);assert(!mgr.mMutationSources[0]&&backend.creates==1);LLInventoryModelBackgroundFetch::held();assert(fired==1);}
+    // A phase callback never starts its action from destruction or terminal NULL.
+    reset();{unsigned actions=0;{LLAppearanceAfterMutation cb([&]{++actions;});cb.fire({});}assert(!actions);}
+    // Actual deferred COF producer owns UUID/callback/description while the
+    // item is absent; model arrival adopts the link+remove plan in the same slot.
+    reset();{LLAppearanceMgr mgr;LLPointer<Counter>cb=new Counter;mgr.addCOFItemLink(LLUUID{99},cb,"ordering");auto source=mgr.mMutationSources[0];assert(source&&!backend.links);tick(mgr);assert(source->rows[0].kind==LLAppearanceMgr::MutationSource::Kind::ResolveCof&&!backend.links);gInventory.add(99);tick(mgr);assert(source->generation==1&&source->rows[0].snapshot->description=="ordering"&&!backend.links);backend.link=Code::Accepted;tick(mgr);assert(backend.links==1&&!backend.removes);deliver(100);backend.remove=Code::Busy;tick(mgr);assert(backend.links==1&&!backend.removes&&source->cursor==1);}
+    // Actual category and outfit builders admit their whole create intent;
+    // neither creates a folder nor fires a callback on local source refusal.
+    reset();{LLAppearanceMgr mgr;mgr.shallowCopyCategory({4},{6},{});auto source=mgr.mMutationSources[0];assert(source&&source->shallowContents&&source->rows[0].name=="category"&&!backend.creates);tick(mgr);assert(!backend.creates);}
+    reset();{LLAppearanceMgr mgr;mgr.makeNewOutfitLinks("outfit",true,{8});auto source=mgr.mMutationSources[0];assert(source&&source->outfitCreated&&source->showPanel&&source->rows[0].name=="outfit"&&!backend.creates);}
+    // A legacy category copy has one immutable category+all-item source. Busy
+    // category admission retains every original item ID/owner/name before send.
+    reset();{LLAppearanceMgr mgr;mgr.wearCategoryFinal({4},true,false);auto source=mgr.mMutationSources[0];assert(source&&source->wearCategory&&source->rows.size()==3&&source->rows[1].createdDestination&&!backend.copies&&!backend.creates);tick(mgr);assert(!backend.copies&&!backend.creates);}
+    // The actual snapshot-update helper owns one immutable prepared asset.
+    // Core Busy/Accepted cannot publish a model; only a real receipt can. Local
+    // publication OOM retries no network update and dispatches its callback once.
+    reset();{LLAppearanceMgr mgr;LLPointer<LLViewerInventoryItem>prepared=new LLViewerInventoryItem(gInventory.getItem({10}));prepared->asset={500};LLPointer<Counter>cb=new Counter;assert(mgr.tryUpdateWearableAsset(prepared,cb).accepted());tick(mgr);assert(!backend.updates&&!modelChanges&&gInventory.getItem({10})->asset==LLUUID{51});backend.update=Code::Accepted;tick(mgr);assert(backend.updates==1&&!modelChanges&&cb->fired.empty());auto receipt=deliver(10);assert(cb->fired.empty());gInventory.failModel=true;tick(mgr);assert(backend.updates==1&&!modelChanges&&cb->fired.empty());tick(mgr);assert(backend.updates==1&&modelChanges==1&&gInventory.getItem({10})->asset==LLUUID{500}&&cb->fired.size()==1);receipt->fire({10});tick(mgr);assert(backend.updates==1&&cb->fired.size()==1);}
+    // NULL/timeout is a bounded verification hold, not a blind network retry.
+    reset();{LLAppearanceMgr mgr;mgr.removeCOFItemLinks({10});backend.remove=Code::Accepted;tick(mgr);deliver(0);for(int n=0;n<10;++n)tick(mgr);assert(backend.removes==1&&mgr.mMutationSources[0]->uncertain);}
+    reset();{LLAppearanceMgr mgr;mgr.removeCOFItemLinks({10});backend.remove=Code::Accepted;tick(mgr);clockSeconds+=31;tick(mgr);assert(backend.removes==1&&mgr.mMutationSources[0]->uncertain);}
+    // Admission OOM and late callbacks after cleanup leave model unchanged.
+    unsigned refused=0;for(int fault=0;fault<5;++fault){reset();LLAppearanceMgr mgr;auto job=std::make_shared<LLAppearanceMgr::MutationSource>();job->rows.emplace_back(LLAppearanceMgr::MutationSource::Kind::Remove,LLUUID{20});allocationFault=fault;auto status=mgr.admitMutationSource(job,{});allocationFault=-1;if(!status.accepted())++refused;assert(!backend.removes&&!modelChanges);}assert(refused);
+    reset();{LLAppearanceMgr mgr;LLPointer<Counter>cb=new Counter;mgr.removeCOFItemLinks({10},cb);backend.remove=Code::Accepted;tick(mgr);auto late=backend.callbacks[0];mgr.cleanupMutationSources();late->fire({20});assert(cb->fired.size()==1&&cb->fired[0].isNull()&&!modelChanges);}
+    std::cout<<"PASS actual appearance mutation source, COF producer, paired swap, prefixes, quota, receipts, OOM/unknown/shutdown\n";
+}

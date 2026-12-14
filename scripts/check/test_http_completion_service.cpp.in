@@ -1,0 +1,180 @@
+// Curl, request setup, native wake and payload values are inert boundaries.
+// Service, policy, operation publication, queue, request update, request work,
+// coalesced lane and status projection below are actual production source.
+struct LLTransportMainWake
+{
+    std::atomic<unsigned> signals{0};
+    void signal() noexcept { ++signals; }
+};
+// INSERT_LANE
+// INSERT_PROJECTION
+
+static auto connectLane(const std::shared_ptr<HttpCompletionLane>& lane,
+                        const LLCore::HttpRequest::ptr_t& request,
+                        const std::shared_ptr<LLTransportMainWake>& wake)
+{
+    auto registration = std::make_shared<HttpRequestCompletion>();
+    registration->mRequest = request;
+    registration->mUsers = 1;
+    registration->mWake = wake;
+    assert(lane->admit(registration));
+    const std::weak_ptr<HttpRequestCompletion> weak = registration;
+// INSERT_NOTIFIER
+    return registration;
+}
+
+struct ProjectedReceipt : LLCore::HttpHandler
+{
+    std::vector<LLCore::HttpHandle> seen;
+    std::vector<short> codes;
+    std::vector<bool> uncertain;
+    std::weak_ptr<LLCore::HttpRequest> request;
+    std::weak_ptr<HttpRequestCompletion> registration;
+    std::shared_ptr<HttpCompletionLane> lane;
+    bool pauseAtCutoff = false;
+    void onCompleted(LLCore::HttpHandle handle, LLCore::HttpResponse* response) override
+    {
+        // Real update/visitNotifier must have released the reply queue lock.
+        const auto owner = request.lock();
+        assert(owner && owner->mReplyQueue->mQueueMutex.try_lock());
+        owner->mReplyQueue->mQueueMutex.unlock();
+        const auto count = seen.size();
+        lane->service(1000); // actual lane must reject recursive main service
+        assert(seen.size() == count);
+        LLSD result;
+        HttpCoroHandler::buildStatusEntry(response->getStatus(), "fixture", {}, result);
+        const auto status = HttpCoroutineAdapter::getStatusFromLLSD(result[HttpCoroutineAdapter::HTTP_RESULTS]);
+        assert(status == response->getStatus());
+        assert(status.mayHaveBeenSent() == response->getStatus().mayHaveBeenSent());
+        seen.push_back(handle);
+        codes.push_back(status.getStatus());
+        uncertain.push_back(status.mayHaveBeenSent());
+        // Control the test scheduler after exactly one real core drain. The
+        // continuation must rely on rearm, not another producer or manual post.
+        if (pauseAtCutoff && seen.size() == 256)
+            registration.lock()->mDue = HttpCompletionWork::Clock::now() + std::chrono::seconds(10);
+    }
+};
+
+static auto receipt(const LLCore::HttpRequest::ptr_t& request,
+                    const std::shared_ptr<HttpRequestCompletion>& registration,
+                    const std::shared_ptr<HttpCompletionLane>& lane)
+{
+    auto out = std::make_shared<ProjectedReceipt>();
+    out->request = request;
+    out->registration = registration;
+    out->lane = lane;
+    out->seen.reserve(512); out->codes.reserve(512); out->uncertain.reserve(512);
+    return out;
+}
+
+static void bulkReplies()
+{
+    using namespace LLCore;
+    assert(HttpRequest::createService() && HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        auto request = std::make_shared<HttpRequest>();
+        auto lane = std::make_shared<HttpCompletionLane>();
+        auto wake = std::make_shared<LLTransportMainWake>();
+        auto work = connectLane(lane, request, wake);
+        auto observed = receipt(request, work, lane);
+        observed->pauseAtCutoff = true;
+        std::vector<HttpOperation::ptr_t> retained;
+        std::vector<HttpHandle> expected;
+        for (unsigned index = 0; index != 300; ++index)
+        {
+            auto original = std::make_shared<HttpOpNull>();
+            original->setReplyPath(request->mReplyQueue, observed);
+            assert(request->mRequestQueue->addOp(original));
+            retained.push_back(original); expected.push_back(original->getHandle());
+            if (index % 16 == 0)
+            {
+                auto cancel = std::make_shared<HttpOpCancel>(original->getHandle());
+                cancel->setReplyPath(request->mReplyQueue, observed);
+                assert(request->mRequestQueue->addOp(cancel));
+                retained.push_back(cancel); expected.push_back(cancel->getHandle());
+            }
+        }
+        // Service/ingress/publication/notifier execute on a producer. Its reply
+        // commits and coalesced notifier require no heap; no handler runs there.
+        std::thread producer([&]
+        {
+            denyAllocation = true;
+            for (unsigned turn = 0; turn != 512; ++turn)
+                if (service->processRequestQueue(HttpService::NORMAL) == HttpService::REQUEST_SLEEP) break;
+            denyAllocation = false;
+        });
+        producer.join();
+        assert(observed->seen.empty() && wake->signals == 1);
+        const auto publishedWakes = wake->signals.load();
+        denyAllocation = true;
+        for (unsigned turn = 0; turn != 8 && !request->mPendingReply; ++turn) lane->service(1000);
+        assert(request->mPendingReply && observed->seen.empty());
+        assert(wake->signals > publishedWakes); // actual OOM retention rearms lane
+        denyAllocation = false;
+        for (unsigned turn = 0; turn != 512 && observed->seen.size() < 256; ++turn) lane->service(1000);
+        assert(observed->seen.size() == 256);
+        // No new producer/publication after the first batch. Real update must
+        // have requeued its coalesced token when the 256 limit was reached.
+        work->mDue = {};
+        for (unsigned turn = 0; turn != 512 && observed->seen.size() != expected.size(); ++turn) lane->service(1000);
+        assert(observed->seen == expected && expected.size() == 319);
+        assert(!request->mPendingReply && !request->mReplyQueue->fetchOp());
+        assert(fixture::sends == 0 && HttpResponse::live == 0);
+        request->setReplyNotifier({}); work->retire(); lane->service(1000);
+    }
+    assert(HttpRequest::destroyService());
+    std::puts("PASS actual service->coalesced lane: 319 mixed replies, heap-disabled publication, retained assembly OOM, cutoff rearm, exact FIFO, no producer rescue");
+}
+
+static void uncertainWrite()
+{
+    using namespace LLCore;
+    assert(HttpRequest::createService() && HttpRequest::startThread());
+    auto* service = HttpService::instanceOf();
+    {
+        auto request = std::make_shared<HttpRequest>();
+        auto lane = std::make_shared<HttpCompletionLane>();
+        auto wake = std::make_shared<LLTransportMainWake>();
+        auto work = connectLane(lane, request, wake);
+        auto observed = receipt(request, work, lane);
+        auto sent = std::make_shared<HttpOpRequest>();
+        sent->mReqMethod = HttpOpRequest::HOR_POST;
+        sent->setReplyPath(request->mReplyQueue, observed);
+        assert(request->mRequestQueue->addOp(sent));
+        service->processRequestQueue(HttpService::NORMAL);
+        service->getPolicy().processReadyQueue();
+        auto* easy = sent->mCurlHandle;
+        auto* multi = service->getTransport().mMultiHandle;
+        ++fixture::sends; // inert I/O boundary reports possible send
+        // Inject at the policy completion boundary after possible send. The
+        // production numeric status path itself correctly needs no allocation.
+        fixture::failPreparation = true;
+        assert(!service->getTransport().completeRequest(multi, easy, CURLE_OK));
+        assert(service->getTransport().mPendingOp == sent);
+        fixture::failPreparation = false;
+        denyAllocation = true;
+        assert(service->getTransport().resumePending());
+        for (unsigned turn = 0; turn != 8 && !request->mPendingReply; ++turn) lane->service(1000);
+        assert(request->mPendingReply && observed->seen.empty());
+        denyAllocation = false;
+        for (unsigned turn = 0; turn != 512 && observed->seen.empty(); ++turn) lane->service(1000);
+        assert(observed->seen.size() == 1 && observed->codes[0] == HE_BAD_ALLOC && observed->uncertain[0]);
+        assert(fixture::sends == 1 && sent->callbackStarted() && !request->mPendingReply);
+        for (unsigned turn = 0; turn != 4; ++turn) lane->service(1000);
+        assert(observed->seen.size() == 1 && fixture::sends == 1 && HttpResponse::live == 0);
+        request->setReplyNotifier({}); work->retire(); lane->service(1000);
+    }
+    assert(HttpRequest::destroyService());
+    std::puts("PASS actual uncertain write: real transport finalization/retention -> real derived notifier -> coalesced request work -> true status projection, one send/one callback");
+}
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bulkReplies();
+    uncertainWrite();
+    assert(!LLCore::HttpService::instanceOf() && !LLCore::HttpRequestQueue::instanceOf());
+    assert(!fixture::threadObjects && !fixture::easyObjects && !fixture::multiObjects);
+}

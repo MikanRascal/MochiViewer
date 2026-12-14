@@ -1,0 +1,77 @@
+// Actual producer/predicate/pre-widget gate and cursor. The bounded root queue,
+// typed BGF and widget creation are explicit inert boundaries, no actual reads.
+@VALUES@
+struct LLPanel { virtual ~LLPanel() = default; };
+struct LLWearableItemsList { unsigned updates=0; void updateList(const LLUUID&) { ++updates; } void setForceRefresh(bool) {} };
+struct Tab { LLWearableItemsList list; template<class T> T* getChild(const char*) { return &list; } };
+struct LLUploadQueue
+{
+    struct Job { std::string mName; size_t mRetainedBytes=0; std::function<LLAdmission(std::function<void()>)> mAfter; };
+    Code reply=Code::Accepted;
+    std::vector<Job> jobs;
+    LLAdmission submit(const Job& job) { if(reply!=Code::Accepted)return LLAdmission::refused(reply); if(jobs.size()==2)return LLAdmission::refused(Code::Busy); jobs.push_back(job);return LLAdmission::admitted(); }
+    static LLUploadQueue& instance(){static LLUploadQueue value;return value;}
+};
+struct LLInventoryModelBackgroundFetch
+{
+    Code reply=Code::Accepted; unsigned calls=0;
+    std::function<void()> callback;
+    bool folderFetchActive() const{return true;}
+    LLAdmission fetchFolderAndLinks(const LLUUID&,const std::function<void()>& cb)
+    { ++calls;if(reply!=Code::Accepted)return LLAdmission::refused(reply);callback=cb;return LLAdmission::admitted();}
+    static LLInventoryModelBackgroundFetch& instance(){static LLInventoryModelBackgroundFetch value;return value;}
+};
+bool inventory_operation_admitted(const LLAdmission& status){if(!status.accepted())LLNotificationsUtil::add("GenericAlert");return status.accepted();}
+struct AISAPI {static bool isAvailable(){return true;}};
+bool isOutfitFolder(const LLViewerInventoryCategory*){return true;}
+struct LLOutfitsList : LLPanel
+{
+    struct {
+@FIELDS@
+        std::vector<LLUUID> Added;
+        std::vector<LLUUID>::iterator AddedIterator;
+    } mRefreshListState;
+    std::map<LLUUID,Tab*> mOutfitsMap;
+    unsigned widgets=0;
+    LLHandle<LLPanel> getHandle(){return {this};}
+    bool admitAddedCategoryRead(const LLUUID&);
+    void addFolderTab(LLViewerInventoryCategory*){++widgets;}
+    void updateAddedCategory(LLUUID);
+    void drive(){while(mRefreshListState.AddedIterator<mRefreshListState.Added.end()){
+@CURSOR@
+    }}
+};
+@PREDICATE@
+@METHOD@
+void LLOutfitsList::updateAddedCategory(LLUUID cat_id){
+@PREFIX@
+    ++widgets; // inert widget construction after the actual production gate
+}
+int main()
+{
+    auto& queue=LLUploadQueue::instance();auto& bg=LLInventoryModelBackgroundFetch::instance();
+    LLPointer<LLViewerInventoryCategory> cat=new LLViewerInventoryCategory;cat->id=700;gInventory.categories[700]=cat;
+    LLOutfitsList source;source.mRefreshListState.Added={700};source.mRefreshListState.AddedIterator=source.mRefreshListState.Added.begin();
+    queue.reply=Code::Busy;source.drive();
+    assert(source.widgets==0 && source.mRefreshListState.AddedIterator==source.mRefreshListState.Added.begin() && queue.jobs.empty());
+    for(unsigned i=0;i<3;++i){LLTimer::now+=.2;queue.reply=Code::AllocationDeferred;source.drive();}
+    assert(source.mRefreshListState.AddedReadPaused && source.widgets==0 && queue.jobs.empty());
+    source.mRefreshListState.AddedReadPaused=false;source.mRefreshListState.AddedReadFailures=0;LLTimer::now+=.2;queue.reply=Code::Accepted;source.drive();
+    assert(source.widgets==1 && queue.jobs.size()==1 && source.mRefreshListState.AddedIterator==source.mRefreshListState.Added.end());
+    unsigned released=0;auto release=[&](){++released;};
+    bg.reply=Code::Busy;assert(!queue.jobs[0].mAfter(release).accepted() && !released && !bg.callback);
+    bg.reply=Code::AllocationDeferred;assert(!queue.jobs[0].mAfter(release).accepted() && !released && !bg.callback);
+    bg.reply=Code::Accepted;assert(queue.jobs[0].mAfter(release).accepted() && !released);
+    Tab tab;source.mOutfitsMap[700]=&tab;
+    bg.callback();bg.callback();assert(released==1 && tab.list.updates==0); // failed wakeup is not complete
+    assert(queue.jobs[0].mAfter(release).accepted());gInventory.categoryComplete=true;
+    LLPointer<LLViewerInventoryItem> link=new LLViewerInventoryItem;link->id=1;link->linked=2;link->link=true;link->finished=true;
+    gInventory.items[1]=link;gInventory.children={link};
+    bg.callback();assert(released==2 && tab.list.updates==0); // missing target still incomplete
+    LLPointer<LLViewerInventoryItem> target=new LLViewerInventoryItem;target->id=2;target->finished=true;gInventory.items[2]=target;
+    assert(queue.jobs[0].mAfter(release).accepted());bg.callback();bg.callback();assert(released==3 && tab.list.updates==1);
+    assert(outfit_category_read_ready(700));
+    const auto calls = bg.calls; fixtureOwnerClosed = true;
+    assert(queue.jobs[0].mAfter(release).accepted() && bg.calls == calls && released == 4);
+    std::cout<<"actual outfit read producer/cursor passed; inert queue/BGF/UI boundaries\n";
+}

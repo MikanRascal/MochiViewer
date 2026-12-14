@@ -1,0 +1,234 @@
+@HOST@
+struct HandleCell { void* object = nullptr; };
+template<class T> class LLHandle
+{
+    std::weak_ptr<HandleCell> cell;
+public:
+    LLHandle() = default;
+    explicit LLHandle(const std::shared_ptr<HandleCell>& value) : cell(value) {}
+    T* get() const { auto value = cell.lock(); return value ? static_cast<T*>(value->object) : nullptr; }
+    bool isDead() const { return get() == nullptr; }
+};
+class LLFloater
+{
+    std::shared_ptr<HandleCell> cell = std::make_shared<HandleCell>();
+public:
+    static inline int alive = 0;
+    LLFloater() { cell->object = this; ++alive; }
+    virtual ~LLFloater() { cell->object = nullptr; --alive; }
+    LLHandle<LLFloater> getHandle() { return LLHandle<LLFloater>(cell); }
+};
+class LLFloaterEditEnvironmentBase : public LLFloater
+{
+public:
+    LLUUID mInventoryId;
+    LLInventoryItem* mInventoryItem = nullptr;
+    bool mSavePending = false, mIsDirty = true, mCanMod = true;
+    LLSettingsVOBase::InventorySaveState::ptr_t mSaveState;
+    LLSettingsBase::ptr_t draft = settings();
+    int clears = 0, reloads = 0;
+    void onSaveAsCommit(const LLSD&, const LLSD&, const LLSettingsBase::ptr_t&);
+    bool prepareInventorySave(); void onInventoryCreateConfirmed(const LLUUID&);
+    void doApplyCreateNewInventory(std::string, const LLSettingsBase::ptr_t&);
+    void doApplyUpdateInventory(const LLSettingsBase::ptr_t&);
+    void onInventoryCreated(LLUUID, LLUUID, LLSD);
+    void onInventoryCreated(LLUUID, LLUUID);
+    void onInventoryUpdated(LLUUID, LLUUID, LLSD);
+    void clearDirtyFlag() { ++clears; mIsDirty = false; }
+    void setFocus(bool) {}
+    void loadInventoryItem(LLUUID id, bool = true) { ++reloads; mInventoryId = id; mInventoryItem = gInventory.getItem(id); }
+};
+@COPIEDCALLBACK@
+@COPYDECL@
+static LLAdmission::Code copy_code = LLAdmission::Code::Accepted;
+static int copy_attempts = 0, copies = 0;
+static LLPointer<LLInventoryCallback> copy_callback;
+LLAdmission copy_inventory_item(const LLUUID&, const LLUUID&, const LLUUID&, const LLUUID&, const std::string&,
+    const LLPointer<LLInventoryCallback>& callback)
+{
+    ++copy_attempts;
+    if (copy_code != LLAdmission::Code::Accepted) return LLAdmission::refused(copy_code);
+    ++copies; copy_callback = callback; return LLAdmission::admitted();
+}
+@UIMETHODS@
+static const std::string ACTION_SAVE = "save_settings";
+static const std::string ACTION_SAVEAS = "save_as_new_settings";
+class LLFloaterFixedEnvironment : public LLFloaterEditEnvironmentBase
+{
+public:
+    LLSettingsBase::ptr_t mSettings = draft;
+    void saveAs(const LLSettingsBase::ptr_t& setting_clone) { const auto ctrl_action = ACTION_SAVEAS; @FIXEDSAVEAS@ }
+    void onInventoryCreated(LLUUID, LLUUID, LLSD);
+    void onInventoryCreated(LLUUID, LLUUID);
+    void onInventoryUpdated(LLUUID, LLUUID, LLSD);
+    void save(const LLSettingsBase::ptr_t& setting_clone)
+    {
+        const auto ctrl_action = ACTION_SAVE;
+        @FIXEDSAVE@
+    }
+};
+class LLFloaterEditExtDayCycle : public LLFloaterEditEnvironmentBase
+{
+public:
+    void saveAs(const LLSettingsBase::ptr_t& dayclone) { const auto ctrl_action = ACTION_SAVEAS; @DAYSAVEAS@ }
+    void onInventoryCreated(LLUUID, LLUUID, LLSD);
+    void onInventoryCreated(LLUUID, LLUUID);
+    void onInventoryUpdated(LLUUID, LLUUID, LLSD);
+    void save(const LLSettingsBase::ptr_t& dayclone)
+    {
+        const auto ctrl_action = ACTION_SAVE;
+        @DAYSAVE@
+    }
+};
+@DERIVEDRECEIPTS@
+static void finish_accepted(LLUUID id, bool success = true)
+{
+    auto upload = std::static_pointer_cast<LLBufferedAssetUploadInfo>(LLViewerAssetUpload::held);
+    assert(upload); LLSD result; result.success = success;
+    upload->finished(id, LLUUID{99}, id, result);
+}
+template<class Floater> static void dirty_refusal_and_completion(LLSettingsType::type_e type)
+{
+    reset_boundaries(); auto original = item(1);
+    auto floater = std::make_unique<Floater>(); floater->mInventoryId = original->id;
+    floater->mInventoryItem = original.get(); floater->draft->type = type;
+    auto graph = floater->draft;
+    LLViewerAssetUpload::code = LLAdmission::Code::Busy;
+    floater->save(graph);
+    assert(floater->mIsDirty && !floater->clears && floater->draft == graph && !floater->mSavePending);
+    assert(metadata_accepted == 1 && !LLViewerAssetUpload::accepted);
+    LLViewerAssetUpload::code = LLAdmission::Code::Closed;
+    floater->save(graph);
+    assert(floater->mIsDirty && !floater->mSavePending && metadata_accepted == 1);
+    LLViewerAssetUpload::code = LLAdmission::Code::Accepted;
+    LLViewerAssetUpload::deny_after_accept = true;
+    floater->save(graph); fail_after = -1;
+    assert(floater->mIsDirty && floater->mSavePending && !floater->clears);
+    const auto attempts = LLViewerAssetUpload::attempts;
+    floater->save(graph); assert(LLViewerAssetUpload::attempts == attempts);
+    finish_accepted(original->id);
+    assert(!floater->mIsDirty && !floater->mSavePending && floater->clears == 1);
+}
+static void creation_prefix_recovery()
+{
+    reset_boundaries(); auto floater = std::make_unique<LLFloaterFixedEnvironment>();
+    auto draft = floater->draft;
+    LLViewerAssetUpload::code = LLAdmission::Code::Busy;
+    floater->save(draft);
+    assert(creates == 1 && floater->mSavePending && floater->mInventoryId.isNull());
+    auto confirmed = item(55); confirmed->name = draft->getName();
+    create_callback->fire(confirmed->id);
+    assert(floater->mInventoryId == confirmed->id && floater->mIsDirty && !floater->mSavePending);
+    assert(!floater->clears && !floater->reloads && floater->draft == draft);
+    LLViewerAssetUpload::code = LLAdmission::Code::Accepted;
+    LLViewerAssetUpload::deny_after_accept = true;
+    floater->save(draft); fail_after = -1;
+    assert(creates == 1 && LLViewerAssetUpload::accepted == 1 && metadata_accepted == 1);
+    floater->save(draft); assert(creates == 1 && LLViewerAssetUpload::accepted == 1);
+    finish_accepted(confirmed->id);
+    assert(floater->clears == 1 && floater->reloads == 1 && !floater->mIsDirty);
+}
+static void uncertain_legacy_and_dead_handle()
+{
+    reset_boundaries(); auto floater = std::make_unique<LLFloaterFixedEnvironment>();
+    legacy_throws_after_dispatch = true;
+    floater->save(floater->draft);
+    assert(creates == 1 && floater->mSavePending && floater->mIsDirty && floater->mInventoryId.isNull());
+    floater->save(floater->draft); assert(creates == 1); // no inferred void admission/retry
+    floater.reset(); create_callback = nullptr;
+    reset_boundaries(); auto original = item(1);
+    floater = std::make_unique<LLFloaterFixedEnvironment>();
+    floater->mInventoryId = original->id; floater->mInventoryItem = original.get();
+    floater->save(floater->draft);
+    assert(LLViewerAssetUpload::accepted == 1);
+    floater.reset(); assert(LLFloater::alive == 0);
+    finish_accepted(original->id); // exact captured production callback is a weak handle
+    assert(LLFloater::alive == 0);
+}
+static void metadata_publication_and_copy_receipt()
+{
+    reset_boundaries(); auto original = item(1);
+    auto floater = std::make_unique<LLFloaterFixedEnvironment>();
+    floater->mInventoryId = original->id; floater->mInventoryItem = original.get();
+    publication_throws = true; deny_after_metadata = true;
+    floater->save(floater->draft); fail_after = -1;
+    assert(floater->mIsDirty && !floater->mSavePending && floater->mSaveState->metadata);
+    assert(metadata_accepted == 1 && !LLViewerAssetUpload::accepted);
+    publication_throws = deny_after_metadata = false;
+    floater->save(floater->draft);
+    assert(metadata_accepted == 1 && LLViewerAssetUpload::accepted == 1);
+    floater.reset();
+    reset_boundaries(); original = item(1); auto copied = item(55); copied->permissions.transfer = 0;
+    floater = std::make_unique<LLFloaterFixedEnvironment>();
+    floater->mInventoryItem = original.get(); floater->mSaveState = std::make_shared<LLSettingsVOBase::InventorySaveState>();
+    floater->mSavePending = true;
+    floater->mSaveState->permissions = original->getPermissions();
+    metadata_code = LLAdmission::Code::Busy;
+    floater->onInventoryCreated(LLUUID{88}, copied->id);
+    assert(floater->mIsDirty && !floater->clears && floater->mSaveState->copyOnly);
+    assert(floater->mInventoryId == copied->id && !LLViewerAssetUpload::attempts && !creates);
+    metadata_code = LLAdmission::Code::Accepted;
+    floater->save(floater->draft);
+    assert(!floater->mIsDirty && floater->clears == 1 && !LLViewerAssetUpload::attempts && !creates);
+}
+static void source_oom_and_invalid_graph()
+{
+    reset_boundaries(); auto original = item(1);
+    auto floater = std::make_unique<LLFloaterFixedEnvironment>();
+    floater->mInventoryId = original->id; floater->mInventoryItem = original.get();
+    fail_after = 0; floater->save(floater->draft); fail_after = -1;
+    assert(floater->mIsDirty && !floater->clears && !LLViewerAssetUpload::attempts);
+    floater->draft->data.graph->measurable = false;
+    floater->save(floater->draft);
+    assert(floater->mIsDirty && !floater->mSavePending && !metadata_accepted && !LLViewerAssetUpload::attempts);
+}
+static void initial_create_and_copy_refusal()
+{
+    reset_boundaries(); auto floater = std::make_unique<LLFloaterFixedEnvironment>();
+    create_code = LLAdmission::Code::Busy;
+    floater->save(floater->draft);
+    assert(!creates && floater->mIsDirty && !floater->mSavePending && !create_callback);
+    create_code = LLAdmission::Code::Accepted;
+    floater->save(floater->draft); assert(creates == 1 && floater->mSavePending);
+    floater.reset(); reset_boundaries();
+    auto original = item(1); floater = std::make_unique<LLFloaterFixedEnvironment>();
+    floater->mInventoryId = original->id; floater->mInventoryItem = original.get(); floater->mCanMod = false;
+    copy_code = LLAdmission::Code::Busy; copies = copy_attempts = 0; copy_callback = nullptr;
+    floater->onSaveAsCommit(LLSD(), LLSD(), floater->draft);
+    assert(!copies && floater->mIsDirty && !floater->mSavePending && !copy_callback);
+    copy_code = LLAdmission::Code::Accepted;
+    floater->onSaveAsCommit(LLSD(), LLSD(), floater->draft);
+    assert(copies == 1 && floater->mSavePending);
+    floater->onSaveAsCommit(LLSD(), LLSD(), floater->draft); assert(copies == 1);
+    auto copied = item(55); copied->permissions.transfer = 0;
+    metadata_code = LLAdmission::Code::Busy;
+    copy_callback->fire(copied->id);
+    assert(floater->mInventoryId == copied->id && floater->mIsDirty && !floater->mSavePending);
+    metadata_code = LLAdmission::Code::Accepted;
+    floater->onSaveAsCommit(LLSD(), LLSD(), floater->draft);
+    assert(copies == 1 && !floater->mIsDirty && !LLViewerAssetUpload::attempts);
+    copy_callback = nullptr;
+}
+static void late_save_as_dialog()
+{
+    reset_boundaries();
+    auto fixed = std::make_unique<LLFloaterFixedEnvironment>();
+    fixed->saveAs(fixed->draft); fixed.reset();
+    assert(LLFloater::alive == 0 && LLNotificationsUtil::dialog);
+    LLNotificationsUtil::dialog(LLSD(), LLSD());
+    assert(!creates && !LLViewerAssetUpload::attempts);
+    auto day = std::make_unique<LLFloaterEditExtDayCycle>();
+    day->saveAs(day->draft); day.reset();
+    LLNotificationsUtil::dialog(LLSD(), LLSD());
+    assert(!creates && !LLViewerAssetUpload::attempts);
+    LLNotificationsUtil::dialog = {};
+}
+int main()
+{
+    dirty_refusal_and_completion<LLFloaterFixedEnvironment>(LLSettingsType::ST_SKY);
+    dirty_refusal_and_completion<LLFloaterFixedEnvironment>(LLSettingsType::ST_WATER);
+    dirty_refusal_and_completion<LLFloaterEditExtDayCycle>(LLSettingsType::ST_DAYCYCLE);
+    creation_prefix_recovery(); uncertain_legacy_and_dead_handle();
+    metadata_publication_and_copy_receipt(); source_oom_and_invalid_graph(); initial_create_and_copy_refusal(); late_save_as_dialog();
+    std::cout << "PASS actual fixed/day save branches and base receipt/controller: dirty/draft, created prefix, post-admit OOM, metadata-only copy, weak callback and uncertain legacy no replay\n";
+}

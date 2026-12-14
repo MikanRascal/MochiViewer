@@ -1,0 +1,91 @@
+#include <functional>
+namespace LLCore { struct HttpOptions { using ptr_t = std::shared_ptr<HttpOptions>; }; }
+namespace LLCoreHttpUtil { using HttpCoroutineAdapter = ::HttpCoroutineAdapter; }
+static bool gDisconnected = false;
+struct LLApp { static inline bool exiting = false; static bool isExiting() { return exiting; } };
+namespace llcoro
+{
+static unsigned sleeps = 0;
+static std::function<void()> afterYield;
+void suspendUntilTimeout(float delay)
+{
+    assert(delay == 0.25f && ++sleeps <= 4);
+    if (afterYield) afterYield();
+}
+}
+struct AISAPI
+{
+    using invokationFn_t = std::function<LLSD(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t,
+        LLCore::HttpRequest::ptr_t, const std::string, LLSD, LLCore::HttpOptions::ptr_t,
+        LLCore::HttpHeaders::ptr_t)>;
+    static LLSD invokeWithAdmissionWait(const LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&,
+        const invokationFn_t&, const LLCore::HttpRequest::ptr_t&, const std::string&, const LLSD&,
+        const LLCore::HttpOptions::ptr_t&, const LLCore::HttpHeaders::ptr_t&);
+};
+@METHOD@
+static LLSD response(LLCore::HttpStatus status, bool proof = false)
+{
+    LLSD result;
+    HttpCoroHandler::buildStatusEntry(status, "fixture", {}, result);
+    result[HttpCoroutineAdapter::HTTP_RESULTS][HttpCoroutineAdapter::HTTP_RESULTS_NOT_SUBMITTED] = proof;
+    return result;
+}
+static void scenario(std::vector<LLSD> responses, unsigned expectedCalls, unsigned expectedSleeps,
+                     std::function<void()> afterYield = {})
+{
+    using A = HttpCoroutineAdapter;
+    auto sourceOwner = std::make_shared<unsigned>(900);
+    auto adapter = std::make_shared<A>();
+    auto request = std::make_shared<LLCore::HttpRequest>();
+    auto options = std::make_shared<LLCore::HttpOptions>();
+    auto headers = std::make_shared<LLCore::HttpHeaders>();
+    const std::string transaction = "fixture/same-source-tid";
+    LLSD body;
+    body["original"] = 900;
+    unsigned calls = 0;
+    AISAPI::invokationFn_t invoke = [&, sourceOwner](auto actualAdapter, auto actualRequest,
+        const std::string actualURL, LLSD actualBody, auto actualOptions, auto actualHeaders)
+    {
+        assert(*sourceOwner == 900 && body["original"].asInteger() == 900);
+        assert(actualURL == transaction && actualBody["original"].asInteger() == 900);
+        assert(actualAdapter == adapter && actualRequest == request && actualOptions == options && actualHeaders == headers);
+        assert(calls < responses.size());
+        return responses[calls++];
+    };
+    llcoro::sleeps = 0;
+    llcoro::afterYield = [&, afterYield]
+    {
+        assert(sourceOwner.use_count() == 2 && *sourceOwner == 900);
+        if (afterYield) afterYield();
+    };
+    const auto result = AISAPI::invokeWithAdmissionWait(adapter, invoke, request, transaction, body, options, headers);
+    assert(calls == expectedCalls && llcoro::sleeps == expectedSleeps && sourceOwner.use_count() == 2);
+    assert(A::getStatusFromLLSD(result[A::HTTP_RESULTS]) == A::getStatusFromLLSD(responses[calls - 1][A::HTTP_RESULTS]));
+    llcoro::afterYield = {};
+    gDisconnected = LLApp::exiting = false;
+}
+int main()
+{
+    using namespace LLCore;
+    using A = HttpCoroutineAdapter;
+    checkRoundtrip(HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_QUEUE_FULL), false);
+    const auto busy = HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_QUEUE_FULL);
+    const auto ok = HttpStatus::fromCodeNoAlloc(200, HE_SUCCESS);
+    scenario({response(busy, true), response(HttpStatus(503), true), response(ok)}, 3, 2);
+    scenario({response(HttpStatus(503)), response(ok)}, 1, 0); // server response
+    scenario({response(busy), response(ok)}, 1, 0); // false is not no-send proof
+    auto missing = response(busy);
+    missing[A::HTTP_RESULTS].fields.erase(A::HTTP_RESULTS_NOT_SUBMITTED);
+    scenario({missing, response(ok)}, 1, 0);
+    auto truthy = response(busy);
+    truthy[A::HTTP_RESULTS][A::HTTP_RESULTS_NOT_SUBMITTED] = std::string("true");
+    scenario({truthy, response(ok)}, 1, 0);
+    auto uncertain = busy;
+    uncertain.markMayHaveBeenSent();
+    scenario({response(uncertain, true), response(ok)}, 1, 0);
+    scenario({response(HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_RESPONSE_LIMIT), true), response(ok)}, 1, 0);
+    scenario({response(HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_BAD_ALLOC), true), response(ok)}, 1, 0);
+    scenario({response(busy, true), response(ok)}, 1, 1, [] { gDisconnected = true; });
+    scenario({response(busy, true), response(ok)}, 1, 1, [] { LLApp::exiting = true; });
+    std::puts("actual AIS local-pressure wait PASS: same command, positive unsent proof, no server/uncertain replay, shutdown before re-admission");
+}

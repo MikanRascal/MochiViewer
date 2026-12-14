@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// vkclean — STATIC CAMERA-ONLY MOTION RECONSTRUCTION (c_static_motion):
+// Runs right after recordPass1a (split1a motion-only prepass, before c_vrs_rate / G-buffer / AO)
+// when static non-moving opaque geometry (buckets 0 & 6) was rasterized through the pure 2x Z-only
+// pass (frag = VK_NULL_HANDLE, colorWriteMask = 0). Reconstructs exact camera-only unjittered UV
+// motion from mDepth for every pixel not written by a dynamic / mask / blend / rigged / cluster /
+// snow-mesh motion FS, matching clean_prepass_motion.frag bit-for-bit.
+//
+// Mono + layered stereo exact: dispatched with z = mViewCount (CLEAN_VIEW = gl_WorkGroupID.z).
+// - RGBA16F (RT GPUs / stereo): sentinel is m.w == 0.0 (cleared to 0, sky stays 0 without a store).
+// - RG16F (-DMOTION_RG16F, non-RT desktop): sentinel is m.x >= 65000.0 (cleared to 65504.0, sky
+//   overwritten with 0.0).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define CLEAN_VIEW gl_WorkGroupID.z
+#define CLEAN_EXTERNAL_DRAW_PUSH
+layout(push_constant) uniform StaticMotionPush {
+    uint view;       // main view index (mono) or mDeferEyeBase (stereo)
+    uint width;
+    uint height;
+    uint flags;      // bit 0: stereo (use pc.u_inv_view_proj); else inv_vp_rel
+    mat4 inv_vp_rel; // mono: inverse(jittered view_proj_rel)
+} g_draw_push;       // 80 B
+
+#include "clean_frame_info.glsl"
+#include "clean_draw_view.glsl"
+#include "clean_receiver_motion.glsl"
+
+#ifdef MOTION_RG16F
+layout(set = 1, binding = 0, rg16f)   uniform image2DArray uMotion;
+#else
+layout(set = 1, binding = 0, rgba16f) uniform image2DArray uMotion;
+#endif
+layout(set = 1, binding = 1)          uniform sampler2DArray uDepth;
+
+void main()
+{
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= g_draw_push.width || px.y >= g_draw_push.height) return;
+
+    const ivec3 tc = ivec3(int(px.x), int(px.y), int(CLEAN_VIEW));
+    const vec4 m = imageLoad(uMotion, tc);
+#ifdef MOTION_RG16F
+    if (m.x < 65000.0) return;
+#else
+    if (m.w != 0.0) return;
+#endif
+
+    const float depth = texelFetch(uDepth, tc, 0).r;
+    if (!(depth > 0.0))
+    {
+#ifdef MOTION_RG16F
+        imageStore(uMotion, tc, vec4(0.0));
+#endif
+        return;
+    }
+
+    const vec2 uv = (vec2(px) + 0.5) / vec2(float(g_draw_push.width), float(g_draw_push.height));
+    const mat4 invVP = ((g_draw_push.flags & 1u) != 0u) ? pc.u_inv_view_proj : g_draw_push.inv_vp_rel;
+    const vec4 h = invVP * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    if (abs(h.w) < 1e-20)
+    {
+#ifdef MOTION_RG16F
+        imageStore(uMotion, tc, vec4(0.0));
+#endif
+        return;
+    }
+    const vec3 P_rel = (pc.u_cam_time.xyz - ssr.cam_origin.xyz) + h.xyz / h.w;
+    const vec4 cur   = ssr.views[CLEAN_VIEW].taa_cur_vp  * vec4(P_rel, 1.0);
+    const vec4 prev  = ssr.views[CLEAN_VIEW].taa_prev_vp * vec4(P_rel, 1.0);
+    imageStore(uMotion, tc, receiverMotionPayload(cur, prev, 1u));
+}

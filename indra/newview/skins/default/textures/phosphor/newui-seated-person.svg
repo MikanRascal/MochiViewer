@@ -1,0 +1,5 @@
+<!-- Slipstream original: seated person for the Nearby sitting-state readout. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="96" cy="40" r="20" fill="currentColor" stroke="none"/>
+  <path d="M96 88v64h72v64M96 104l48 24h40M56 96v88h80M56 184v32"/>
+</svg>

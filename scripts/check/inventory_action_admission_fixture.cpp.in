@@ -1,0 +1,448 @@
+// Inert main-thread boundary host. All controllers below are selected directly
+// from production; no network, viewer, GPU or production write path is linked.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+#include <boost/function.hpp>
+using U8=std::uint8_t;using U32=std::uint32_t;using U64=std::uint64_t;
+struct LLUUID
+{
+    U64 value=0;static const LLUUID null;
+    bool isNull()const{return value==0;}bool notNull()const{return value!=0;}
+    bool operator==(LLUUID rhs)const{return value==rhs.value;}
+    bool operator!=(LLUUID rhs)const{return value!=rhs.value;}
+    bool operator<(LLUUID rhs)const{return value<rhs.value;}
+    std::string asString()const{return std::to_string(value);}
+};
+const LLUUID LLUUID::null{};
+using uuid_vec_t=std::vector<LLUUID>;using uuid_set_t=std::set<LLUUID>;
+@ADMISSION@
+struct RefCount
+{
+    mutable size_t refs=0;
+    RefCount()=default;RefCount(const RefCount&){}
+    virtual ~RefCount()=default;
+    void ref()const{++refs;}void unref()const{assert(refs);if(!--refs)delete this;}
+};
+template<class T>class LLPointer
+{
+    T* p=nullptr;
+public:
+    LLPointer()=default;LLPointer(T* v):p(v){if(p)p->ref();}
+    LLPointer(const LLPointer& v):LLPointer(v.p){}
+    template<class S>LLPointer(const LLPointer<S>& v):LLPointer(v.get()){}
+    ~LLPointer(){if(p)p->unref();}
+    LLPointer& operator=(T* v){if(p!=v){if(v)v->ref();if(p)p->unref();p=v;}return *this;}
+    LLPointer& operator=(const LLPointer& v){return *this=v.p;}
+    template<class S>LLPointer& operator=(const LLPointer<S>& v){return *this=v.get();}
+    T* get()const{return p;}T* operator->()const{return p;}operator T*()const{return p;}
+};
+struct LLInventoryCallback:RefCount{virtual void fire(const LLUUID&)=0;};
+using inventory_func_type=boost::function<void(const LLUUID&)>;
+using nullary_func_type=boost::function<void()>;
+static void no_op(){}
+static void no_op_inventory_func(const LLUUID&){}
+@BOOST_CALLBACK@
+struct Log{template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_DEBUGS(...) Log{}
+#define LL_ERRS(...) Log{}
+#define LL_ENDL 0
+#define llassert(x) assert(x)
+struct LLAssetType{enum EType{AT_NONE,AT_LSL_TEXT,AT_CALLINGCARD,AT_GESTURE,AT_NOTECARD,AT_MATERIAL,AT_LINK,AT_LINK_FOLDER};};
+struct LLInventoryType{enum EType{IT_NONE,IT_LSL,IT_CALLINGCARD,IT_GESTURE,IT_NOTECARD,IT_MATERIAL};};
+struct LLFolderType
+{
+    enum EType{FT_NONE,FT_TRASH,FT_LSL_TEXT,FT_NOTECARD,FT_GESTURE,FT_MATERIAL,FT_SETTINGS};
+    static EType lookup(const std::string&){return FT_NONE;}
+};
+struct LLStringUtil{static const std::string null;};const std::string LLStringUtil::null;
+struct LLTransactionID{static const LLTransactionID tnull;};const LLTransactionID LLTransactionID::tnull{};
+constexpr U32 PERM_MOVE=1,PERM_TRANSFER=2,PERM_ALL=255;constexpr U8 NO_INV_SUBTYPE=0;
+struct LLPermissions
+{
+    U32 everyone=0,group=0;
+    U32 getMaskEveryone()const{return everyone;}U32 getMaskGroup()const{return group;}
+    void setMaskEveryone(U32 v){everyone=v;}void setMaskGroup(U32 v){group=v;}
+    LLUUID getOwner()const{return {1};}
+};
+struct LLInventoryObject:RefCount
+{
+    using object_list_t=std::list<LLPointer<LLInventoryObject>>;
+    LLUUID id;const LLUUID& getUUID()const{return id;}
+};
+struct LLViewerInventoryItem:LLInventoryObject
+{
+    using item_array_t=std::vector<LLPointer<LLViewerInventoryItem>>;
+    LLUUID asset{50},creator;LLPermissions permissions;bool linked=true;LLAssetType::EType type=LLAssetType::AT_LINK;
+    LLViewerInventoryItem()=default;
+    explicit LLViewerInventoryItem(const LLViewerInventoryItem* v):LLViewerInventoryItem(*v){}
+    const LLPermissions& getPermissions()const{return permissions;}
+    void setPermissions(const LLPermissions& p){permissions=p;}
+    LLUUID getAssetUUID()const{return asset;}void setAssetUUID(LLUUID v){asset=v;}
+    bool getIsLinkType()const{return linked;}LLAssetType::EType getActualType()const{return type;}
+    LLAssetType::EType getType()const{return type;}LLUUID getCreatorUUID()const{return creator;}
+    LLAdmission updateServer(bool)const;
+    bool regenerateLink();
+};
+struct LLViewerInventoryCategory:LLInventoryObject
+{using cat_array_t=std::vector<LLPointer<LLViewerInventoryCategory>>;};
+struct LLInventoryObserver{enum{REBUILD};};
+struct LLInventoryModel
+{
+    using cat_array_t=LLViewerInventoryCategory::cat_array_t;using item_array_t=LLViewerInventoryItem::item_array_t;
+    static constexpr bool EXCLUDE_TRASH=false;
+    std::map<LLUUID,LLPointer<LLViewerInventoryItem>> items;
+    std::map<LLUUID,item_array_t> direct;
+    std::map<LLUUID,cat_array_t> children;
+    unsigned updates=0,notifications=0,masks=0,categories=0;
+    LLUUID getRootFolderID()const{return {1};}
+    LLViewerInventoryItem* getItem(LLUUID id)const{auto it=items.find(id);return it==items.end()?nullptr:it->second.get();}
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type)const{return {100+U64(type)};}
+    void updateItem(LLViewerInventoryItem* item){items[item->id]=item;++updates;}
+    void notifyObservers(){++notifications;}
+    void addChangedMask(int,LLUUID){++masks;}
+    void getDirectDescendentsOf(LLUUID id,cat_array_t*& cats,item_array_t*& rows)
+    {auto c=children.find(id);cats=c==children.end()?nullptr:&c->second;auto r=direct.find(id);rows=r==direct.end()?nullptr:&r->second;}
+    LLAdmission createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const inventory_func_type&,LLUUID,size_t);
+};
+static LLInventoryModel gInventory;
+static std::map<std::string,std::deque<LLAdmission::Code>> codes;
+static std::vector<std::pair<std::string,LLUUID>> attempts;
+static std::vector<LLPointer<LLInventoryCallback>> replies;
+static bool syncReply=false;
+static std::function<void()> duringReply;
+static size_t notices=0,templateCalls=0;
+static LLUUID createCreator;
+static LLAssetType::EType createType=LLAssetType::AT_NONE;
+static LLAdmission response(const std::string& kind,LLUUID id)
+{
+    attempts.emplace_back(kind,id);auto& q=codes[kind];
+    auto code=q.empty()?LLAdmission::Code::Accepted:q.front();if(!q.empty())q.pop_front();
+    return code==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(code);
+}
+static bool inventory_operation_admitted(const LLAdmission& a){if(!a.accepted())++notices;return a.accepted();}
+LLAdmission LLViewerInventoryItem::updateServer(bool)const{return response("update",id);}
+static void item(U64 id)
+{LLPointer<LLViewerInventoryItem> v=new LLViewerInventoryItem;v->id={id};gInventory.items[{id}]=v;}
+static LLAdmission write(const std::string& kind,LLUUID id,const LLPointer<LLInventoryCallback>& cb)
+{
+    const auto a=response(kind,id);if(!a.accepted())return a;
+    replies.push_back(cb);
+    if(kind=="create")
+    {id={9000+replies.size()};item(id.value);gInventory.getItem(id)->creator=createCreator;gInventory.getItem(id)->type=createType;}
+    if(syncReply){if(duringReply)duringReply();if(cb)cb->fire(id);}
+    return a;
+}
+static LLAdmission link_inventory_object(const LLUUID&,LLViewerInventoryItem* i,LLPointer<LLInventoryCallback> cb)
+{return write("link",i->id,cb);}
+static LLAdmission remove_inventory_item(const LLUUID& id,LLPointer<LLInventoryCallback> cb)
+{return write("remove",id,cb);}
+struct LLInvCreateLog{struct Site{explicit Site(const char*){}};};
+struct LLFloaterPerms
+{
+    static U32 getEveryonePerms(const std::string&){return 7;}static U32 getGroupPerms(const std::string&){return 9;}
+    static U32 getNextOwnerPerms(const std::string&){return 11;}
+};
+struct LLSD
+{
+    std::string value;bool flag=false;
+    LLSD()=default;explicit LLSD(std::string v):value(std::move(v)){}
+    std::string asString()const{return value;}bool asBoolean()const{return flag;}
+    LLSD& operator[](const char*){return *this;}
+};
+struct LLViewerRegion
+{
+    bool received=true,lua=true;std::string url="inert-cap";
+    bool simulatorFeaturesReceived()const{return received;}
+    void getSimulatorFeatures(LLSD& s)const{s.flag=lua;}
+    std::string getCapability(const char*)const{return url;}
+};
+static LLViewerRegion region;
+struct Agent
+{LLUUID account{1},session{2};LLUUID getID()const{return account;}LLUUID getSessionID()const{return session;}LLViewerRegion* getRegion()const{return &region;}};
+static Agent gAgent;
+struct LLAvatarName{std::string getUserName()const{return "inert account";}};
+struct LLAvatarNameCache
+{static inline bool known=true;static bool get(LLUUID,LLAvatarName*){return known;}};
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;LLUUID id;std::string code;
+    virtual ~LLResourceUploadInfo()=default;
+    bool retainedBytes(size_t limit,size_t& out)const{out=sizeof(*this)+code.capacity()+128;return out<=limit;}
+};
+struct LLScriptAssetUpload:LLResourceUploadInfo
+{
+    static inline bool fail=false;
+    LLScriptAssetUpload(LLUUID v,const char*,const std::string& text,std::nullptr_t,std::nullptr_t)
+    {if(fail)throw std::bad_alloc{};id=v;code=text;}
+};
+static LLResourceUploadInfo::ptr_t lastTemplate;
+struct LLViewerAssetUpload
+{
+    static LLAdmission EnqueueInventoryUpload(const std::string&,const LLResourceUploadInfo::ptr_t& info)
+    {++templateCalls;lastTemplate=info;return response("template",info->id);}
+};
+struct LLUploadTracker{using batch_t=U32;};
+struct LLUploadQueue
+{
+@QUEUE_JOB@
+    struct Entry{Job job;bool released=false;};
+    std::vector<std::shared_ptr<Entry>> entries;
+    static LLUploadQueue& instance(){static LLUploadQueue q;return q;}
+    LLAdmission submit(const Job& job)
+    {
+        const auto a=response("root",{});if(!a.accepted())return a;
+        assert(job.mRetainedBytes&&job.mRetainedBytes<32*1024*1024);
+        entries.push_back(std::make_shared<Entry>(Entry{job,false}));return a;
+    }
+    LLAdmission tick(size_t i=0)
+    {
+        auto e=entries.at(i);assert(!e->released);auto job=e->job;
+        std::weak_ptr<Entry> weak=e;
+        return job.mAfter([weak]{if(auto current=weak.lock()){assert(!current->released);current->released=true;current->job={};}});
+    }
+};
+static LLAdmission create_inventory_item(LLUUID,LLUUID,LLUUID,const LLTransactionID&,const std::string&,
+    const std::string& description,LLAssetType::EType type,LLInventoryType::EType,U8,U32,const LLPointer<LLInventoryCallback>& cb,size_t bytes)
+{assert(bytes>=4096);createType=type;createCreator=type==LLAssetType::AT_CALLINGCARD?LLUUID{std::stoull(description)}:LLUUID{};return write("create",{},cb);}
+static LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID id,LLUUID,const std::string&,const LLPointer<LLInventoryCallback>& cb)
+{return write("copy",id,cb);}
+LLAdmission LLInventoryModel::createNewCategory(LLUUID,LLFolderType::EType,const std::string&,const inventory_func_type& cb,LLUUID,size_t bytes)
+{
+    assert(bytes<24*1024*1024);const auto a=response("category",{});if(!a.accepted())return a;
+    ++categories;if(syncReply)cb({8000});return a;
+}
+struct LLAssetIDMatches
+{LLUUID id;explicit LLAssetIDMatches(LLUUID v):id(v){}bool operator()(void*,LLViewerInventoryItem* item){return item->asset==id;}};
+static LLUUID find_possible_item_for_regeneration(LLViewerInventoryItem*){return {60};}
+static void create_gesture_cb(const LLUUID&){}
+static void create_notecard_cb(const LLUUID&){}
+static void create_gltf_material_cb(const LLUUID&){}
+static void copy_default_script_cb(const LLUUID&){}
+struct LLViewerAssetType{static void generateDescriptionFor(LLAssetType::EType,std::string& s){s="inert description";}};
+struct LLPanel;
+struct PanelOwner{LLPanel* panel=nullptr;};
+template<class T>struct LLHandle
+{std::weak_ptr<PanelOwner> weak;T* get()const{auto p=weak.lock();return p?static_cast<T*>(p->panel):nullptr;}};
+struct LLPanel
+{
+    std::shared_ptr<PanelOwner> owner=std::make_shared<PanelOwner>();
+    LLPanel(){owner->panel=this;}virtual ~LLPanel(){owner->panel=nullptr;}
+    LLHandle<LLPanel> getHandle()const{return {owner};}
+};
+struct LLInventoryPanel:LLPanel
+{
+    struct Root{unsigned renamed=0;void setNeedsAutoRename(bool){++renamed;}}root;
+    unsigned selections=0;Root* getRootFolder(){return &root;}
+    void setSelectionByID(LLUUID,bool){++selections;}
+};
+struct LLFolderBridge{LLUUID getUUID()const{return {3};}};
+struct SLPrimDefaults
+{static inline LLViewerInventoryItem* script=nullptr;static LLViewerInventoryItem* getDefaultScriptItem(){return script;}};
+struct LLSettingsType{enum type_e{ST_NONE,ST_SKY,ST_WATER,ST_DAYCYCLE};};
+struct LLSettingsVOBase
+{
+    static void createNewInventoryItem(LLSettingsType::type_e,LLUUID,std::function<void(const LLUUID&)> cb,size_t)
+    {const auto a=response("settings",{});if(a.accepted()&&syncReply&&cb)cb({7000});}
+};
+struct LLWearableType
+{
+    enum EType{WT_SHAPE,WT_COUNT};static LLWearableType* getInstance(){static LLWearableType t;return &t;}
+    EType typeNameToType(const std::string& s)const{return s=="shape"?WT_SHAPE:WT_COUNT;}
+};
+struct LLAgentWearables
+{
+@WEARABLE_DECL@
+};
+static size_t wearableBytes=0;
+LLAdmission LLAgentWearables::tryCreateWearable(LLWearableType::EType,bool,const LLUUID&,
+    const std::function<void(const LLUUID&)>& cb,size_t bytes)
+{wearableBytes=bytes;const auto a=response("wearable",{});if(a.accepted()&&syncReply&&cb)cb({6000});return a;}
+@DECLARATIONS@
+@COMMIT@
+@PERMISSIONS@
+@SCRIPT@
+@SCRIPT_COMPAT@
+@CARD_CALLBACK@
+@ACTIONS@
+@TRY_CARD@
+@CARD@
+@TRY_REMOVE@
+@REMOVE@
+@RLV_LINK@
+@RLV_REMOVE@
+@FOLDER@
+@REGENERATE@
+@NEW_ITEM@
+@CONSTANTS@
+@MENU_BRIDGE@
+@MENU@
+
+static void reset()
+{
+    LLUploadQueue::instance().entries.clear();replies.clear();gInventory={};codes.clear();attempts.clear();
+    syncReply=false;duringReply={};notices=templateCalls=0;lastTemplate.reset();region={};
+    LLAvatarNameCache::known=true;LLScriptAssetUpload::fail=false;SLPrimDefaults::script=nullptr;gAgent={};
+}
+static size_t count(const std::string& name)
+{return std::count_if(attempts.begin(),attempts.end(),[&](const auto& a){return a.first==name;});}
+static LLInventoryModel::item_array_t rows(size_t size=3)
+{LLInventoryModel::item_array_t r;for(size_t n=0;n<size;++n){item(10+n);r.push_back(gInventory.getItem({10+n}));}return r;}
+struct ThrowingCapture
+{
+    static inline bool fail=false;
+    ThrowingCapture()=default;ThrowingCapture(const ThrowingCapture&){if(fail)throw std::bad_alloc{};}
+    void operator()(const LLUUID&)const{assert(false);}
+};
+int main()
+{
+    auto& queue=LLUploadQueue::instance();
+    reset();item(10);auto* original=gInventory.getItem({10});
+    codes["update"]={LLAdmission::Code::Busy};set_default_permissions(original,"Scripts");
+    assert(!original->permissions.everyone&&!original->permissions.group);
+    set_default_permissions(original,"Scripts");assert(original->permissions.everyone==7&&original->permissions.group==9);
+
+    reset();auto selected=rows();codes["root"]={LLAdmission::Code::Busy};unsigned completed=0;
+    LLPointer<LLInventoryCallback> cb=new LLBoostFuncInventoryCallback([&](const LLUUID&){++completed;});
+    LLInventoryObject::object_list_t objects;for(const auto& v:selected)objects.push_back(v);
+    auto a=try_remove_inventory_items(objects,cb,5000);assert(!a.accepted()&&!count("remove")&&!completed&&objects.size()==3);
+    a=try_remove_inventory_items(objects,cb,5000);assert(a.accepted()&&!count("remove"));
+    const size_t charge=queue.entries[0]->job.mRetainedBytes;assert(charge>5000);
+    codes["remove"]={LLAdmission::Code::Accepted,LLAdmission::Code::Busy};syncReply=true;
+    a=queue.tick();assert(!a.accepted()&&completed==1&&count("remove")==2);
+    a=queue.tick();assert(a.accepted()&&completed==3&&count("remove")==4&&queue.entries[0]->released);
+    assert(attempts[1].first=="root"); // root admission always preceded the first mutation
+    replies[0]->fire({10});assert(completed==3); // duplicate terminal cannot double-deliver
+
+    reset();selected=rows(1);objects.clear();objects.push_back(selected[0]);
+    assert(try_remove_inventory_items(objects,nullptr,5000).accepted());
+    const auto smallCharge=queue.entries[0]->job.mRetainedBytes;
+    assert(try_remove_inventory_items(objects,nullptr,15000).accepted());
+    assert(queue.entries[1]->job.mRetainedBytes==smallCharge+10000); // declared graph is charged, not sizeof(function)
+    reset();selected=rows(1);objects.clear();objects.push_back(selected[0]);
+    auto graph=std::make_shared<std::string>(8192,'x');std::weak_ptr<std::string> weakGraph=graph;
+    cb=new LLBoostFuncInventoryCallback([graph](const LLUUID&){});graph.reset();
+    assert(try_remove_inventory_items(objects,cb,9000).accepted());cb=nullptr;
+    a=queue.tick();assert(a.accepted()&&!weakGraph.expired()&&!queue.entries[0]->released);
+    replies[0]->fire({});assert(weakGraph.expired()&&queue.entries[0]->released);
+
+    reset();selected=rows(6);link_inventory_items({1},selected,nullptr);syncReply=true;
+    a=queue.tick();assert(!a.accepted()&&count("link")==4);
+    a=queue.tick();assert(a.accepted()&&count("link")==6&&queue.entries[0]->released);
+    reset();selected=rows();remove_inventory_items(selected,nullptr);a=queue.tick();
+    assert(a.accepted()&&count("remove")==3&&!queue.entries[0]->released);
+    for(auto& reply:replies)reply->fire({});
+    assert(queue.entries[0]->released); // graph/root charged until receipts drain
+
+    reset();selected=rows();remove_inventory_items(selected,nullptr);syncReply=true;
+    auto entry=queue.entries[0];duringReply=[entry]{entry->job.mCancel(false);};
+    a=queue.tick();assert(a.accepted()&&count("remove")==1&&entry->released); // cancel only unaccepted suffix
+
+    reset();selected=rows();gInventory.direct[{1}]=selected;
+    codes["update"]={LLAdmission::Code::Accepted,LLAdmission::Code::Busy};
+    assert(selected[0]->regenerateLink());assert(!count("update")&&gInventory.getItem({10})->asset==LLUUID{50});
+    a=queue.tick();assert(!a.accepted()&&gInventory.getItem({10})->asset==LLUUID{60}&&gInventory.getItem({11})->asset==LLUUID{50});
+    a=queue.tick();assert(a.accepted()&&gInventory.getItem({12})->asset==LLUUID{60}&&count("update")==4);
+
+    reset();selected=rows();selected[1]->type=LLAssetType::AT_LINK_FOLDER;selected[2]->linked=false;
+    gInventory.direct[{1}]=selected;remove_folder_contents({1},true,nullptr);syncReply=true;
+    a=queue.tick();assert(a.accepted()&&count("remove")==1);
+    reset();selected=rows(1);gInventory.direct[gInventory.findCategoryUUIDForType(LLFolderType::FT_TRASH)]=selected;
+    remove_folder_contents(gInventory.findCategoryUUIDForType(LLFolderType::FT_TRASH),false,nullptr);
+    assert(queue.entries.empty()&&!count("remove")); // preserve EXCLUDE_TRASH even when root is Trash
+    reset();LLPointer<LLViewerInventoryCategory> cycle=new LLViewerInventoryCategory;cycle->id={1};
+    gInventory.children[{1}].push_back(cycle);remove_folder_contents({1},false,nullptr);
+    assert(queue.entries.empty()&&!count("remove")&&notices);
+    reset();gInventory.direct[{1}].resize(65536); // root + these borrowed entries exceeds scan bound
+    remove_folder_contents({1},false,nullptr);assert(queue.entries.empty()&&notices);
+    reset();selected=rows(4097);link_inventory_items({1},selected,nullptr);assert(queue.entries.empty()&&!count("link")&&notices);
+    reset();uuid_vec_t huge(4097,LLUUID{10});assert(!submit_inventory_action(huge,InventoryAction::Remove,{},nullptr).accepted());
+    assert(!submit_inventory_action({{10}},InventoryAction::Remove,{},nullptr,INVENTORY_ACTION_BYTES).accepted());
+    assert(queue.entries.empty());
+
+    reset();create_inventory_callingcard({777},{1},nullptr);LLAvatarNameCache::known=false;
+    a=queue.tick();assert(!a.accepted()&&!count("create"));LLAvatarNameCache::known=true;syncReply=true;
+    a=queue.tick();assert(a.accepted()&&count("create")==1&&queue.entries[0]->released);
+    reset();codes["root"]={LLAdmission::Code::Busy};
+    a=try_create_inventory_callingcard({777},{1},nullptr);assert(!a.accepted()&&queue.entries.empty()&&!count("create"));
+    reset();unsigned unknownCard=0;
+    cb=new LLBoostFuncInventoryCallback([&](const LLUUID& id){assert(id.isNull());++unknownCard;});
+    a=try_create_inventory_callingcard({777},{1},cb);assert(a.accepted());
+    a=queue.tick();assert(a.accepted()&&count("create")==1&&!queue.entries[0]->released);
+    replies[0]->fire({});replies[0]->fire({});
+    assert(unknownCard==1&&!queue.entries[0]->released); // unknown markers remain quota-backed
+    a=queue.tick();assert(a.accepted()&&count("create")==1&&!queue.entries[0]->released);
+    for(int invalid=0;invalid<3;++invalid)
+    {
+        reset();a=try_create_inventory_callingcard({777},{1},nullptr);assert(a.accepted());a=queue.tick();assert(a.accepted());
+        if(invalid==0)gInventory.items.erase({9001});
+        if(invalid==1)gInventory.getItem({9001})->creator={778};
+        if(invalid==2)gInventory.getItem({9001})->type=LLAssetType::AT_LINK;
+        replies[0]->fire({9001});assert(!queue.entries[0]->released&&count("create")==1);
+    }
+
+    reset();LLInventoryPanel panel;codes["category"]={LLAdmission::Code::Busy};syncReply=true;
+    menu_create_inventory_item(&panel,LLUUID{1},LLSD("category"));assert(!panel.root.renamed&&!panel.selections&&!gInventory.categories);
+    menu_create_inventory_item(&panel,LLUUID{1},LLSD("category"));assert(panel.root.renamed==1&&panel.selections==1);
+    reset();LLInventoryPanel refused;codes["root"]={LLAdmission::Code::Busy};
+    menu_create_inventory_item(&refused,LLUUID{1},LLSD("lsl"));assert(!refused.root.renamed&&!count("create"));
+    reset();std::function<void(const LLUUID&)> owning=ThrowingCapture{};ThrowingCapture::fail=true;
+    menu_create_inventory_item(nullptr,LLUUID{1},LLSD("category"),{},owning,1024);
+    assert(notices&&!count("category")&&owning);ThrowingCapture::fail=false;
+
+    reset();LLInventoryPanel created;unsigned ui=0;syncReply=true;
+    codes["create"]={LLAdmission::Code::Busy};
+    menu_create_inventory_item(&created,LLUUID{1},LLSD("lsl"),{},[&](const LLUUID& id){assert(id.notNull());++ui;},1024);
+    a=queue.tick();assert(!a.accepted()&&!created.root.renamed&&!ui&&!templateCalls);
+    codes["template"]={LLAdmission::Code::Busy,LLAdmission::Code::Busy,LLAdmission::Code::Accepted};
+    a=queue.tick();assert(!a.accepted()&&count("create")==2&&templateCalls==2&&ui==1&&created.root.renamed==1);
+    auto retained=lastTemplate;const LLUUID existing=retained->id;
+    a=queue.tick();assert(a.accepted()&&count("create")==2&&templateCalls==3&&lastTemplate==retained&&lastTemplate->id==existing);
+    assert(queue.entries[0]->released&&gInventory.getItem(existing));
+
+    reset();syncReply=true;LLScriptAssetUpload::fail=true;
+    a=create_new_item("script",{1},LLAssetType::AT_LSL_TEXT,LLInventoryType::IT_LSL,PERM_ALL);assert(a.accepted());
+    a=queue.tick();assert(!a.accepted()&&count("create")==1&&!templateCalls);LLScriptAssetUpload::fail=false;
+    a=queue.tick();assert(a.accepted()&&count("create")==1&&templateCalls==1);
+    reset();a=create_new_item("script",{1},LLAssetType::AT_LSL_TEXT,LLInventoryType::IT_LSL,PERM_ALL);
+    assert(a.accepted());a=queue.tick();assert(!a.accepted()&&count("create")==1);
+    a=queue.tick();assert(!a.accepted()&&count("create")==1&&!templateCalls&&!queue.entries[0]->released);
+    replies[0]->fire({});assert(queue.entries[0]->released&&!templateCalls); // real terminal failure, never recreate
+    reset();a=create_new_item("script",{1},LLAssetType::AT_LSL_TEXT,LLInventoryType::IT_LSL,PERM_ALL);
+    assert(a.accepted());gAgent.session={3};a=queue.tick();
+    assert(a.code()==LLAdmission::Code::Closed&&!count("create"));
+    reset();unsigned staleUI=0;
+    a=create_new_item("script",{1},LLAssetType::AT_LSL_TEXT,LLInventoryType::IT_LSL,PERM_ALL,
+        [&](const LLUUID&){++staleUI;});assert(a.accepted());a=queue.tick();assert(!a.accepted());
+    gAgent.session={3};item(9001);replies[0]->fire({9001});
+    assert(!staleUI&&!templateCalls&&queue.entries[0]->released); // accepted prefix finishes; no old-session follow-up
+    reset();region.lua=false;syncReply=true;
+    a=create_new_item("script",{1},LLAssetType::AT_LSL_TEXT,LLInventoryType::IT_LSL,PERM_ALL);
+    assert(a.accepted());a=queue.tick();assert(a.accepted()&&count("create")==1&&!templateCalls);
+
+    reset();auto* dying=new LLInventoryPanel;syncReply=true;
+    menu_create_inventory_item(dying,LLUUID{1},LLSD("category"),{},[&](const LLUUID&){delete dying;dying=nullptr;});
+    assert(!dying); // completion invalidates source; no raw panel access afterward
+    reset();item(10);SLPrimDefaults::script=gInventory.getItem({10});LLInventoryPanel custom;syncReply=true;
+    menu_create_inventory_item(&custom,LLUUID{1},LLSD("lsl"));assert(!count("copy")&&!custom.root.renamed);
+    a=queue.tick();assert(a.accepted()&&count("copy")==1&&!count("create")&&custom.root.renamed==1);
+
+    reset();LLInventoryPanel settings;syncReply=true;codes["settings"]={LLAdmission::Code::Busy};
+    menu_create_inventory_item(&settings,LLUUID{1},LLSD("sky"));assert(!settings.root.renamed);
+    menu_create_inventory_item(&settings,LLUUID{1},LLSD("sky"));assert(settings.root.renamed==1);
+    reset();LLInventoryPanel wearable;syncReply=true;codes["wearable"]={LLAdmission::Code::Busy};
+    menu_create_inventory_item(&wearable,LLUUID{1},LLSD("shape"),{},nullptr,1234);
+    assert(!wearable.root.renamed&&wearableBytes>=4096+1234);
+    menu_create_inventory_item(&wearable,LLUUID{1},LLSD("shape"));assert(wearable.root.renamed==1);
+}

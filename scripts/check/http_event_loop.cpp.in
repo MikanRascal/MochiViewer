@@ -1,0 +1,272 @@
+namespace
+{
+using namespace LLCore;
+void clean()
+{
+    fixture::onPoll={}; fixture::pollError=false; fixture::wakeError=false;
+    assert(HttpRequest::destroyService());
+    assert(!HttpService::instanceOf() && !fixture::multiObjects && !fixture::easyObjects);
+}
+void setup()
+{
+    assert(HttpRequest::createService());
+    const auto globalCleanups=fixture::globalCleanups;
+    LLHttp::cleanup(); assert(fixture::globalCleanups==globalCleanups); // initialized root is retained too
+    assert(HttpRequest::startThread()); // inert thread launcher; actual worker called below
+    fixture::polls=fixture::performs=fixture::infos=0;
+    fixture::timeoutMs=-1;
+}
+auto operation(HttpRequest& request)
+{
+    auto op=std::make_shared<HttpOpRequest>();
+    op->setReplyPath(request.mReplyQueue,{});
+    assert(op->reserveReplySlot());
+    return op;
+}
+void idleAndCurlDeadline()
+{
+    setup(); auto* service=HttpService::instanceOf();
+    assert(fixture::multiObjects==1 && fixture::hostCap==0 && fixture::totalCap==8);
+    fixture::onPoll=[&](unsigned milliseconds) { assert(milliseconds==1000); service->stopRequested(); };
+    const auto calls=LLNetworkMetrics::registry().servicePollCalls.load();
+    service->threadRun(nullptr);
+    assert(LLNetworkMetrics::registry().servicePollCalls.load()==calls+1);
+    assert(fixture::polls==1 && fixture::performs==1);
+    clean();
+    setup(); service=HttpService::instanceOf(); fixture::timeoutMs=7;
+    fixture::onPoll=[&](unsigned milliseconds) { assert(milliseconds==7); service->stopRequested(); };
+    service->threadRun(nullptr); assert(fixture::polls==1); clean();
+}
+void heldLongPollAndArrival()
+{
+    setup(); auto* service=HttpService::instanceOf(); HttpRequest request;
+    auto held=operation(request); service->getTransport().addOp(held);
+    auto arrival=operation(request);
+    const auto wakeBefore=fixture::nativeWakes;
+    fixture::onPoll=[&](unsigned milliseconds)
+    {
+        if (fixture::polls==1)
+        {
+            assert(milliseconds==1000 && service->getTransport().getActiveCount()==1);
+            assert(request.mRequestQueue->addOp(arrival));
+            assert(fixture::nativeWakes==wakeBefore+1);
+        }
+        else
+        {
+            assert(fixture::polls==2 && fixture::prepareCalls>=2);
+            service->stopRequested();
+        }
+    };
+    service->threadRun(nullptr);
+    assert(held->replyState()==HttpOperation::ReplyState::Committed);
+    assert(arrival->replyState()==HttpOperation::ReplyState::Committed);
+    clean();
+}
+void policyTimers()
+{
+    setup(); auto* service=HttpService::instanceOf(); auto& policy=service->getPolicy();
+    HttpRequest request; auto op=operation(request); auto& state=*policy.mClasses[0];
+    state.mReadyQueue.push(op);
+    state.mOptions.mBusyBackoffMaxMs=1000; state.mBusyUntil=fixtureClock+12345;
+    assert(policy.nextStartDelay()==12345);
+    state.mBusyUntil=0; state.mOptions.mThrottleRate=10; state.mTokens=0;
+    state.mTokenTime=fixtureClock; assert(policy.nextStartDelay()==100000);
+    fixtureClock+=10000; assert(policy.nextStartDelay()==90000);
+    fixtureClock=state.mTokenTime-1; assert(policy.nextStartDelay()==0); // rollback matches production bucket refill
+    state.mOptions.mThrottleRate=0; state.mReadyQueue.pop();
+    op->mPolicyRetryAt=fixtureClock+17001; state.mRetryQueue.push(op);
+    assert(policy.nextStartDelay()==17001);
+    service->getTransport().mActiveHandles[0]=state.mOptions.mConnectionLimit;
+    assert(policy.nextStartDelay()==HTTP_NO_DEADLINE); // past/due timers must not spin when capacity is full
+    service->getTransport().mActiveHandles[0]=0;
+    fixture::onPoll=[&](unsigned milliseconds) { assert(milliseconds==18); service->stopRequested(); };
+    service->threadRun(nullptr); assert(fixture::polls==1); clean();
+}
+void retainedCompletionAndControl()
+{
+    setup(); auto* service=HttpService::instanceOf(); HttpRequest request;
+    auto first=operation(request), second=operation(request);
+    service->getTransport().addOp(first); service->getTransport().addOp(second);
+    bool failWake=true;
+    request.mReplyQueue->setNotifier([&]{ if (failWake) throw std::bad_alloc(); });
+    assert(service->getTransport().cancel(first->getHandle()));
+    assert(service->getTransport().hasPending());
+    auto cancellation=std::make_shared<HttpOpCancel>(second->getHandle());
+    cancellation->setReplyPath(request.mReplyQueue,{});
+    assert(request.mRequestQueue->addOp(cancellation));
+    const auto prepares=fixture::prepareCalls;
+    fixture::onPoll=[&](unsigned milliseconds)
+    {
+        if (fixture::polls==1)
+        {
+            assert(milliseconds==10 && service->mControlOp==cancellation);
+            assert(fixture::performs==1 && fixture::infos==0); // native I/O, no second completion pop
+            failWake=false;
+        }
+        else if (fixture::polls==2)
+        {
+            assert(milliseconds==10); // retained control retry has a finite deadline
+        }
+        else
+        {
+            assert(fixture::polls==3 && second->replyState()==HttpOperation::ReplyState::Committed);
+            assert(cancellation->replyState()==HttpOperation::ReplyState::Committed);
+            assert(!service->getTransport().hasPending()); service->stopRequested();
+        }
+    };
+    service->threadRun(nullptr);
+    assert(fixture::prepareCalls==prepares); // cancellation and notification never re-prepare writes
+    request.mReplyQueue->setNotifier({}); clean();
+}
+void reservedStopOvertakesRetainedControl()
+{
+    setup(); auto* service=HttpService::instanceOf(); HttpRequest request;
+    auto first=operation(request), second=operation(request);
+    service->getTransport().addOp(first); service->getTransport().addOp(second);
+    request.mReplyQueue->setNotifier([]{ throw std::bad_alloc(); });
+    assert(service->getTransport().cancel(first->getHandle()));
+    auto cancellation=std::make_shared<HttpOpCancel>(second->getHandle());
+    cancellation->setReplyPath(request.mReplyQueue,{});
+    assert(request.mRequestQueue->addOp(cancellation));
+    fixture::onPoll=[&](unsigned milliseconds)
+    {
+        assert(fixture::polls==1 && milliseconds==10 && service->mControlOp==cancellation);
+        assert(request.requestStopThread({})!=LLCORE_HTTP_HANDLE_INVALID);
+    };
+    service->threadRun(nullptr); assert(fixture::polls==1);
+    assert(first->replyState()==HttpOperation::ReplyState::Committed);
+    assert(second->replyState()==HttpOperation::ReplyState::Committed);
+    assert(cancellation->replyState()==HttpOperation::ReplyState::Committed);
+    request.mReplyQueue->setNotifier({}); clean();
+}
+void sharedClassAccounting()
+{
+    assert(HttpRequest::createService()); auto* service=HttpService::instanceOf();
+    assert(service->createPolicyClass()==1);
+    service->getPolicy().mClasses[0]->mOptions.mConnectionLimit=20;
+    service->getPolicy().mClasses[1]->mOptions.mConnectionLimit=32;
+    assert(HttpRequest::startThread()); assert(fixture::multiObjects==1 && fixture::totalCap==52 && fixture::hostCap==0);
+    HttpRequest request; auto first=operation(request), second=operation(request); second->mReqPolicy=1;
+    service->getTransport().addOp(first); service->getTransport().addOp(second);
+    assert(first->mCurlHandle->multi==second->mCurlHandle->multi);
+    assert(service->getTransport().getActiveCountInClass(0)==1 && service->getTransport().getActiveCountInClass(1)==1);
+    HttpLibcurl::ConnectionObservation observation;
+    assert(service->getTransport().connectionObservation(first->getHandle(),observation));
+    assert(observation.protocol==0 && observation.connection==-1); // failed getinfo cannot invent protocol/ID
+    fixture::observationKnown=true;
+    assert(service->getTransport().connectionObservation(first->getHandle(),observation));
+    assert(observation.protocol==2 && observation.connection==17); // synthetic actual getinfo fields, not stream counts
+    fixture::sampleProtocol=CURL_HTTP_VERSION_2_0;
+    denyAllocation=true;
+    service->getTransport().sampleConnections();
+    assert(LLNetworkMetrics::registry().sampledLastConnectionIds.load()==1); // shared connID dedup
+    assert(LLNetworkMetrics::classMetrics(0)->sampledH2VersionHandles.load()==1);
+    assert(LLNetworkMetrics::classMetrics(1)->sampledH2VersionHandles.load()==1);
+    fixture::sampleProtocol=0;
+    const auto unknown=LLNetworkMetrics::classMetrics(0)->sampleProtocolUnknown.load();
+    service->getTransport().sampleConnections();
+    assert(LLNetworkMetrics::classMetrics(0)->sampledH2VersionHandles.load()==0);
+    assert(LLNetworkMetrics::classMetrics(0)->sampledH2VersionPeakLifetime.load()==1);
+    assert(LLNetworkMetrics::classMetrics(0)->sampleProtocolUnknown.load()==unknown+1);
+    denyAllocation=false; fixture::sampleProtocol=2;
+    fixture::observationKnown=false;
+    service->getPolicy().mClasses[1]->mOptions.mConnectionLimit=0;
+    service->getTransport().policyUpdated(1); assert(fixture::totalCap==21); // retained active capacity is covered
+    service->stopRequested(); service->threadRun(nullptr);
+    assert(!service->getTransport().connectionObservation(first->getHandle(),observation));
+    clean();
+}
+void fullRefusalWakes()
+{
+    setup(); HttpRequest request; auto* queue=request.mRequestQueue;
+    const auto before=fixture::nativeWakes;
+    std::vector<HttpOperation::ptr_t> retained;
+    for (unsigned count=0; count!=HttpOperation::DATA_CAPACITY; ++count)
+    {
+        auto op=operation(request);
+        op->mReqPolicy=count % HttpOperation::POLICY_CLASS_CAPACITY;
+        assert(queue->addOp(op)); retained.push_back(op);
+    }
+    auto rejected=operation(request); assert(!queue->addOp(rejected));
+    assert(fixture::nativeWakes==before+HttpOperation::DATA_CAPACITY+1);
+    assert(rejected->replyState()==HttpOperation::ReplyState::None);
+    queue->stopQueue();
+    assert(fixture::nativeWakes==before+HttpOperation::DATA_CAPACITY+2);
+    HttpService::instanceOf()->threadRun(nullptr); clean();
+}
+void liveMultiGlobalLifetime()
+{
+    setup(); auto* service=HttpService::instanceOf();
+    fixture::joinBlocked=true;
+    assert(!HttpRequest::destroyService() && HttpService::instanceOf()==service && fixture::multiObjects==1);
+    const auto globalCleanups=fixture::globalCleanups;
+    LLHttp::cleanup(); assert(fixture::globalCleanups==globalCleanups && fixture::multiObjects==1);
+    fixture::joinBlocked=false; clean();
+    LLHttp::cleanup(); assert(fixture::globalCleanups==globalCleanups+1);
+}
+void failedNativeWakeHasBoundedRecovery()
+{
+    setup(); auto* service=HttpService::instanceOf(); HttpRequest request;
+    fixture::wakeError=true;
+    auto op=operation(request); const auto before=LLNetworkMetrics::registry().serviceNativeWakeErrors.load();
+    assert(request.mRequestQueue->addOp(op)); fixture::wakeError=false;
+    fixture::onPoll=[&](unsigned milliseconds)
+    {
+        assert(milliseconds<=1000 && fixture::polls==1);
+        service->stopRequested();
+    };
+    service->threadRun(nullptr);
+    assert(LLNetworkMetrics::registry().serviceNativeWakeErrors.load()==before+1);
+    assert(op->replyState()==HttpOperation::ReplyState::Committed); clean();
+}
+void nativeErrorAndQuarantine()
+{
+    setup(); auto* service=HttpService::instanceOf(); HttpRequest request;
+    auto op=operation(request); service->getTransport().addOp(op);
+    op->mStatus.markMayHaveBeenSent(); op->mRequestMayHaveBeenSent=true;
+    fixture::pollError=true;
+    service->threadRun(nullptr);
+    assert(fixture::polls==3 && request.mRequestQueue->stopped());
+    assert(op->replyState()==HttpOperation::ReplyState::Committed && op->mStatus.mayHaveBeenSent());
+    fixture::joinBlocked=true;
+    assert(!HttpRequest::destroyService() && HttpService::instanceOf()==service && fixture::multiObjects==0);
+    assert(!HttpRequest::createService() && !HttpRequest::startThread());
+    const auto globalCleanups=fixture::globalCleanups;
+    LLHttp::cleanup(); assert(fixture::globalCleanups==globalCleanups); // root survived failed join
+    fixture::joinBlocked=false; clean();
+    LLHttp::cleanup(); assert(fixture::globalCleanups==globalCleanups+1);
+}
+struct Borrowed
+{
+    std::atomic<bool> entered{false}, proceed{false}, cleaned{false};
+    std::atomic<unsigned> calls{0};
+};
+bool borrowedWake(void* context) noexcept
+{
+    auto& target=*static_cast<Borrowed*>(context);
+    assert(!target.cleaned); ++target.calls; target.entered=true;
+    while (!target.proceed) std::this_thread::yield();
+    assert(!target.cleaned); return true;
+}
+void gateRace()
+{
+    HttpWakeGate gate; Borrowed target;
+    assert(gate.attach(&target,borrowedWake));
+    const auto generation=gate.generation();
+    std::thread producer([&]{ gate.signal(); });
+    while (!target.entered) std::this_thread::yield();
+    std::atomic<bool> detaching{false};
+    std::thread worker([&]{ detaching=true; gate.detach(); target.cleaned=true; });
+    while (!detaching) std::this_thread::yield();
+    assert(!target.cleaned); target.proceed=true;
+    producer.join(); worker.join(); gate.signal(); assert(target.calls==1);
+    gate.wait(1000,generation); // signal before wait is remembered
+    assert(httpPollMilliseconds(UINT64_MAX)==1000 && httpPollMilliseconds(1)==1);
+    assert(httpDelayUntil(100,99)==0 && httpDelayUntil(0,UINT64_MAX)==UINT64_MAX);
+}
+}
+int main()
+{
+    gateRace(); idleAndCurlDeadline(); heldLongPollAndArrival(); policyTimers(); retainedCompletionAndControl(); reservedStopOvertakesRetainedControl(); sharedClassAccounting(); fullRefusalWakes(); liveMultiGlobalLifetime(); failedNativeWakeHasBoundedRecovery(); nativeErrorAndQuarantine();
+    std::puts("PASS production event loop with inert curl/clock boundaries; no network or viewer");
+}

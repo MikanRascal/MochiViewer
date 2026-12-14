@@ -1,0 +1,118 @@
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using U32=unsigned;using S32=int;using F32=float;using F64=double;
+struct LLUUID{int n=0;static const LLUUID null;bool isNull()const{return n==0;}bool notNull()const{return n!=0;}void generate(){static int serial=20;n=++serial;}};const LLUUID LLUUID::null{};using LLTransactionID=LLUUID;
+@ADMISSION@
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;
+struct LLSD{std::map<std::string,LLSD> data;std::string text;LLSD()=default;LLSD(LLUUID){}LLSD(int){}LLSD(const std::string&s):text(s){}LLSD& operator[](const char*s){return data[s];}size_t size()const{return data.size();}};
+static size_t llAdmissionPayloadBytes(const LLSD&){return 256;}
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+struct LLInventoryCallback{mutable int refs=0;virtual ~LLInventoryCallback()=default;void ref()const{++refs;}void unref()const{if(--refs==0)delete this;}virtual void fire(const LLUUID&)=0;};
+template<class T>struct LLPointer
+{
+    T* p=nullptr;LLPointer()=default;LLPointer(T* v):p(v){if(p)p->ref();}LLPointer(const LLPointer& v):LLPointer(v.p){}template<class U>LLPointer(const LLPointer<U>&v):LLPointer(v.get()){}~LLPointer(){if(p)p->unref();}
+    LLPointer& operator=(LLPointer v){std::swap(p,v.p);return *this;}T* get()const{return p;}T*operator->()const{return p;}explicit operator bool()const{return p;}
+};
+namespace LLAssetType{enum EType{AT_MATERIAL};}namespace LLInventoryType{enum EType{IT_MATERIAL};}namespace LLFolderType{enum EType{FT_MATERIAL};}
+constexpr int NO_INV_SUBTYPE=0;
+struct LLPermissions{int bits=0;unsigned getMaskNextOwner()const{return 0;}bool operator!=(const LLPermissions&r)const{return bits!=r.bits;}};
+static LLSD ll_create_sd_from_permissions(const LLPermissions&){return LLSD(1);}
+struct Item{std::string name="original";LLPermissions permissions;const std::string& getName()const{return name;}const LLPermissions& getPermissions()const{return permissions;}};
+struct Inventory{Item item;Item* getItem(LLUUID id){return id.notNull()?&item:nullptr;}LLUUID findUserDefinedCategoryUUIDForType(LLFolderType::EType){return {3};}}gInventory;
+struct Region{std::string getCapability(const char*)const{return "https://fake.invalid/FAKE";}};
+struct Agent{Region region;Region* getRegion(){return &region;}LLUUID getID(){return {1};}LLUUID getSessionID(){return {2};}}gAgent;
+struct LLFrameTimer{static inline double now=1;static double getTotalSeconds(){return now;}};
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;bool deferred=false;size_t extra=0;unsigned batch=0;
+    virtual ~LLResourceUploadInfo()=default;bool admissionDeferred()const{return deferred;}LLAdmission::Code deferredCode()const{return LLAdmission::Code::Busy;}
+    void setBatchId(U32 n){batch=n;}void setAdditionalRetainedBytes(size_t bytes){extra=bytes;}
+};
+struct LLBufferedAssetUploadInfo:LLResourceUploadInfo
+{
+    using Finish=std::function<void(LLUUID,LLUUID,LLUUID,LLSD)>;using Fail=std::function<bool(LLUUID,LLUUID,LLSD,std::string)>;
+    Finish finish;Fail failed;
+    LLBufferedAssetUploadInfo(LLUUID,LLAssetType::EType,const std::string&,Finish f,Fail b):finish(std::move(f)),failed(std::move(b)){}
+};
+struct LLUploadTracker
+{
+    struct Failure{std::string mName,mReason;bool mChargeUnknown=false;};
+    static inline unsigned failures=0;static LLUploadTracker& instance(){static LLUploadTracker t;return t;}void failed(U32,const Failure&f){assert(f.mChargeUnknown);++failures;}
+};
+struct LLMaterialEditor
+{
+    static inline unsigned uiFinished=0,inventoryFinished=0;
+    void setEnabled(bool){}static void finishInventoryUpload(LLUUID,LLUUID,LLUUID){++inventoryFinished;}
+    static void finishSaveAs(const LLSD&,LLUUID,const std::string&,bool changes,bool admitted){assert(!changes||admitted);++uiFinished;}
+    static LLAdmission createInventoryItem(const std::string&,const std::string&,const std::string&,const LLPermissions&,const LLUUID&,U32,const std::function<void(bool)>&,size_t);
+};
+struct LLFloaterReg{template<class T>static T* findTypedInstance(const char*,const LLSD&){return nullptr;}};
+struct LLUploadQueue
+{
+    struct Job{std::string mName;U32 mBatch=0;size_t mRetainedBytes=0;std::function<LLAdmission(std::function<void()>)> mAfter;std::function<void(bool)>mCancel;};
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline std::vector<Job> jobs;
+    static LLUploadQueue& instance(){static LLUploadQueue q;return q;}
+    LLAdmission submit(const Job&j){assert(j.mRetainedBytes>0&&j.mRetainedBytes<=LL_ADMISSION_BYTE_LIMIT);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);jobs.push_back(j);return LLAdmission::admitted();}
+};
+struct LLViewerAssetUpload
+{
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline unsigned calls=0;static inline LLResourceUploadInfo::ptr_t pending;
+    static LLAdmission EnqueueUploadCoproc(const std::string&,const LLResourceUploadInfo::ptr_t& info){++calls;pending=info;info->deferred=false;return code==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(code);}
+    static LLAdmission EnqueueInventoryUpload(const std::string&url,const LLResourceUploadInfo::ptr_t&info){return EnqueueUploadCoproc(url,info);}
+};
+static unsigned metadataCalls=0,creates=0;static LLAdmission::Code metadataCode=LLAdmission::Code::Busy;
+static LLPointer<LLInventoryCallback> createCallback;static bool throwCreate=false;static LLAdmission::Code createCode=LLAdmission::Code::Accepted;
+static LLAdmission update_inventory_item(LLUUID,const LLSD&,void*){++metadataCalls;return metadataCode==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(metadataCode);}
+static LLAdmission create_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,const std::string&,LLAssetType::EType,LLInventoryType::EType,int,unsigned,const LLPointer<LLInventoryCallback>& cb,size_t bytes)
+{assert(bytes>=4096);if(createCode!=LLAdmission::Code::Accepted)return LLAdmission::refused(createCode);++creates;createCallback=cb;if(throwCreate)throw std::bad_alloc();return LLAdmission::admitted();}
+@COPIED@
+@CREATED@
+@CREATE@
+int main()
+{
+    unsigned done=0,releases=0;
+    const std::function<void(bool)> finish=[&](bool){++done;};const std::function<void()> release=[&]{++releases;};
+    const std::string buffer(100,'b'),name="new",desc="description";LLPermissions permissions;permissions.bits=2;
+    auto submit=[&]{return LLMaterialEditor::createInventoryItem(buffer,name,desc,permissions,{},1,finish,4096);};
+    assert(!submit().accepted()&&LLUploadQueue::jobs.empty()&&done==0&&creates==0);
+    LLUploadQueue::code=LLAdmission::Code::Accepted;assert(submit().accepted()&&creates==0);
+    auto step=LLUploadQueue::jobs.back().mAfter;
+    createCode=LLAdmission::Code::Busy;
+    assert(!step(release).accepted()&&creates==0&&done==0);
+    createCode=LLAdmission::Code::AllocationDeferred;
+    assert(!step(release).accepted()&&creates==0&&done==0);
+    createCode=LLAdmission::Code::Accepted;
+    assert(!step(release).accepted()&&creates==1);(void)step(release);assert(creates==1&&done==0);
+    createCallback->fire({7});assert(!step(release).accepted()&&metadataCalls==1&&LLViewerAssetUpload::calls==0);
+    metadataCode=LLAdmission::Code::Accepted;(void)step(release);const auto calls=metadataCalls;auto prepared=LLViewerAssetUpload::pending;
+    (void)step(release);assert(metadataCalls==calls&&LLViewerAssetUpload::pending==prepared&&done==0);
+    LLViewerAssetUpload::code=LLAdmission::Code::Accepted;(void)step(release);auto upload=std::dynamic_pointer_cast<LLBufferedAssetUploadInfo>(LLViewerAssetUpload::pending);
+    upload->deferred=true;(void)step(release);(void)step(release);assert(creates==1&&metadataCalls==calls);
+    upload->finish({7},{8},{},{});metadataCode=LLAdmission::Code::Busy;const auto uploadCalls=LLViewerAssetUpload::calls;
+    (void)step(release);(void)step(release);assert(LLViewerAssetUpload::calls==uploadCalls&&done==0&&releases==0);
+    metadataCode=LLAdmission::Code::Accepted;assert(step(release).accepted()&&done==1&&releases==1&&creates==1);
+    LLUploadQueue::jobs.clear();step={};createCallback={};LLViewerAssetUpload::pending.reset();upload.reset();prepared.reset();
+    // Outcome unknown timeout and late ID never issue the original create twice.
+    assert(submit().accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);const auto created=creates;
+    LLFrameTimer::now+=121;(void)step(release);(void)step(release);assert(done==2&&creates==created&&LLUploadTracker::failures==1);
+    createCallback->fire({9});(void)step(release);auto late=std::dynamic_pointer_cast<LLBufferedAssetUploadInfo>(LLViewerAssetUpload::pending);late->finish({9},{10},{},{});(void)step(release);assert(creates==created&&done==2&&releases==2);
+    LLUploadQueue::jobs.clear();step={};createCallback={};LLViewerAssetUpload::pending.reset();late.reset();
+    throwCreate=true;assert(submit().accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);(void)step(release);assert(creates==created+1);throwCreate=false;
+    createCallback->fire({12});(void)step(release);auto uncertain=std::dynamic_pointer_cast<LLBufferedAssetUploadInfo>(LLViewerAssetUpload::pending);uncertain->finish({12},{13},{},{});(void)step(release);assert(creates==created+1&&done==3);
+    // Copy root reserves before copy and retains copied ID across metadata Busy.
+    unsigned copies=0;LLPointer<LLMaterialEditorCopiedCallback> copied=new LLMaterialEditorCopiedCallback(LLSD(),"rename");
+    const std::function<LLAdmission(const LLPointer<LLInventoryCallback>&)> copy=[&](const LLPointer<LLInventoryCallback>&cb){++copies;cb->fire({14});return LLAdmission::admitted();};
+    LLUploadQueue::code=LLAdmission::Code::Busy;assert(!LLMaterialEditorCopiedCallback::submit(copied,copy,128).accepted()&&copies==0);
+    LLUploadQueue::code=LLAdmission::Code::Accepted;assert(LLMaterialEditorCopiedCallback::submit(copied,copy,128).accepted());
+    auto copyStep=LLUploadQueue::jobs.back().mAfter;metadataCode=LLAdmission::Code::Busy;(void)copyStep(release);(void)copyStep(release);assert(copies==1&&LLMaterialEditor::uiFinished==0);
+    metadataCode=LLAdmission::Code::Accepted;assert(copyStep(release).accepted()&&copies==1&&LLMaterialEditor::uiFinished==1);
+    std::cout<<"actual material source/create/copy/metadata/upload lifetime cases passed\n";
+}

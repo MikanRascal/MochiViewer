@@ -1,0 +1,323 @@
+// Exact generic source and region methods plus exact existing completion lane.
+// LLSD, native adapter/service, app pump and structured launch are explicit
+// boundaries. No sockets, viewer, real OOM or production write runs here.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+static bool denyHeap=false;
+static long failAfter=-1;
+static size_t allocations=0;
+void* operator new(size_t bytes) {
+    if(denyHeap || failAfter==0)throw std::bad_alloc();
+    if(failAfter>0)--failAfter;
+    if(void* ptr=std::malloc(bytes?bytes:1)){++allocations;return ptr;}
+    throw std::bad_alloc();
+}
+void operator delete(void* ptr)noexcept {std::free(ptr);}
+void operator delete(void* ptr,size_t)noexcept {std::free(ptr);}
+using U32=uint32_t;
+#define llassert(value) assert(value)
+struct LLUUID {static const LLUUID null;};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+class LLSD;
+struct LLSDNode;
+class LLSD {
+    std::shared_ptr<LLSDNode> value;
+    void write();
+public:
+    LLSD()=default;
+    LLSD(int);
+    LLSD(bool);
+    LLSD(const char*);
+    static LLSD emptyMap();
+    static LLSD payload(size_t bytes,const std::shared_ptr<void>& graph={});
+    LLSD& operator[](const std::string& key);
+    const LLSD& operator[](const std::string& key)const;
+    const std::string& asStringRef()const;
+    int asInteger()const;
+    bool asBoolean()const;
+    bool retainedBytes(size_t bound,size_t& charge)const;
+};
+struct LLSDNode {std::map<std::string,LLSD> fields;std::string text;int number=0;size_t charge=64;std::shared_ptr<void> graph;};
+void LLSD::write(){if(!value)value=std::make_shared<LLSDNode>();else if(!value.unique())value=std::make_shared<LLSDNode>(*value);}
+LLSD::LLSD(int number){write();value->number=number;}
+LLSD::LLSD(bool flag):LLSD(int(flag)){}
+LLSD::LLSD(const char* text){write();value->text=text;}
+LLSD LLSD::emptyMap(){LLSD out;out.write();return out;}
+LLSD LLSD::payload(size_t bytes,const std::shared_ptr<void>& graph){LLSD out=emptyMap();out.value->charge=bytes;out.value->graph=graph;return out;}
+LLSD& LLSD::operator[](const std::string& key){write();return value->fields[key];}
+const LLSD& LLSD::operator[](const std::string& key)const{static const LLSD absent;if(!value)return absent;auto found=value->fields.find(key);return found==value->fields.end()?absent:found->second;}
+const std::string& LLSD::asStringRef()const{static const std::string empty;return value?value->text:empty;}
+int LLSD::asInteger()const{return value?value->number:0;}
+bool LLSD::asBoolean()const{return asInteger()!=0;}
+bool LLSD::retainedBytes(size_t bound,size_t& charge)const{charge=value?value->charge:0;return charge<=bound;}
+struct Log {template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_INFOS(...) Log{}
+#define LL_ENDL '\n'
+static bool isMain=true;
+static bool on_main_thread(){return isMain;}
+struct LLTransportMainWake{void signal()noexcept{}};
+struct MessageSystem {
+    bool initializeTransportMainWakeOnMain(){return false;}
+    std::shared_ptr<LLTransportMainWake> transportMainWakeOnMain(){return {};}
+};
+static MessageSystem* gMessageSystem=nullptr;
+struct ListenerState {std::function<bool(const LLSD&)> callback;bool active=true;};
+struct LLTempBoundListener {
+    std::shared_ptr<ListenerState> value;
+    void disconnect(){if(value)value->active=false;value.reset();}
+};
+struct LLEventPump {static constexpr const char* ANONYMOUS="";};
+struct AppPump {
+    std::array<std::weak_ptr<ListenerState>,128> slots;
+    template<class F>LLTempBoundListener listen(const char*,F&& functor){
+        auto state=std::make_shared<ListenerState>();state->callback=std::forward<F>(functor);
+        for(auto& slot:slots)if(slot.expired()){slot=state;return {state};}
+        throw std::bad_alloc();
+    }
+    void emit(const LLSD& state){for(auto& slot:slots)if(auto live=slot.lock();live&&live->active)live->callback(state);}
+};
+struct LLEventPumps {AppPump pump;static LLEventPumps& instance(){static LLEventPumps out;return out;}AppPump& obtain(const char*){return pump;}};
+namespace LLCore {
+@ERRORS@
+@STATUS@
+struct HttpHandler {using wptr_t=std::weak_ptr<HttpHandler>;virtual ~HttpHandler()=default;};
+struct HttpOptions {using ptr_t=std::shared_ptr<HttpOptions>;void setWantHeaders(bool){}};
+struct HttpRequest {
+    using policy_t=unsigned;using ptr_t=std::shared_ptr<HttpRequest>;
+    static constexpr policy_t DEFAULT_POLICY_ID=0;
+    std::shared_ptr<HttpHandler> nativeRoot;
+    inline static bool holdNative=false,failUpdate=false;
+    inline static unsigned updates=0;
+    void update(long){++updates;if(failUpdate)throw std::bad_alloc();if(!holdNative)nativeRoot.reset();}
+};
+struct HttpService {
+    enum {RUNNING,STOPPED};
+    inline static bool available=true;
+    static HttpService* instanceOf(){static HttpService out;return available?&out:nullptr;}
+    static int getState(){return RUNNING;}
+};
+}
+constexpr int LLCORE_HTTP_HANDLE_INVALID=0;
+struct LLCoros {
+    enum class LaunchStatus{Started,NotStartedAllocation,Unavailable};
+    struct LaunchResult{LaunchStatus status;std::string name;};
+    inline static bool deleted=false;
+    inline static LaunchStatus refusal=LaunchStatus::Started;
+    inline static unsigned entries=0;
+    static bool wasDeleted(){return deleted;}
+    static bool instanceExists(){return true;}
+    static LLCoros& instance(){static LLCoros out;return out;}
+    template<class F>LaunchResult tryLaunch(const char*,F&& functor)noexcept {
+        if(refusal!=LaunchStatus::Started)return {refusal,{}};
+        try {std::function<void()> owned(std::forward<F>(functor));++entries;owned();return {LaunchStatus::Started,{}};}
+        catch(const std::bad_alloc&){return {LaunchStatus::NotStartedAllocation,{}};}
+    }
+};
+namespace LLCoreHttpUtil {
+@LANE@
+static std::shared_ptr<HttpCompletionLane> sCompletionLane;
+class HttpCoroHandler:public LLCore::HttpHandler {
+public:
+    static void writeStatusCodes(LLCore::HttpStatus status,const std::string&,LLSD& result);
+};
+class HttpCoroutineAdapter {
+public:
+    using completionCallback_t=std::function<void(const LLSD&)>;
+    @API@
+    @GENERIC_PRIVATE@
+    inline static const std::string HTTP_RESULTS="http_result",HTTP_RESULTS_TYPE="type",HTTP_RESULTS_STATUS="status",
+        HTTP_RESULTS_SUCCESS="success",HTTP_RESULTS_NOT_SUBMITTED="not_submitted",HTTP_RESULTS_MAY_HAVE_BEEN_SENT="may_sent",HTTP_RESULTS_MESSAGE="message";
+    using ptr_t=std::shared_ptr<HttpCoroutineAdapter>;
+    LLCore::HttpHandler::wptr_t mWeakHandler;
+    LLCore::HttpRequest::policy_t policy;
+    inline static unsigned sends=0,lastMethod=99,lastPolicy=99;
+    inline static bool throwBefore=false,throwAfter=false;
+    inline static unsigned responseType=200;
+    HttpCoroutineAdapter(const std::string&,LLCore::HttpRequest::policy_t id):policy(id){}
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& codes){auto status=LLCore::HttpStatus::fromCodeNoAlloc(codes[HTTP_RESULTS_TYPE].asInteger(),codes[HTTP_RESULTS_STATUS].asInteger());if(codes[HTTP_RESULTS_MAY_HAVE_BEEN_SENT].asBoolean())status.markMayHaveBeenSent();return status;}
+    LLSD execute(unsigned method,const LLCore::HttpRequest::ptr_t& request){
+        if(throwBefore)throw std::bad_alloc();
+        auto native=std::make_shared<HttpCoroHandler>();request->nativeRoot=native;mWeakHandler=native;
+        ++sends;lastMethod=method;lastPolicy=policy;
+        if(throwAfter)throw std::bad_alloc();
+        LLSD result;HttpCoroHandler::writeStatusCodes(LLCore::HttpStatus::fromCodeNoAlloc(responseType,responseType==200?LLCore::HE_SUCCESS:LLCore::HE_REPLY_ERROR),"",result[HTTP_RESULTS]);
+        request->nativeRoot.reset();return result;
+    }
+    LLSD getAndSuspend(const LLCore::HttpRequest::ptr_t& request,const std::string&,const LLCore::HttpOptions::ptr_t&){return execute(0,request);}
+    LLSD postAndSuspend(const LLCore::HttpRequest::ptr_t& request,const std::string&,const LLSD&,const LLCore::HttpOptions::ptr_t&){return execute(1,request);}
+    LLSD deleteAndSuspend(const LLCore::HttpRequest::ptr_t& request,const std::string&,const LLCore::HttpOptions::ptr_t&){return execute(2,request);}
+};
+void HttpCoroHandler::writeStatusCodes(LLCore::HttpStatus status,const std::string&,LLSD& result){
+    using A=HttpCoroutineAdapter;result[A::HTTP_RESULTS_TYPE]=int(status.getType());result[A::HTTP_RESULTS_STATUS]=int(status.getStatus());
+    result[A::HTTP_RESULTS_SUCCESS]=bool(status);result[A::HTTP_RESULTS_NOT_SUBMITTED]=false;result[A::HTTP_RESULTS_MAY_HAVE_BEEN_SENT]=status.mayHaveBeenSent();
+}
+@GENERIC_SOURCE@
+}
+struct Agent{unsigned getAgentPolicy(){return 17;}}gAgent;
+struct LLViewerRegion{
+    using httpCallback_t=LLCoreHttpUtil::HttpCoroutineAdapter::completionCallback_t;
+    bool failLookup=false;std::string url="opaque";
+    std::string getCapability(const std::string&){if(failLookup)throw std::bad_alloc();return url;}
+    @REGION_API@
+};
+@REGION_METHODS@
+using A=LLCoreHttpUtil::HttpCoroutineAdapter;
+static void service(){
+    if(LLCoreHttpUtil::sCompletionLane)LLCoreHttpUtil::sCompletionLane->service(2000);
+}
+static void drain(){for(unsigned i=0;i<6;++i){service();if(A::GenericCallback::registry().bytes==0)break;std::this_thread::sleep_for(std::chrono::milliseconds(21));}}
+static void clean(){drain();auto& state=A::GenericCallback::registry();assert(state.bytes==0);for(const auto& slot:state.slots)assert(!slot.reserved&&!slot.owner);}
+struct CopyProbe {
+    static inline bool refuseCopy=false;static inline unsigned copied=0;
+    CopyProbe()=default;
+    CopyProbe(const CopyProbe&){++copied;if(refuseCopy)throw std::bad_alloc();}
+    void operator()(const LLSD&)const{}
+};
+int main(){
+    using Code=LLAdmission::Code;
+    const std::string target="opaque";LLSD body=LLSD::payload(256);
+    unsigned good=0,bad=0;A::completionCallback_t success=[&](const LLSD&){++good;};
+    A::completionCallback_t failure=[&](const LLSD&){++bad;};
+    for(unsigned method=0;method<3;++method){
+        const auto before=A::sends;
+        auto result=method==0?A::tryCallbackHttpGet(target,37,success,failure):method==1?A::tryCallbackHttpPost(target,37,body,success,failure):A::tryCallbackHttpDel(target,37,success,failure);
+        assert(result.accepted()&&A::sends==before+1&&A::lastMethod==method&&A::lastPolicy==37);
+        assert(good==method&&bad==0);service();assert(good==method+1);clean();
+    }
+    A::completionCallback_t copyProbe=CopyProbe{};CopyProbe::refuseCopy=true;const auto copies=CopyProbe::copied;
+    const auto before=A::sends;
+    assert(A::tryCallbackHttpPost(target,7,LLSD::payload(A::GenericCallback::BYTE_LIMIT+1),copyProbe,failure).code()==Code::TooLarge);
+    assert(A::tryCallbackHttpGet(target,7,copyProbe,failure,A::GenericCallback::BYTE_LIMIT).code()==Code::TooLarge);
+    std::string retained="opaque";retained.reserve(A::GenericCallback::BYTE_LIMIT);
+    assert(A::tryCallbackHttpGet(retained,7,copyProbe,failure).code()==Code::TooLarge);
+    assert(CopyProbe::copied==copies&&A::sends==before);CopyProbe::refuseCopy=false;
+    for(auto refusal:{LLCoros::LaunchStatus::NotStartedAllocation,LLCoros::LaunchStatus::Unavailable}){
+        LLCoros::refusal=refusal;auto admission=A::tryCallbackHttpPost(target,7,body,success,failure);
+        assert(!admission.accepted()&&A::sends==before);clean();
+    }LLCoros::refusal=LLCoros::LaunchStatus::Started;
+    // Queued callback lifetimes retain count/bytes until user callback returns.
+    const auto startGood=good;
+    for(unsigned i=0;i<A::GenericCallback::COUNT_LIMIT;++i)assert(A::tryCallbackHttpGet(target,i,success,failure).accepted());
+    CopyProbe::refuseCopy=true;const auto countCopies=CopyProbe::copied;
+    assert(A::tryCallbackHttpGet(target,99,copyProbe,failure).code()==Code::Busy);
+    assert(CopyProbe::copied==countCopies);CopyProbe::refuseCopy=false;
+    clean();assert(good==startGood+A::GenericCallback::COUNT_LIMIT);
+    // Existing lane capacity is an independent typed Busy refusal, with the
+    // complete source reservation rolled back and no coroutine/network entry.
+    {
+        struct Work:LLCoreHttpUtil::HttpCompletionWork{void service()override{}};
+        std::vector<std::shared_ptr<Work>> occupied;
+        for(unsigned i=0;i<LLCoreHttpUtil::HttpCompletionLane::CAPACITY;++i){
+            auto work=std::make_shared<Work>();assert(LLCoreHttpUtil::sCompletionLane->admit(work));occupied.push_back(work);
+        }
+        const auto entries=LLCoros::entries;
+        assert(A::tryCallbackHttpPost(target,3,body,success,failure).code()==Code::Busy);
+        assert(LLCoros::entries==entries);
+        for(auto& work:occupied)work->retire();
+        occupied.clear();clean();
+    }
+    // The source remains reserved while user code is actually on the stack.
+    {
+        unsigned checked=0;
+        A::completionCallback_t lastSlot=[&](const LLSD&){
+            assert(A::tryCallbackHttpGet(target,0,success,failure).code()==Code::Busy);++checked;
+        };
+        assert(A::tryCallbackHttpGet(target,0,lastSlot,failure).accepted());
+        for(unsigned i=1;i<A::GenericCallback::COUNT_LIMIT;++i)assert(A::tryCallbackHttpGet(target,0,success,failure).accepted());
+        clean();assert(checked==1);
+    }
+    // Large owned callback graph is charged by declaration, not function size.
+    {
+        auto graph=std::make_shared<std::vector<char>>(1<<20);std::weak_ptr<void> observed=graph;
+        A::completionCallback_t owned=[graph,&good](const LLSD&){assert(graph->size()==1<<20);++good;};
+        for(unsigned i=0;i<7;++i)assert(A::tryCallbackHttpGet(target,9,owned,failure,1<<20).accepted());
+        assert(A::tryCallbackHttpGet(target,9,owned,failure,1<<20).code()==Code::Busy);
+        graph.reset();owned={};assert(!observed.expired());clean();assert(observed.expired());
+    }
+    // Every allocation prefix: unstarted refusal or started one-shot outcome,
+    // never the false NotSubmitted/retry permission after actual body entry.
+    unsigned allocationFaults=0;
+    for(long site=0;site<90;++site){
+        const auto oldEntries=LLCoros::entries,oldGood=good,oldBad=bad,oldSends=A::sends;
+        failAfter=site;auto admission=A::tryCallbackHttpPost(target,23,body,success,failure);failAfter=-1;
+        if(!admission.accepted()){
+            ++allocationFaults;assert(admission.code()==Code::AllocationDeferred);assert(LLCoros::entries==oldEntries&&A::sends==oldSends);
+        }else assert(LLCoros::entries==oldEntries+1);
+        clean();assert(good+bad==oldGood+oldBad+unsigned(admission.accepted()));
+    }assert(allocationFaults>5);
+    // Source unwind AFTER a write crossed the send boundary retains input,
+    // callbacks and count until that exact native handler reaches terminal update.
+    {
+        unsigned uncertain=0;
+        auto graph=std::make_shared<int>(7);std::weak_ptr<void> observed=graph;
+        auto payload=LLSD::payload(1024,graph);
+        A::completionCallback_t failed=[&,graph](const LLSD& codes){
+            assert(!codes[A::HTTP_RESULTS_NOT_SUBMITTED].asBoolean());
+            assert(codes[A::HTTP_RESULTS_MAY_HAVE_BEEN_SENT].asBoolean());++uncertain;throw std::bad_alloc();};
+        A::throwAfter=true;LLCore::HttpRequest::holdNative=true;
+        const auto writes=A::sends;assert(A::tryCallbackHttpPost(target,41,payload,{},failed,1024).accepted());
+        graph.reset();payload=LLSD();failed={};assert(!observed.expired());drain();assert(!observed.expired()&&!uncertain&&A::sends==writes+1);
+        LLCore::HttpRequest::failUpdate=true;drain();assert(!observed.expired()&&!uncertain);
+        LLCore::HttpRequest::failUpdate=false;LLCore::HttpRequest::holdNative=false;clean();
+        assert(observed.expired()&&uncertain==1&&A::sends==writes+1);A::throwAfter=false;
+    }
+    // Body-entry proof cannot become local nonadmission merely because the
+    // source fails before it can issue a native HTTP request.
+    {
+        unsigned enteredFailure=0;const auto writes=A::sends;
+        A::completionCallback_t cb=[&](const LLSD& codes){assert(!codes[A::HTTP_RESULTS_NOT_SUBMITTED].asBoolean());++enteredFailure;};
+        A::throwBefore=true;assert(A::tryCallbackHttpPost(target,2,body,{},cb).accepted());clean();
+        assert(A::sends==writes&&enteredFailure==1);A::throwBefore=false;
+    }
+    // Callback entry is committed BEFORE a throwing user handler; no fallback
+    // failure callback, coroutine exception queue or destructor reentry.
+    {
+        unsigned entered=0,wrong=0;
+        A::completionCallback_t throwing=[&](const LLSD&){++entered;throw std::bad_alloc();};
+        A::completionCallback_t wrongCallback=[&](const LLSD&){++wrong;};
+        assert(A::tryCallbackHttpGet(target,4,throwing,wrongCallback).accepted());clean();assert(entered==1&&wrong==0);
+    }
+    // Heap-disabled legacy local refusal still invokes failure once, with the
+    // documented undefined local status fallback if no map can be prepared.
+    {
+        unsigned local=0;A::completionCallback_t cb=[&](const LLSD&){++local;throw std::bad_alloc();};
+        denyHeap=true;A::callbackHttpPost(target,0,body,{},cb);denyHeap=false;assert(local==1);clean();
+    }
+    // The actual three facade bodies report the launch outcome, preserve agent
+    // policy and do not return true merely because a URL was present.
+    {
+        LLViewerRegion region;
+        LLCoros::refusal=LLCoros::LaunchStatus::NotStartedAllocation;const auto previous=bad;
+        assert(!region.requestPostCapability("opaque",body,success,failure));
+        assert(!region.requestGetCapability("opaque",success,failure));
+        assert(!region.requestDelCapability("opaque",success,failure));assert(bad==previous+3);
+        LLCoros::refusal=LLCoros::LaunchStatus::Started;
+        assert(region.requestPostCapability("opaque",body,success,failure)&&A::lastPolicy==17);clean();
+        region.failLookup=true;const auto failed=bad;assert(!region.requestGetCapability("opaque",success,failure));assert(bad==failed+1);
+    }
+    isMain=false;assert(A::tryCallbackHttpGet(target,3,success,failure).code()==Code::Closed);isMain=true;
+    LLCore::HttpService::available=false;assert(A::tryCallbackHttpGet(target,3,success,failure).code()==Code::Unavailable);LLCore::HttpService::available=true;
+    // Explicit app shutdown can retire an unknown native outcome, never resend.
+    A::throwAfter=true;LLCore::HttpRequest::holdNative=true;
+    assert(A::tryCallbackHttpDel(target,27,success,failure).accepted());
+    LLSD stopping;stopping["status"]="stopping";LLEventPumps::instance().pump.emit(stopping);clean();
+    assert(A::tryCallbackHttpGet(target,3,success,failure).code()==Code::Closed);
+    std::cout<<"PASS actual generic admission/facades: count+retained bytes before copy/launch, prefix OOM, Started exact-once, native outcome drain, callback/shutdown ownership; adapter/launch/LLSD boundaries explicit\n";
+}

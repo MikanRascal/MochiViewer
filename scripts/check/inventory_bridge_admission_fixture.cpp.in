@@ -1,0 +1,621 @@
+// Production source/dispatch/commit/UI bodies are inserted verbatim. LLSD,
+// refcount pointers, inventory, notifications, timers and write admission are
+// inert boundaries; no viewer, transport or network write is linked.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <limits>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using U64 = std::uint64_t;
+using S32 = int;
+using F64 = double;
+static long failAt = -1;
+static long allocation = 0;
+[[gnu::noinline]] void* operator new(std::size_t size)
+{
+    if (failAt >= 0 && allocation++ == failAt) throw std::bad_alloc();
+    if (void* memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* memory) noexcept { std::free(memory); }
+[[gnu::noinline]] void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+struct LLUUID
+{
+    std::uint64_t value = 0, padding = 0;
+    LLUUID() = default;
+    LLUUID(unsigned id) : value(id) {}
+    static const LLUUID null;
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+    bool operator!=(const LLUUID& other) const { return !(*this == other); }
+    void setNull() { value = 0; padding = 0; }
+    bool isNull() const { return value == 0; }
+    bool notNull() const { return value != 0; }
+};
+const LLUUID LLUUID::null;
+namespace std { template<> struct hash<LLUUID> { size_t operator()(const LLUUID& id) const noexcept { return hash<std::uint64_t>{}(id.value); } }; }
+@ADMISSION@
+struct LLSD
+{
+    enum Type { TypeUndefined, TypeString, TypeBinary, TypeMap, TypeArray, TypeURI, TypeInteger };
+    Type kind = TypeUndefined;
+    std::string text;
+    std::vector<unsigned char> binary;
+    std::map<std::string, LLSD> fields;
+    std::vector<LLSD> entries;
+    LLUUID uuid;
+    LLSD() = default;
+    LLSD(const char* value) : kind(TypeString), text(value) {}
+    LLSD(const std::string& value) : kind(TypeString), text(value) {}
+    LLSD(const LLUUID& value) : uuid(value) {}
+    LLSD(int value) : kind(TypeInteger), text(std::to_string(value)) {}
+    LLSD& operator[](const std::string& key) { kind = TypeMap; return fields[key]; }
+    const LLSD& operator[](const std::string& key) const
+    { static const LLSD empty; auto found = fields.find(key); return found == fields.end() ? empty : found->second; }
+    void append(const LLSD& value) { entries.push_back(value); }
+    Type type() const { return kind; }
+    const std::string& asStringRef() const { return text; }
+    std::string asString() const { return text; }
+    LLUUID asUUID() const { return uuid; }
+    const auto& asBinary() const { return binary; }
+    auto beginMap() const { return fields.begin(); }
+    auto endMap() const { return fields.end(); }
+    auto beginArray() const { return entries.begin(); }
+    auto endArray() const { return entries.end(); }
+    // Inert LLSD boundary protocol only. This measures this fixture's values,
+    // not native LLSD storage/layout; the native query has its separate real
+    // library fixture. Production llAdmissionPayloadBytes remains verbatim.
+    bool retainedBytes(size_t limit, size_t& charge) const noexcept
+    {
+        size_t bytes = 0, nodes = 0;
+        if (!fixtureCharge(*this, limit, bytes, nodes, 0)) return false;
+        charge = bytes;
+        return true;
+    }
+private:
+    static bool fixtureCharge(const LLSD& value, size_t limit, size_t& bytes,
+                              size_t& nodes, unsigned depth) noexcept
+    {
+        if (depth >= 64 || ++nodes > 65536 || value.kind == TypeURI) return false;
+        const auto add = [&](size_t amount)
+        {
+            if (amount > limit - bytes) return false;
+            bytes += amount;
+            return true;
+        };
+        if (!add(128)) return false;
+        if (value.kind == TypeString)
+        {
+            if (value.text.capacity() > (limit - bytes) / 2 || !add(value.text.capacity() * 2)) return false;
+        }
+        else if (value.kind == TypeBinary)
+        {
+            if (!add(value.binary.capacity())) return false;
+        }
+        else if (value.kind == TypeArray)
+        {
+            if (value.entries.capacity() > (limit - bytes) / sizeof(LLSD)
+                || !add(value.entries.capacity() * sizeof(LLSD))) return false;
+            for (const auto& child : value.entries)
+                if (!fixtureCharge(child, limit, bytes, nodes, depth + 1)) return false;
+        }
+        else if (value.kind == TypeMap)
+        {
+            for (const auto& child : value.fields)
+            {
+                if (child.first.capacity() > (limit - bytes) / 2 || !add(child.first.capacity() * 2)
+                    || !fixtureCharge(child.second, limit, bytes, nodes, depth + 1)) return false;
+            }
+        }
+        return true;
+    }
+};
+@BYTE_CHARGE@
+template<class T> struct Ref
+{
+    template<class U> friend struct Ref;
+    std::shared_ptr<T> value;
+    Ref() = default;
+    Ref(T* pointer) { if (pointer) value.reset(pointer); }
+    template<class U> Ref(U* pointer) { if (pointer) value.reset(pointer); }
+    template<class U> Ref(const Ref<U>& other) : value(other.value) {}
+    T* get() const { return value.get(); }
+    T* operator->() const { return get(); }
+    operator T*() const { return get(); }
+    explicit operator bool() const { return bool(value); }
+};
+template<class T> using LLPointer = Ref<T>;
+template<class T> using LLConstPointer = Ref<const T>;
+template<class T> struct LLHandle { T* value = nullptr; T* get() const { return value; } };
+struct LLInventoryCallback
+{
+    unsigned calls = 0;
+    virtual ~LLInventoryCallback() = default;
+    virtual void fire(const LLUUID&) { ++calls; }
+};
+namespace LLAssetType { enum EType { AT_CATEGORY, AT_OBJECT }; }
+namespace LLInventoryType { enum EType { IT_WEARABLE, IT_GESTURE, IT_ATTACHMENT, IT_OBJECT, IT_SNAPSHOT, IT_TEXTURE }; }
+namespace LLFolderType { enum EType { FT_OUTFIT, FT_CURRENT_OUTFIT, FT_MARKETPLACE_LISTINGS, FT_MY_OUTFITS, FT_NONE }; }
+using inventory_func_type = std::function<void(const LLUUID&)>;
+std::vector<inventory_func_type> createCallbacks;
+struct LLInventoryObject
+{
+    using const_object_list_t = std::list<LLConstPointer<LLInventoryObject>>;
+    LLUUID id;
+    LLUUID parent{900};
+    LLUUID getParentUUID() const { return parent; }
+    virtual LLAssetType::EType getType() const { return LLAssetType::AT_OBJECT; }
+    std::string name = "original";
+    virtual ~LLInventoryObject() = default;
+    LLUUID getUUID() const { return id; }
+    const std::string& getName() const { return name; }
+    LLUUID getThumbnailUUID() const { return {}; }
+};
+struct LLViewerInventoryItem : LLInventoryObject
+{
+    bool link = false;
+    bool copyable = true;
+    bool finished = false;
+    bool isFinished() const { return finished; }
+    LLUUID linked;
+    LLViewerInventoryItem() = default;
+    explicit LLViewerInventoryItem(const LLViewerInventoryItem* other) { id = other->id; name = other->name; link = other->link; copyable = other->copyable; linked = other->linked; }
+    LLSD asLLSD() const { LLSD value; value["name"] = name; return value; }
+    void rename(const std::string& value) { name = value; }
+    LLAdmission updateServer(bool);
+    LLInventoryType::EType getInventoryType() const { return LLInventoryType::IT_WEARABLE; }
+    bool getIsLinkType() const { return link; }
+    struct Permissions { bool copyable; LLUUID getOwner() const { return 123; } bool allowOperationBy(int, const LLUUID&, const LLUUID&) const { return copyable; } };
+    Permissions getPermissions() const { return {copyable}; }
+    std::string getActualDescription() const { return "original-description"; }
+    LLUUID getLinkedUUID() const { return linked.isNull() ? id : linked; }
+};
+struct LLViewerInventoryCategory : LLInventoryObject
+{
+    LLAssetType::EType getType() const override { return LLAssetType::AT_CATEGORY; }
+    static constexpr int VERSION_UNKNOWN = -1;
+    int version = 1;
+    LLViewerInventoryCategory() = default;
+    explicit LLViewerInventoryCategory(const LLViewerInventoryCategory* other) { id = other->id; name = other->name; }
+    LLSD asLLSD() const { LLSD value; value["name"] = name; return value; }
+    LLFolderType::EType getPreferredType() const { return LLFolderType::FT_OUTFIT; }
+    inline static std::function<void()> duringFetch;
+    void fetch() { if (duringFetch) duringFetch(); }
+    int getViewerDescendentCount() const { return 1000; }
+    int getDescendentCount() const { return 1000; }
+    int getVersion() const { return version; }
+};
+using LLInventoryItem = LLViewerInventoryItem;
+using LLInventoryCategory = LLViewerInventoryCategory;
+struct LLFolderViewItem {};
+unsigned selectionChanges = 0;
+struct LLFolderView
+{
+    bool isSingleFolderMode() const { return true; }
+    void clearSelection() { ++selectionChanges; }
+    void requestArrange() {}
+    void update() {}
+    void changeSelection(LLFolderViewItem*, bool) { ++selectionChanges; }
+    void scrollToShowSelection() {}
+};
+struct LLInventoryPanel
+{
+    LLFolderView root;
+    LLFolderViewItem item;
+    LLFolderView* getRootFolder() { return &root; }
+    LLUUID getRootFolderID() const { return 900; }
+    void clearSelection() { ++selectionChanges; }
+    LLFolderViewItem* getItemByID(const LLUUID&) { return &item; }
+};
+struct LLScrollOnRenameObserver { LLScrollOnRenameObserver(const LLUUID&, LLFolderView*) {} };
+struct LLInventoryModel
+{
+    using cat_array_t = std::vector<LLPointer<LLViewerInventoryCategory>>;
+    using item_array_t = std::vector<LLPointer<LLViewerInventoryItem>>;
+    std::map<unsigned, LLPointer<LLViewerInventoryItem>> items;
+    std::map<unsigned, LLPointer<LLViewerInventoryCategory>> categories;
+    item_array_t children;
+    item_array_t cofLinks;
+    cat_array_t childCategories;
+    std::map<unsigned, item_array_t> treeItems;
+    std::map<unsigned, cat_array_t> treeFolders;
+    unsigned updates = 0, notifications = 0, observers = 0;
+    bool commitOOM = false;
+    LLViewerInventoryItem* getItem(const LLUUID& id) const
+    { auto found = items.find(id.value); return found == items.end() ? nullptr : found->second.get(); }
+    LLPointer<LLInventoryObject> getObject(const LLUUID& id) const
+    {
+        auto item = items.find(id.value); if (item != items.end()) return item->second;
+        auto folder = categories.find(id.value); if (folder != categories.end()) return folder->second;
+        return {};
+    }
+    void updateItem(const LLPointer<LLViewerInventoryItem>& item)
+    { if (commitOOM) throw std::bad_alloc(); ++updates; items[item->id.value] = item; }
+    void notifyObservers() { ++notifications; }
+    void addObserver(LLScrollOnRenameObserver* observer) { ++observers; delete observer; }
+    LLViewerInventoryCategory* getCategory(const LLUUID& id) const
+    { auto found = categories.find(id.value); return found == categories.end() ? nullptr : found->second.get(); }
+    void getDirectDescendentsOf(const LLUUID& id, cat_array_t*& cats, item_array_t*& selected)
+    {
+        cats = treeFolders.count(id.value) ? &treeFolders.at(id.value) : &childCategories;
+        selected = treeItems.count(id.value) ? &treeItems.at(id.value) : &children;
+    }
+    void changeCategoryParent(LLViewerInventoryCategory*, const LLUUID&, bool) {}
+    void changeItemParent(LLViewerInventoryItem*, const LLUUID&, bool) {}
+    void updateCategory(LLViewerInventoryCategory*) { ++updates; }
+    LLAdmission createNewCategory(const LLUUID&, LLFolderType::EType, const std::string&,
+                                  const inventory_func_type&, const LLUUID& = LLUUID::null);
+    LLUUID findCategoryUUIDForType(LLFolderType::EType type) const { return unsigned(900 + type); }
+    bool isObjectDescendentOf(const LLUUID& id, const LLUUID& parent) const { return id == parent; }
+} gInventory;
+struct LLViewerObject {};
+bool isAgentAvatarValid() { return false; }
+struct Avatar { LLPointer<LLInventoryCallback> mEndCustomizeCallback; LLViewerObject* getWornAttachment(const LLUUID&) { return nullptr; } } avatar;
+Avatar* gAgentAvatarp = &avatar;
+constexpr int SELECT_ALL_TES = 0;
+struct LLSelectMgr
+{
+    static LLSelectMgr* getInstance() { static LLSelectMgr value; return &value; }
+    void deselectAll() {}
+    void addAsIndividual(LLViewerObject*, int, bool) {}
+    void selectionSetObjectName(const std::string&) {}
+};
+struct LLPreview { inline static unsigned dirties = 0; static void dirty(const LLUUID&) { ++dirties; } };
+struct LLTimer
+{
+    inline static double now = 0;
+    double expiry = 0;
+    static double getTotalSeconds() { return now; }
+    void reset() { expiry = now; }
+    void setTimerExpirySec(float seconds) { expiry = now + seconds; }
+    bool hasExpired() const { return now >= expiry; }
+    float getRemainingTimeF32() const { return float(expiry - now); }
+};
+bool gDisconnected = false;
+struct LLApp { inline static bool exiting = false; static bool isExiting() { return exiting; } };
+struct LLClipboard
+{
+    int generation = 0;
+    bool cut = true;
+    std::vector<LLUUID> ids;
+    static LLClipboard& instance() { static LLClipboard value; return value; }
+    bool hasContents() const { return !ids.empty(); }
+    bool isCutMode() const { return cut; }
+    int getGeneration() const { return generation; }
+    void setCutMode(bool value) { cut = value; ++generation; }
+    void pasteFromClipboard(std::vector<LLUUID>& result) const { result = ids; }
+};
+struct Idle
+{
+    void (*function)(void*) = nullptr;
+    void addFunction(void (*value)(void*), void*) { function = value; }
+    void deleteFunction(void (*)(void*), void*) { function = nullptr; }
+} gIdleCallbacks;
+using Popup = std::function<bool(const LLSD&, const LLSD&)>;
+struct LLNotificationsUtil
+{
+    inline static unsigned alerts = 0;
+    inline static Popup popup;
+    static void add(const char*) { ++alerts; }
+    static void add(const char*, const LLSD&) { ++alerts; }
+    static void add(const char*, const LLSD&, const LLSD&, const Popup& callback) { ++alerts; popup = callback; }
+    static int getSelectedOption(const LLSD&, const LLSD& value) { return value.text == "resume" ? 0 : 1; }
+};
+struct Sink { template<class T> Sink& operator<<(const T&) { return *this; } };
+#define LL_WARNS(...) Sink{}
+#define LL_ENDL 0
+template<class T> T llmin(T left, T right) { return std::min(left, right); }
+using Code = LLAdmission::Code;
+std::vector<Code> replies;
+std::vector<std::vector<unsigned>> accepted, attempted;
+std::vector<LLPointer<LLInventoryCallback>> callbacks;
+size_t replyIndex = 0;
+LLAdmission admit(const std::vector<unsigned>& ids, const LLPointer<LLInventoryCallback>& callback = {})
+{
+    // All bookkeeping allocates before the boundary returns Accepted. The
+    // real source admission contract likewise cannot throw after ownership.
+    attempted.push_back(ids);
+    const auto code = replyIndex < replies.size() ? replies[replyIndex++] : Code::Accepted;
+    if (code == Code::Accepted)
+    {
+        auto preparedAccepted = accepted;
+        auto preparedCallbacks = callbacks;
+        preparedAccepted.push_back(ids);
+        preparedCallbacks.push_back(callback);
+        accepted.swap(preparedAccepted);
+        callbacks.swap(preparedCallbacks);
+        return LLAdmission::admitted();
+    }
+    return LLAdmission::refused(code);
+}
+LLAdmission remove_inventory_object(const LLUUID& id, const LLPointer<LLInventoryCallback>& callback)
+{ return admit({unsigned(id.value)}, callback); }
+LLAdmission update_inventory_item(const LLUUID& id, const LLSD&, const LLPointer<LLInventoryCallback>& callback)
+{ return admit({unsigned(id.value)}, callback); }
+LLAdmission update_inventory_category(const LLUUID& id, const LLSD&, const LLPointer<LLInventoryCallback>& callback)
+{ return admit({unsigned(id.value)}, callback); }
+LLAdmission LLViewerInventoryItem::updateServer(bool) { return admit({unsigned(id.value)}); }
+LLAdmission LLInventoryModel::createNewCategory(const LLUUID&, LLFolderType::EType, const std::string&,
+                                               const inventory_func_type& callback, const LLUUID&)
+{
+    auto prepared = createCallbacks;
+    prepared.push_back(callback);
+    const auto result = admit({500});
+    if (result.accepted()) createCallbacks.swap(prepared);
+    return result;
+}
+LLAdmission link_inventory_array(const LLUUID&, LLInventoryObject::const_object_list_t& objects,
+                                 const LLPointer<LLInventoryCallback>& callback)
+{ std::vector<unsigned> ids; for (const auto& object : objects) ids.push_back(object->getUUID().value); return admit(ids, callback); }
+LLAdmission link_inventory_object(const LLUUID& destination, LLConstPointer<LLInventoryObject> object,
+                                 const LLPointer<LLInventoryCallback>& callback)
+{ LLInventoryObject::const_object_list_t objects{object}; return link_inventory_array(destination, objects, callback); }
+struct Agent { LLUUID getID() const { return 123; } LLUUID getGroupID() const { return 456; } } gAgent;
+LLAdmission copy_inventory_item(const LLUUID&, const LLUUID&, const LLUUID& id, const LLUUID&,
+                                const std::string&, const LLPointer<LLInventoryCallback>& callback)
+{ return admit({unsigned(id.value)}, callback); }
+// Inspect bounded ownership state in this CPU fixture; no extra production API.
+LLAdmission copy_inventory_category(LLInventoryModel*, const LLViewerInventoryCategory* category,
+    const LLUUID&, const LLUUID&, bool, const LLPointer<LLInventoryCallback>& callback)
+{ return admit({unsigned(category->getUUID().value)}, callback); }
+struct LLAppearanceMgr
+{
+    static LLAppearanceMgr& instance() { static LLAppearanceMgr value; return value; }
+    inline static std::function<void()> detachCallback;
+    auto findCOFItemLinks(const LLUUID&) { return gInventory.cofLinks; }
+    LLUUID getCOF() const { return 900; }
+    void removeCOFItemLinks(const LLUUID&, const LLPointer<LLInventoryCallback>&) {}
+    void removeItemsFromAvatar(const std::vector<LLUUID>&, const std::function<void()>& callback) { detachCallback = callback; }
+    LLAdmission tryWearItemOnAvatar(const LLUUID&, bool, bool, const LLPointer<LLInventoryCallback>& = {}) { return LLAdmission::admitted(); }
+    LLAdmission tryWearItemsOnAvatar(const std::vector<LLUUID>&, bool, bool, const LLPointer<LLInventoryCallback>& = {}) { return LLAdmission::admitted(); }
+    void wearItemOnAvatar(const LLUUID&, bool, bool) {}
+};
+enum EMyOutfitsSubfolderType { MY_OUTFITS_SUBFOLDER };
+EMyOutfitsSubfolderType myoutfit_object_subfolder_type(LLInventoryModel*, const LLUUID&, const LLUUID&) { return MY_OUTFITS_SUBFOLDER; }
+struct Settings { unsigned getU32(const char*) const { return 65536; } } gSavedSettings;
+bool can_move_to_my_outfits_as_outfit(LLInventoryModel*, LLInventoryCategory*, unsigned) { return true; }
+bool can_move_to_my_outfits_as_subfolder(LLInventoryModel*, LLInventoryCategory*) { return true; }
+bool inventory_operation_admitted(const LLAdmission& status)
+{ if (!status.accepted()) LLNotificationsUtil::add("GenericAlert"); return status.accepted(); }
+bool can_move_to_outfit(LLInventoryItem*, bool);
+#define private public
+@OUTFIT_GROUP@
+@SOURCE@
+@PASTE_CALLBACK@
+@FACADES@
+#undef private
+bool can_move_to_outfit(LLInventoryItem*, bool) { return true; }
+bool get_is_category_renameable(LLInventoryModel*, const LLUUID&) { return true; }
+
+struct LLInvFVBridge
+{
+    LLUUID mUUID{1};
+    LLHandle<LLInventoryPanel> mInventoryPanel;
+    LLViewerInventoryItem* getItem() { return gInventory.getItem(mUUID); }
+    LLInventoryModel* getInventoryModel() { return &gInventory; }
+    bool isItemRenameable() { return true; }
+    LLViewerInventoryCategory* getCategory() { return gInventory.getCategory(mUUID); }
+    void buildDisplayName() {}
+    void purgeItem(LLInventoryModel*, const LLUUID&);
+};
+struct LLItemBridge : LLInvFVBridge { bool renameItem(const std::string&); };
+struct LLObjectBridge : LLInvFVBridge { bool renameItem(const std::string&); };
+struct LLFolderBridge : LLInvFVBridge
+{
+    bool renameItem(const std::string&);
+    void pasteLinkFromClipboard();
+    LLAdmission dropToOutfit(LLInventoryItem*, bool, const LLPointer<LLInventoryCallback>& = {});
+    LLAdmission dropToMyOutfits(LLInventoryCategory*, const LLPointer<LLInventoryCallback>& = {});
+    LLAdmission dropToMyOutfitsSubfolder(LLInventoryCategory*, const LLUUID&, const LLPointer<LLInventoryCallback>& = {});
+};
+@ENTRIES@
+using Source = LLInventoryBridgeWriteSource;
+void reset()
+{
+    failAt = -1;
+    LLNotificationsUtil::popup = {};
+    for (auto& slot : Source::sources()) slot.reset();
+    Source::retainedBytes() = 0;
+    LLPreview::dirties = LLNotificationsUtil::alerts = 0;
+    gDisconnected = LLApp::exiting = false;
+    selectionChanges = 0;
+    LLTimer::now = 0;
+    LLClipboard::instance() = {};
+    replies.clear(); accepted.clear(); attempted.clear(); callbacks.clear(); createCallbacks.clear(); replyIndex = 0;
+    gInventory = {};
+    for (unsigned id = 1; id <= 100; ++id)
+    { LLPointer<LLViewerInventoryItem> item = new LLViewerInventoryItem; item->id = id; gInventory.items[id] = item; }
+    LLPointer<LLViewerInventoryCategory> category = new LLViewerInventoryCategory;
+    category->id = 700; gInventory.categories[700] = category;
+    for (unsigned id = 1; id <= 65; ++id) gInventory.children.push_back(gInventory.items[id]);
+}
+void tick() { LLTimer::now += 0.2; Source::pump(nullptr); }
+Source::Draft links(unsigned count = 65)
+{
+    Source::Draft source;
+    source.kind = Source::Kind::Links;
+    source.target = 777;
+    for (unsigned id = 1; id <= count; ++id) source.ids.emplace_back(id);
+    source.callback = new LLInventoryCallback;
+    source.clipboard_generation = LLClipboard::instance().getGeneration();
+    return source;
+}
+int main()
+{
+    reset(); replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    auto source = links(); auto callback = source.callback;
+    assert(Source::submit(std::move(source)));
+    assert(accepted.size() == 1 && accepted[0].size() == 32);
+    tick(); tick(); tick();
+    auto& paused = Source::sources()[0];
+    assert(paused && paused->paused && paused->cursor == 32 && callback->calls == 0);
+    const auto token = paused->token;
+    assert(LLClipboard::instance().cut);
+    Source::respond(token, false); tick(); assert(accepted.size() == 1);
+    auto reopen = links(); assert(Source::submit(std::move(reopen)));
+    assert(accepted.size() == 3 && accepted[1].front() == 33);
+    tick(); assert(accepted.size() == 3 && accepted[2][0] == 65);
+    assert(!Source::sources()[0] && Source::retainedBytes() == 0 && !LLClipboard::instance().cut);
+    // Duplicate terminal notifications do not enter the source dispatch path.
+    for (const auto& captured : callbacks) if (captured) { captured->fire(99); captured->fire(99); }
+    tick(); assert(accepted.size() == 3);
+    Source::respond(token, true); tick(); assert(accepted.size() == 3);
+    reset(); replies.assign(100, Code::Closed);
+    for (unsigned id = 1; id <= Source::MAX_SOURCES; ++id)
+    { auto draft = links(1); draft.target = id + 100; assert(Source::submit(std::move(draft))); }
+    assert(!Source::available());
+    auto refused = links(1); refused.target = 999;
+    assert(!Source::submit(std::move(refused)) && accepted.empty());
+    LLInventoryPanel refusedPanel;
+    LLFolderBridge refusedFolder; refusedFolder.mUUID = 900; refusedFolder.mInventoryPanel.value = &refusedPanel;
+    LLClipboard::instance().ids = {LLUUID(1), LLUUID(2)};
+    refusedFolder.pasteLinkFromClipboard();
+    assert(selectionChanges == 0 && LLClipboard::instance().cut && LLClipboard::instance().ids.size() == 2);
+    reset(); auto tooLarge = links(1); tooLarge.ids.resize(Source::MAX_IDS + 1);
+    assert(!Source::submit(std::move(tooLarge)) && attempted.empty());
+    reset(); auto large = links(1); large.ids.resize(Source::MAX_IDS, LLUUID(1));
+    assert(Source::submit(std::move(large)));
+    assert(Source::sources()[0] && Source::sources()[0]->ids.size() == Source::MAX_IDS);
+    assert(Source::sources()[0]->cursor > 0 && Source::sources()[0]->cursor < Source::MAX_IDS);
+    reset(); auto tooManyBytes = links(1); tooManyBytes.payload["bytes"] = std::string(Source::MAX_BYTES, 'x');
+    assert(!Source::submit(std::move(tooManyBytes)) && attempted.empty());
+    reset(); replies = {Code::Closed};
+    auto charged = links(1); charged.payload["bytes"] = std::string(Source::MAX_BYTES / 4, 'x');
+    assert(Source::submit(std::move(charged)));
+    auto overflow = links(1); overflow.target = 778;
+    overflow.payload["bytes"] = std::string(Source::MAX_BYTES / 4, 'x');
+    assert(!Source::submit(std::move(overflow)) && Source::retainedBytes() <= Source::MAX_BYTES);
+    // Every allocation failure prefix: no loss of an accepted prefix; a held
+    // record remains bounded and resumes only its unadmitted suffix.
+    for (long point = 0; point < 80; ++point)
+    {
+        reset(); auto draft = links(1); allocation = 0; failAt = point;
+        const bool held = Source::submit(std::move(draft));
+        failAt = -1;
+        assert(Source::retainedBytes() <= Source::MAX_BYTES);
+        if (held) { for (auto& slot : Source::sources()) if (slot) Source::respond(slot->token, true); tick(); }
+        assert(accepted.size() <= 1);
+    }
+    reset(); replies = {Code::Busy}; LLObjectBridge object;
+    object.renameItem("new-name");
+    assert(gInventory.getItem(1)->getName() == "original" && gInventory.updates == 0 && LLPreview::dirties == 0);
+    tick(); assert(gInventory.getItem(1)->getName() == "new-name" && gInventory.updates == 1);
+    reset(); replies = {Code::AllocationDeferred}; LLItemBridge item;
+    item.renameItem("new-name"); assert(LLPreview::dirties == 0); tick(); assert(LLPreview::dirties == 1);
+    reset(); replies = {Code::Busy}; LLInvFVBridge bridge;
+    bridge.purgeItem(&gInventory, 1); assert(accepted.empty()); tick(); assert(accepted.size() == 1);
+    reset(); gInventory.commitOOM = true;
+    object.renameItem("new-name"); assert(accepted.size() == 1 && gInventory.updates == 0);
+    tick(); tick(); assert(accepted.size() == 1 && !Source::sources()[0]);
+    reset(); replies = {Code::Busy, Code::Accepted, Code::Accepted, Code::Busy, Code::Busy, Code::Busy};
+    auto original = LLPointer<LLInventoryCallback>(new LLInventoryCallback);
+    assert(Source::createOutfit(700, 900, original, {}));
+    assert(createCallbacks.empty()); tick();
+    assert(createCallbacks.size() == 1 && accepted.size() == 1);
+    auto create = createCallbacks[0];
+    create(800); create(999); // Duplicate cannot change the committed destination.
+    tick(); assert(accepted.size() == 2 && Source::sources()[0]->created == LLUUID(800));
+    tick(); tick(); tick(); assert(Source::sources()[0]->paused && Source::sources()[0]->cursor == 32);
+    Source::respond(Source::sources()[0]->token, true);
+    tick(); tick(); assert(accepted.size() == 4 && !Source::sources()[0]);
+    create(800); tick(); assert(accepted.size() == 4);
+    reset(); assert(Source::createOutfit(700, 900, original, {}));
+    createCallbacks[0](LLUUID::null); tick(); tick();
+    assert(accepted.size() == 1 && original->calls == 1 && !Source::sources()[0]);
+    reset(); replies = {Code::Accepted, Code::Busy, Code::Busy, Code::Busy};
+    LLInventoryPanel panel;
+    LLFolderBridge folder; folder.mUUID = 900; folder.mInventoryPanel.value = &panel;
+    for (unsigned id = 1; id <= 65; ++id) LLClipboard::instance().ids.emplace_back(id);
+    folder.pasteLinkFromClipboard();
+    assert(accepted.size() == 1 && LLClipboard::instance().cut);
+    callbacks[0]->fire(1); callbacks[0]->fire(1);
+    tick(); tick(); tick(); assert(Source::sources()[0]->paused && selectionChanges == 0);
+    folder.pasteLinkFromClipboard(); tick();
+    assert(accepted.size() == 3 && accepted[1][0] == 33 && accepted[2][0] == 65);
+    callbacks.clear(); assert(selectionChanges > 0);
+    tick(); assert(accepted.size() == 3 && !LLClipboard::instance().cut);
+    reset(); assert(folder.dropToOutfit(gInventory.getItem(1), false, original).accepted());
+    assert(accepted.size() == 1 && callbacks[0].get() == original.get());
+    reset(); assert(folder.dropToMyOutfits(gInventory.getCategory(700), original).accepted());
+    assert(createCallbacks.size() == 1 && accepted.size() == 1);
+    createCallbacks[0](800); createCallbacks[0](800); tick(); tick(); tick();
+    assert(accepted.size() == 4 && !Source::sources()[0]);
+    reset(); replies = {Code::Busy}; folder.mUUID = 700;
+    folder.renameItem("new-folder"); assert(gInventory.observers == 0);
+    tick(); assert(gInventory.observers == 1);
+    reset(); replies = {Code::Accepted, Code::Busy}; auto changedClipboard = links();
+    assert(Source::submit(std::move(changedClipboard)));
+    ++LLClipboard::instance().generation; tick(); tick();
+    assert(LLClipboard::instance().cut); // A later clipboard is never cleared.
+    reset(); LLHandle<LLInventoryPanel> callbackPanel; callbackPanel.value = &panel;
+    auto boundedCallback = std::make_unique<LLPasteIntoFolderCallback>(callbackPanel);
+    for (size_t count = 0; count < Source::MAX_IDS + 10; ++count) boundedCallback->fire(1);
+    assert(boundedCallback->mChangedIds.size() == Source::MAX_IDS);
+    boundedCallback.reset(); assert(accepted.empty());
+    reset(); replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    gInventory.items[1]->link = gInventory.items[3]->link = true;
+    const std::vector<LLUUID> mixed{LLUUID(1), LLUUID(2), LLUUID(3)};
+    assert(Source::items(Source::Kind::CopyItems, 900, mixed, original));
+    tick(); tick(); tick(); assert(accepted.size() == 1 && Source::sources()[0]->cursor == 1);
+    Source::respond(Source::sources()[0]->token, false); tick(); assert(accepted.size() == 1);
+    assert(Source::items(Source::Kind::CopyItems, 900, mixed, original)); tick();
+    assert(accepted.size() == 3 && accepted[0][0] == 1 && accepted[1][0] == 2 && accepted[2][0] == 3);
+    reset(); replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    const std::vector<LLUUID> folderMixed{LLUUID(1), LLUUID(700), LLUUID(2)};
+    assert(Source::items(Source::Kind::CopyItems, 900, folderMixed, original));
+    tick(); tick(); tick(); assert(accepted.size() == 1 && Source::sources()[0]->cursor == 1);
+    assert(Source::items(Source::Kind::CopyItems, 900, folderMixed, original)); tick();
+    assert(accepted.size() == 3 && accepted[1][0] == 700 && accepted[2][0] == 2);
+    reset(); replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    assert(Source::items(Source::Kind::RemoveObjects, LLUUID::null, mixed, original));
+    tick(); tick(); tick(); assert(accepted.size() == 1 && Source::sources()[0]->cursor == 1);
+    assert(Source::items(Source::Kind::RemoveObjects, LLUUID::null, mixed, original)); tick();
+    assert(accepted.size() == 3 && accepted[0][0] == 1 && accepted[1][0] == 2 && accepted[2][0] == 3);
+    reset(); assert(inventory_ui_remove_after_detach({1, 2}, {3}).accepted());
+    tick(); assert(accepted.empty());
+    LLAppearanceMgr::detachCallback(); LLAppearanceMgr::detachCallback(); tick();
+    assert(accepted.size() == 2 && accepted[0][0] == 1 && accepted[1][0] == 2);
+    reset();
+    std::vector<LLInventoryUIOutfitGroup> groups{{"one", {}, {{700, "renamed-one"}}}, {"two", {}, {{701, "renamed-two"}}}};
+    LLPointer<LLViewerInventoryCategory> secondCategory = new LLViewerInventoryCategory;
+    secondCategory->id = 701; gInventory.categories[701] = secondCategory;
+    replies = {Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    assert(inventory_ui_group_outfits(900, groups).accepted() && accepted.empty());
+    auto groupToken = Source::sources()[0]->token;
+    Source::respond(groupToken, false); tick(); assert(accepted.empty());
+    Source::respond(groupToken, true); tick(); assert(createCallbacks.size() == 1 && accepted.size() == 1);
+    auto firstRoot = createCallbacks[0]; firstRoot(800); firstRoot(800);
+    tick(); tick(); tick(); assert(accepted.size() == 1 && Source::sources()[0]->paused);
+    Source::respond(groupToken, true); tick(); assert(accepted.size() == 3 && createCallbacks.size() == 2);
+    firstRoot(999); assert(!Source::sources()[0]->create_completed); // old callback cannot own the second root
+    createCallbacks[1](801); tick(); assert(accepted.size() == 4 && !Source::sources()[0]);
+    assert(accepted[1][0] == 700 && accepted[3][0] == 701);
+    reset();
+    LLPointer<LLViewerInventoryCategory> outfitTwo = new LLViewerInventoryCategory;
+    outfitTwo->id = 701; gInventory.categories[701] = outfitTwo;
+    replies = {Code::Accepted, Code::Accepted, Code::Busy, Code::AllocationDeferred, Code::Busy};
+    assert(Source::outfitPaste(777, {1, 700, 701}, original, 0).accepted());
+    assert(accepted.size() == 2 && createCallbacks.size() == 1);
+    auto originalRoot = createCallbacks[0]; originalRoot(800);
+    tick(); tick(); tick(); assert(accepted.size() == 2 && Source::sources()[0]->paused);
+    Source::respond(Source::sources()[0]->token, true); tick();
+    assert(accepted.size() == 6 && createCallbacks.size() == 2 && Source::sources()[0]->plan_cursor == 2);
+    originalRoot(999); assert(!Source::sources()[0]->create_completed);
+    createCallbacks[1](801); tick(); assert(accepted.size() == 9 && !Source::sources()[0]);
+    assert(accepted[0][0] == 1 && accepted[2].front() == 1 && accepted[4].front() == 65);
+    reset(); assert(Source::outfitPaste(777, {700}, original, 0).accepted());
+    assert(accepted.size() == 1); createCallbacks[0](LLUUID::null); tick(); tick();
+    Source::respond(Source::sources()[0]->token, true); tick(); assert(accepted.size() == 1);
+    reset();
+    std::cout << "actual UI source/dispatch/commit/entries passed; bounded local admission only, no traffic\n";
+}

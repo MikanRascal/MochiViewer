@@ -1,0 +1,207 @@
+// Actual ingress/setup/ownership code; transport, clocks and policy values are inert.
+#include "httpbytebudget.h"
+#include <sys/types.h>
+using S64 = std::int64_t;
+template<class T> int narrow(size_t value) { return static_cast<int>(value); }
+template<class T, class U, class V> T llclamp(T value, U low, V high)
+{ return (std::max)(T(low), (std::min)(value, T(high))); }
+struct LLMemoryGovernor { enum { SUB_HTTP }; static void noteBytes(int, S64) {} };
+struct LLStringUtil
+{
+    static void toLower(std::string&) {}
+    static void trim(std::string&) {}
+    static void trimHead(std::string&) {}
+};
+namespace LLCoreInt { template<class T> using IntrusivePtr = std::shared_ptr<T>; }
+@BUFFER_HEADER@
+@HEADERS_HEADER@
+namespace LLCore
+{
+using HttpTime = unsigned long long; // actual production U64-backed HttpTime
+struct HttpOptions
+{
+    using ptr_t = std::shared_ptr<HttpOptions>;
+    enum class Priority { Normal, Critical };
+    Priority getPriority() const { return Priority::Normal; }
+    bool getWantHeaders() const { return false; }
+    bool getUseRetryAfter() const { return false; }
+    bool getAnonymous() const { return false; }
+    int getRetries() const { return 0; }
+    int getTrace() const { return 0; }
+    HttpTime getMinBackoff() const { return 0; }
+    HttpTime getMaxBackoff() const { return 0; }
+};
+}
+// CLASSES
+namespace LLCore
+{
+class HttpService
+{
+public:
+    struct OptionDescriptor { bool mIsLong, mIsDynamic, mIsGlobal, mIsClass, mIsCallback; };
+    static const OptionDescriptor sOptionDesc[HttpRequest::PO_LAST];
+    enum class AllocationFailure { Retrying, FetchDropped, WriteNotSent, WriteUncertain, Delivery, Count };
+    static void noteAllocationFailure(AllocationFailure = AllocationFailure::Retrying) {}
+    void stopRequested() {}
+    bool cancel(HttpHandle) { return false; }
+    HttpRequestQueue& getRequestQueue() { return *HttpRequestQueue::instanceOf(); }
+    HttpStatus getPolicyOption(HttpRequest::EPolicyOption, HttpRequest::policy_t, long*)
+    { return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS); }
+    HttpStatus getPolicyOption(HttpRequest::EPolicyOption, HttpRequest::policy_t, std::string*)
+    { return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS); }
+    HttpStatus setPolicyOption(HttpRequest::EPolicyOption, HttpRequest::policy_t, long, long*)
+    { return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS); }
+    HttpStatus setPolicyOption(HttpRequest::EPolicyOption, HttpRequest::policy_t, const std::string&, std::string*)
+    { return HttpStatus::fromCodeNoAlloc(HttpStatus::LLCORE, HE_SUCCESS); }
+};
+}
+// EXTRA
+@BUFFER_SOURCE@
+@HEADERS_SOURCE@
+namespace LLCore
+{
+constexpr int HTTP_RETRY_COUNT_MIN = 0, HTTP_RETRY_COUNT_MAX = 100;
+constexpr int HTTP_TRACE_MIN = 0, HTTP_TRACE_MAX = 3;
+constexpr HttpTime HTTP_RETRY_BACKOFF_MAX = 20000000;
+// Layout/transport are reduced; every facade, setup and reservation method below
+// is extracted production code. Full body/header classes and queue/base owners
+// are actual code, not admission stubs.
+struct HttpOpRequest : HttpOperation
+{
+    using ptr_t = std::shared_ptr<HttpOpRequest>;
+    enum EMethod { HOR_GET, HOR_POST, HOR_PUT, HOR_DELETE, HOR_PATCH, HOR_COPY, HOR_MOVE };
+    static constexpr size_t MAX_CONTENT_TYPE_BYTES = 4096;
+    EMethod mReqMethod = HOR_GET;
+    HttpOptions::Priority mReqPriority = HttpOptions::Priority::Normal;
+    HttpStatus mStatus;
+    std::string mReqURL;
+    BufferArray* mReqBody = nullptr;
+    off_t mReqOffset = 0;
+    size_t mReqLength = 0;
+    HttpHeaders::ptr_t mReqHeaders;
+    HttpOptions::ptr_t mReqOptions;
+    unsigned mProcFlags = 0;
+    static constexpr unsigned PF_SAVE_HEADERS = 2, PF_USE_RETRY_AFTER = 4, PF_SCAN_RANGE_HEADER = 1;
+    int mPolicyRetryLimit = 0;
+    HttpTime mPolicyMinRetryBackoff = 0, mPolicyMaxRetryBackoff = 0;
+    ~HttpOpRequest() override { if (mReqBody) mReqBody->release(); }
+    @REQUEST_DECLARATIONS@
+};
+}
+@OPTION_SOURCE@
+// TESTS
+namespace
+{
+using namespace LLCore;
+struct Receipt : HttpHandler
+{
+    unsigned calls = 0;
+    void onCompleted(HttpHandle, HttpResponse*) override { ++calls; }
+};
+HttpHandle invoke(unsigned method, HttpRequest& request, const std::string& url,
+                  BufferArray* body, const HttpOptions::ptr_t& options,
+                  const HttpHeaders::ptr_t& headers, const HttpHandler::ptr_t& handler)
+{
+    switch (method)
+    {
+    case 0: return request.requestGet(0, url, options, headers, handler);
+    case 1: return request.requestGetByteRange(0, url, 2, 3, options, headers, handler);
+    case 2: return request.requestPost(0, url, body, options, headers, handler);
+    case 3: return request.requestPut(0, url, body, options, headers, handler);
+    case 4: return request.requestDelete(0, url, options, headers, handler);
+    case 5: return request.requestPatch(0, url, body, options, headers, handler);
+    case 6: return request.requestCopy(0, url, options, headers, handler);
+    case 7: return request.requestMove(0, url, options, headers, handler);
+    case 8: return request.requestNoOp(handler);
+    case 9: return request.requestCancel(nullptr, handler);
+    case 10: return request.setPolicyOption(HttpRequest::PO_TRACE, HttpRequest::GLOBAL_POLICY_ID, 0L, handler);
+    case 11: return request.setPolicyOption(HttpRequest::PO_HTTP_PROXY, HttpRequest::GLOBAL_POLICY_ID, url, handler);
+    case 12: return request.requestSpin(1); // enqueue only; spin stage is never executed
+    }
+    std::abort();
+}
+void transactions()
+{
+    const std::string url(200, 'x');
+    unsigned refusals = 0, accepted = 0;
+    for (unsigned method = 0; method < 13; ++method)
+    for (unsigned fault = 0; fault < 16; ++fault)
+    {
+        HttpRequest request;
+        auto receipt = std::make_shared<Receipt>();
+        HttpHandler::ptr_t handler = receipt;
+        auto* original = new BufferArray;
+        assert(original->append("original", 8) == 8);
+        auto options = std::make_shared<HttpOptions>();
+        auto headers = std::make_shared<HttpHeaders>();
+        headers->append("source", "intact");
+        const auto owners = receipt.use_count();
+        allocationsUntilFailure = fault;
+        const auto handle = invoke(method, request, url, original, options, headers, handler);
+        allocationsUntilFailure = -1;
+        if (!handle)
+        {
+            ++refusals;
+            assert(!request.getStatus() && request.getStatus().getStatus() == HE_BAD_ALLOC);
+            assert(!request.mRequestQueue->fetchOp(false));
+            assert(receipt.use_count() == owners && !receipt->calls && original->getRefCount() == 1);
+        }
+        else
+        {
+            ++accepted;
+            auto queued = request.mRequestQueue->fetchOp(false);
+            assert(queued && queued->getHandle() == handle);
+            queued->cancel(); // actual terminal ownership, never a live HTTP/send/spin stage
+            assert(request.update(0));
+            assert(receipt->calls == (method == 12 ? 0U : 1U));
+            queued.reset();
+            assert(receipt.use_count() == owners && original->getRefCount() == 1);
+        }
+        char contents[8]{};
+        assert(original->read(0, contents, 8) == 8 && !std::memcmp(contents, "original", 8));
+        original->release();
+    }
+    assert(refusals && accepted);
+}
+void pressure()
+{
+    const std::string url(200, 'x');
+    for (unsigned method = 0; method < 13; ++method)
+    {
+        HttpRequest request;
+        auto receipt = std::make_shared<Receipt>();
+        auto* body = new BufferArray;
+        assert(body->append("source", 6) == 6);
+        HttpByteCredit full;
+        assert(full.grow(HttpByteCredit::DATA_BYTES - HttpByteCredit::used()));
+        const auto handle = invoke(method, request, url, body, {}, {}, receipt);
+        if (method == 9) // cancellation has independent byte/count reservations
+        {
+            assert(handle);
+            auto op = request.mRequestQueue->fetchOp(false);
+            op->cancel();
+            assert(request.update(0) && receipt->calls == 1);
+        }
+        else
+        {
+            assert(!handle && request.getStatus().getStatus() == HE_QUEUE_FULL && !receipt->calls);
+            assert(!request.mRequestQueue->fetchOp(false) && body->getRefCount() == 1);
+        }
+        full.resize(0);
+        request.mReplyQueue->close();
+        assert(!invoke(method, request, url, body, {}, {}, receipt));
+        assert(request.getStatus().getStatus() == HE_QUEUE_FULL);
+        body->release();
+    }
+}
+}
+int main()
+{
+    LLCore::HttpRequestQueue::init();
+    transactions();
+    pressure();
+    LLCore::HttpRequestQueue::term();
+    assert(LLCore::HttpByteCredit::used() == 0);
+    assert(LLCore::HttpByteCredit::used(LLCore::HttpByteCredit::Lane::Control) == 0);
+    std::puts("actual public HTTP admission: all 13 methods, setup/options, allocator sweep, retained original callbacks/bodies, Busy/Closed, one completion PASS");
+}

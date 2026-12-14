@@ -1,0 +1,766 @@
+// Production cache methods/state machine, real Boost callbacks; inert clock/LLSD/HTTP/pool boundaries.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+#include <boost/function.hpp>
+static int failAfter = -1;
+void* operator new(std::size_t bytes)
+{
+    if (failAfter >= 0 && failAfter-- == 0) { failAfter = -1; throw std::bad_alloc(); }
+    if (auto* pointer = std::malloc(bytes ? bytes : 1)) return pointer;
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+using F64 = double;
+using F32 = float;
+using S32 = int;
+struct LLUUID
+{
+    unsigned value = 0;
+    static const LLUUID null;
+    bool isNull() const { return value == 0; }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    std::string asString() const { return std::to_string(value); }
+    void set(const std::string& text) { value = static_cast<unsigned>(std::stoul(text)); }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+// COW mirrors the relevant LLSD contract: retaining a row needs no allocation,
+// modifying a shared source allocates a private copy and leaves that source intact.
+struct LLSD
+{
+    enum Type { TypeUndefined, TypeInteger, TypeBoolean, TypeReal, TypeUUID, TypeMap, TypeArray, TypeString, TypeBinary, TypeURI };
+    using Binary = std::vector<unsigned char>;
+    using map_const_iterator = std::map<std::string, LLSD>::const_iterator;
+    using array_const_iterator = std::vector<LLSD>::const_iterator;
+    struct Node;
+    std::shared_ptr<Node> node;
+    LLSD() = default;
+    LLSD(int);
+    LLSD(bool);
+    LLSD(double);
+    LLSD(const LLUUID&);
+    LLSD(const std::string&);
+    LLSD(const char*);
+    const Node& read() const;
+    Node& write();
+    Type type() const;
+    size_t size() const;
+    LLSD& operator[](const std::string&);
+    const LLSD& operator[](const std::string&) const;
+    void erase(const std::string&);
+    bool has(const std::string&) const;
+    bool isBoolean() const { return type() == TypeBoolean; }
+    bool isDefined() const { return type() != TypeUndefined; }
+    bool isUndefined() const { return !isDefined(); }
+    int asInteger() const;
+    double asReal() const;
+    bool asBoolean() const;
+    LLUUID asUUID() const;
+    const std::string& asStringRef() const;
+    std::string asString() const { return asStringRef(); }
+    const Binary& asBinary() const;
+    map_const_iterator beginMap() const;
+    map_const_iterator endMap() const;
+    array_const_iterator beginArray() const;
+    array_const_iterator endArray() const;
+    void append(const LLSD&);
+    // Inert LLSD measurement boundary for the real retainedBytes utility API.
+    // Private production LLSD capacities are validated by primary's separate
+    // real-library llsd_retained_fixture, not by this dependency model.
+    bool retainedBytes(size_t limit, size_t& charge) const noexcept;
+    bool measure(size_t& remaining, unsigned depth, size_t& nodes) const noexcept;
+};
+struct LLSD::Node
+{
+    Type kind = TypeUndefined;
+    double number = 0;
+    std::map<std::string, LLSD> children;
+    std::vector<LLSD> array;
+    std::string text;
+    Binary binary;
+};
+const LLSD::Node& LLSD::read() const { static const Node empty; return node ? *node : empty; }
+LLSD::Node& LLSD::write() { if (!node) node = std::make_shared<Node>(); else if (!node.unique()) node = std::make_shared<Node>(*node); return *node; }
+LLSD::LLSD(int value) { write().kind = TypeInteger; write().number = value; }
+LLSD::LLSD(bool value) { write().kind = TypeBoolean; write().number = value; }
+LLSD::LLSD(double value) { write().kind = TypeReal; write().number = value; }
+LLSD::LLSD(const LLUUID& value) { write().kind = TypeUUID; write().number = value.value; }
+LLSD::LLSD(const std::string& value) { write().kind = TypeString; write().text = value; }
+LLSD::LLSD(const char* value) : LLSD(std::string(value)) {}
+LLSD::Type LLSD::type() const { return read().kind; }
+size_t LLSD::size() const { return type() == TypeMap ? read().children.size() : read().array.size(); }
+LLSD& LLSD::operator[](const std::string& key) { write().kind = TypeMap; return write().children[key]; }
+const LLSD& LLSD::operator[](const std::string& key) const { static const LLSD empty; auto it = read().children.find(key); return it == read().children.end() ? empty : it->second; }
+void LLSD::erase(const std::string& key) { write().children.erase(key); }
+bool LLSD::has(const std::string& key) const { return read().children.count(key); }
+int LLSD::asInteger() const { return static_cast<int>(read().number); }
+double LLSD::asReal() const { return read().number; }
+bool LLSD::asBoolean() const { return read().number != 0; }
+LLUUID LLSD::asUUID() const { return {static_cast<unsigned>(read().number)}; }
+const std::string& LLSD::asStringRef() const { return read().text; }
+const LLSD::Binary& LLSD::asBinary() const { return read().binary; }
+LLSD::map_const_iterator LLSD::beginMap() const { return read().children.begin(); }
+LLSD::map_const_iterator LLSD::endMap() const { return read().children.end(); }
+LLSD::array_const_iterator LLSD::beginArray() const { return read().array.begin(); }
+LLSD::array_const_iterator LLSD::endArray() const { return read().array.end(); }
+void LLSD::append(const LLSD& value) { write().kind = TypeArray; write().array.push_back(value); }
+bool LLSD::measure(size_t& remaining, unsigned depth, size_t& nodes) const noexcept
+{
+    const auto take = [&](size_t amount) { if (amount > remaining) return false; remaining -= amount; return true; };
+    if (depth >= 64 || !nodes || !take(128)) return false;
+    --nodes;
+    if (!node) return true;
+    const auto& storage = read();
+    if (storage.kind == TypeURI || !take(storage.text.capacity()) || !take(1)
+        || !take(storage.binary.capacity()) || storage.array.capacity() > remaining / sizeof(LLSD)
+        || !take(storage.array.capacity() * sizeof(LLSD))) return false;
+    for (const auto& item : storage.children)
+        if (!take(128) || !take(item.first.capacity()) || !take(1)
+            || !item.second.measure(remaining, depth + 1, nodes)) return false;
+    for (const auto& item : storage.array)
+        if (!item.measure(remaining, depth + 1, nodes)) return false;
+    return true;
+}
+bool LLSD::retainedBytes(size_t limit, size_t& charge) const noexcept
+{
+    size_t remaining = limit, nodes = 65536;
+    if (!measure(remaining, 0, nodes)) return false;
+    charge = limit - remaining;
+    return true;
+}
+@PAYLOAD@
+struct LLSDSerialize
+{
+    static inline LLSD document, exported;
+    static inline unsigned parses = 0;
+    static int fromXMLDocument(LLSD& output, std::istream&, bool emitErrors)
+    { assert(!emitErrors); ++parses; output = document; return 1; }
+    static void toPrettyXML(const LLSD& data, std::ostream&) { exported = data; }
+};
+struct LLFrameTimer { static inline F64 now = 0.; static F64 getTotalSeconds() { return now; } };
+template<class T> struct LLSingleton
+{
+    virtual ~LLSingleton() = default;
+    virtual void initSingleton() {}
+    static T& instance() { static T singleton; return singleton; }
+};
+#define LLSINGLETON(T) public: T()
+struct LLCoros
+{
+    struct Stop : std::exception {};
+    enum class LaunchStatus { Started, NotStartedAllocation, Unavailable };
+    struct LaunchResult { LaunchStatus status; };
+    static inline LaunchStatus next = LaunchStatus::Started;
+    static inline unsigned launches = 0;
+    static LLCoros& instance() { static LLCoros coros; return coros; }
+    template<class Fn> LaunchResult tryLaunch(const char*, Fn&&) { ++launches; return {next}; }
+};
+namespace llcoro { static unsigned waits = 0; static std::function<void()> onWait; void suspendUntilTimeout(float seconds) { assert(seconds == 0.25f); ++waits; if (onWait) onWait(); } }
+namespace LLCore
+{
+constexpr short HE_QUEUE_FULL = 1, HE_BAD_ALLOC = 2, HE_OP_CANCELED = 3, HE_INVALID_ARG = 4;
+struct HttpStatus
+{
+    static constexpr int LLCORE = 0;
+    int type = 200; short code = 0; bool uncertain = false;
+    explicit operator bool() const { return (type >= 200 && type < 300) || (type == LLCORE && code == 0); }
+    int getType() const { return type; }
+    short getStatus() const { return code; }
+    bool mayHaveBeenSent() const { return uncertain; }
+};
+struct HttpRequest { using ptr_t = std::shared_ptr<HttpRequest>; };
+struct HttpOptions { using ptr_t = std::shared_ptr<HttpOptions>; unsigned retries = 10; void setRetries(unsigned value) { retries = value; } };
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; };
+}
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    using Request = LLCore::HttpRequest::ptr_t;
+    using Options = LLCore::HttpOptions::ptr_t;
+    using Headers = LLCore::HttpHeaders::ptr_t;
+    static constexpr const char* HTTP_RESULTS = "http_result", *HTTP_RESULTS_SUCCESS = "success",
+        *HTTP_RESULTS_TYPE = "type", *HTTP_RESULTS_STATUS = "status", *HTTP_RESULTS_MESSAGE = "message",
+        *HTTP_RESULTS_NOT_SUBMITTED = "not_submitted", *HTTP_RESULTS_MAY_HAVE_BEEN_SENT = "may_have_been_sent",
+        *HTTP_RESULTS_HEADERS = "headers";
+    std::array<LLSD, 8> responses;
+    unsigned calls = 0, responseCount = 0;
+    bool throwHttp = false;
+    char verb = 0;
+    std::string lastUrl;
+    LLSD lastBody;
+    std::function<void()> onCall;
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& codes)
+    {
+        return {codes[HTTP_RESULTS_TYPE].asInteger(), static_cast<short>(codes[HTTP_RESULTS_STATUS].asInteger()), codes[HTTP_RESULTS_MAY_HAVE_BEEN_SENT].asBoolean()};
+    }
+    LLSD reply(char method, const std::string& url, const LLSD& body, const Options& options)
+    {
+        assert(options && options->retries == 0);
+        verb = method; lastUrl = url; lastBody = body;
+        ++calls;
+        if (onCall) onCall();
+        if (throwHttp) throw std::bad_alloc();
+        assert(responseCount && calls <= responses.size());
+        return responses[std::min(calls, responseCount) - 1];
+    }
+    LLSD postAndSuspend(Request, const std::string& url, const LLSD& body, Options options, Headers) { return reply('P', url, body, options); }
+    LLSD putAndSuspend(Request, const std::string& url, const LLSD& body, Options options, Headers) { return reply('U', url, body, options); }
+    LLSD deleteAndSuspend(Request, const std::string& url, Options options, Headers) { return reply('D', url, LLSD(), options); }
+    LLSD getAndSuspend(Request, const std::string& url, Options options, Headers = {}) { return reply('G', url, LLSD(), options); }
+};
+}
+struct LLCoprocedureManager
+{
+    @KIND@
+    using CoProcedure_t = boost::function<void(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&, const LLUUID&)>;
+    @FACTORY@
+    LLAdmission::Code next = LLAdmission::Code::Busy;
+    std::array<CoProcedure_t, 4> accepted;
+    size_t count = 0, bytes = 0, lastCharge = 0;
+    unsigned constructed = 0;
+    bool synchronous = false;
+    WorkClass lastKind = WorkClass::LocalControl;
+    std::function<void()> beforeConstruct;
+    LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter;
+    static LLCoprocedureManager& instance() { static LLCoprocedureManager manager; return manager; }
+    LLAdmission enqueueCoprocedure(const std::string&, const std::string&, WorkClass kind, size_t charge, const CoProcedureFactory& construct)
+    {
+        lastKind = kind; lastCharge = charge;
+        if (charge > LL_ADMISSION_BYTE_LIMIT - 4096) return LLAdmission::refused(LLAdmission::Code::TooLarge);
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        if (count == accepted.size() || charge > LL_ADMISSION_BYTE_LIMIT - bytes) return LLAdmission::refused(LLAdmission::Code::Busy);
+        // Boundary reserves BEFORE invoking the real borrowed source factory.
+        ++count; bytes += charge;
+        try
+        {
+            if (beforeConstruct) beforeConstruct();
+            auto proc = construct(); ++constructed;
+            if (synchronous) proc(adapter, {1}); else accepted[count - 1].swap(proc);
+        }
+        catch (const std::bad_alloc&) { --count; bytes -= charge; return LLAdmission::refused(LLAdmission::Code::AllocationDeferred); }
+        return LLAdmission::admitted({static_cast<unsigned>(count)});
+    }
+    void complete()
+    {
+        for (size_t i = 0; i < count; ++i) { auto proc = std::move(accepted[i]); if (proc) proc(adapter, {static_cast<unsigned>(i + 1)}); }
+        count = bytes = 0;
+    }
+    void reset()
+    {
+        assert(count == 0);
+        next = LLAdmission::Code::Busy; bytes = lastCharge = constructed = 0;
+        synchronous = false; beforeConstruct = {}; adapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();
+    }
+};
+struct LLURI { static std::string escape(const std::string& text) { return text; } };
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } };
+#define LL_DEBUGS(...) QuietLog()
+#define LL_INFOS(...) QuietLog()
+#define LL_WARNS(...) QuietLog()
+#define LL_ENDL 0
+@CLASS@
+@CONSTANTS@
+void LLExperienceCache::initSingleton() {} // Filesystem/pool startup boundary.
+void LLExperienceCache::idleCoro() { assert(false); } // Launch boundary never runs a live loop.
+namespace LLExperienceCacheImpl { F64 getErrorRetryDeltaTime(S32, LLSD) { return 10.; } }
+namespace { LLSD experienceFailure(short, const char*, bool, bool); bool experienceLocalBackpressure(const LLSD&); }
+@METHODS@
+@OPERATIONS@
+using Cache = LLExperienceCache;
+using Code = LLAdmission::Code;
+
+struct Count { unsigned invoked = 0, destroyed = 0, copied = 0; bool failCopy = false; };
+struct Owner { Count& count; ~Owner() { ++count.destroyed; } };
+struct Callback
+{
+    std::shared_ptr<Owner> owner;
+    explicit Callback(Count& count) : owner(std::make_shared<Owner>(Owner{count})) { count.destroyed = 0; }
+    Callback(const Callback& other) : owner(other.owner)
+    {
+        ++owner->count.copied;
+        if (owner->count.failCopy) throw std::bad_alloc();
+    }
+    void operator()(const LLSD& data) const { assert(data.asInteger() == 42); ++owner->count.invoked; }
+};
+
+static void cachedAndRefusal()
+{
+    Cache::sShutdown = false; Cache cache; Count count;
+    Cache::ExperienceGetFn_t callback{Callback(count)};
+    const auto copied = count.copied;
+    assert(cache.get({}, callback).code() == Code::Unavailable);
+    assert(count.copied == copied && count.invoked == 0 && count.destroyed == 0);
+    cache.mCache[{1}] = LLSD(42);
+    assert(cache.get({1}, callback).accepted() && count.invoked == 1);
+    unsigned threw = 0;
+    Cache::ExperienceGetFn_t throwing = [&](const LLSD&) { ++threw; throw std::bad_alloc(); };
+    try { const auto result = cache.get({1}, throwing); (void)result; assert(false); }
+    catch (const std::bad_alloc&) {}
+    assert(threw == 1 && cache.mSignalMap.empty() && cache.mCallbackBytes == 0);
+    Cache::sShutdown = true;
+    assert(cache.get({1}, callback).code() == Code::Closed && count.invoked == 1);
+}
+
+static void boundsAndRefill()
+{
+    Cache::sShutdown = false; Cache cache; Count count;
+    Cache::ExperienceGetFn_t callback{Callback(count)};
+    for (unsigned i = 1; i <= Cache::MAX_REQUESTS; ++i) assert(cache.fetch({i}));
+    assert(!cache.fetch({9999}) && cache.mRequestQueue.size() == Cache::MAX_REQUESTS);
+    // Callback demand is its own bounded source model, not a second fetch queue.
+    assert(cache.get({9999}, callback).accepted());
+    assert(cache.mRequestQueue.count({9999}) == 0 && cache.mSignalMap.size() == 1);
+    cache.mRequestQueue.erase(cache.mRequestQueue.begin()); // simulated lane credit
+    cache.rebuildRequests();
+    assert(cache.mRequestQueue.count({9999}) == 1 && cache.mRequestQueue.size() == Cache::MAX_REQUESTS);
+    for (unsigned i = 1; i < Cache::MAX_CALLBACKS_PER_KEY; ++i) assert(cache.get({9999}, callback).accepted());
+    const auto copied = count.copied;
+    assert(cache.get({9999}, callback).code() == Code::Busy);
+    assert(count.copied == copied && count.invoked == 0 && count.destroyed == 0);
+    cache.deliverCallbacks({9999}, LLSD(42));
+    assert(count.invoked == Cache::MAX_CALLBACKS_PER_KEY);
+    assert(cache.mCallbackCount == 0 && cache.mCallbackBytes == 0 && cache.mSignalMap.empty());
+    for (unsigned key = 1; key <= Cache::MAX_CALLBACK_KEYS; ++key) assert(cache.get({key}, callback).accepted());
+    assert(cache.get({9999}, callback).code() == Code::Busy);
+    assert(cache.mSignalMap.size() == Cache::MAX_CALLBACK_KEYS);
+}
+
+static void byteAndTotalCount()
+{
+    Cache::sShutdown = false; Cache cache; Count count;
+    Cache::ExperienceGetFn_t callback{Callback(count)};
+    constexpr size_t large = 3 * 1024 * 1024;
+    assert(cache.get({1}, callback, large).accepted());
+    assert(cache.get({2}, callback, large).accepted());
+    const auto copied = count.copied;
+    assert(cache.get({3}, callback, large).code() == Code::Busy && count.copied == copied);
+    assert(cache.get({3}, callback, Cache::CALLBACK_BYTE_LIMIT).code() == Code::TooLarge);
+    cache.deliverCallbacks({1}, LLSD(42)); cache.deliverCallbacks({2}, LLSD(42));
+    assert(cache.mCallbackCount == 0 && cache.mCallbackBytes == 0);
+    for (unsigned i = 0; i < Cache::MAX_CALLBACKS; ++i)
+        assert(cache.get({static_cast<unsigned>(1 + i / Cache::MAX_CALLBACKS_PER_KEY)}, callback).accepted());
+    assert(cache.get({9999}, callback).code() == Code::Busy && cache.mCallbackCount == Cache::MAX_CALLBACKS);
+    assert(cache.mCallbackBytes <= Cache::CALLBACK_BYTE_LIMIT);
+}
+
+static void faultsAndReentry()
+{
+    for (int fault = 0; fault < 12; ++fault)
+    {
+        Cache::sShutdown = false; Cache cache; Count count;
+        Cache::ExperienceGetFn_t callback{Callback(count)};
+        failAfter = fault;
+        const auto result = cache.get({1}, callback);
+        failAfter = -1;
+        if (result.accepted()) cache.deliverCallbacks({1}, LLSD(42));
+        else assert(result.code() == Code::AllocationDeferred);
+        assert(cache.mCallbackBytes == 0 && cache.mCallbackCount == 0 && cache.mSignalMap.empty());
+        assert(count.invoked == (result.accepted() ? 1u : 0u) && count.destroyed == 0);
+    }
+    Cache::sShutdown = false; Cache cache; Count count;
+    Cache::ExperienceGetFn_t callback{Callback(count)};
+    count.failCopy = true;
+    assert(cache.get({1}, callback).code() == Code::AllocationDeferred);
+    assert(cache.mCallbackBytes == 0 && cache.mCallbackCount == 0 && cache.mRequestQueue.empty());
+    count.failCopy = false;
+    Cache::ExperienceGetFn_t reentrant = [&](const LLSD&)
+    {
+        assert(cache.mCallbackCount == 1 && cache.mCallbackBytes != 0);
+        assert(cache.get({2}, callback).accepted());
+        assert(cache.mCallbackCount == 2);
+    };
+    assert(cache.get({1}, reentrant).accepted());
+    cache.deliverCallbacks({1}, LLSD(42));
+    assert(cache.mCallbackCount == 1 && cache.mSignalMap.count({2}) == 1);
+    cache.deliverCallbacks({2}, LLSD(42));
+    assert(cache.mCallbackCount == 0 && cache.mCallbackBytes == 0 && count.invoked == 1);
+}
+
+using Adapter = LLCoreHttpUtil::HttpCoroutineAdapter;
+static LLSD reply(int type = 200, short code = 0, bool local = false, bool uncertain = false)
+{
+    LLSD result;
+    auto& status = result[Adapter::HTTP_RESULTS];
+    status[Adapter::HTTP_RESULTS_TYPE] = type;
+    status[Adapter::HTTP_RESULTS_STATUS] = static_cast<int>(code);
+    status[Adapter::HTTP_RESULTS_SUCCESS] = type == 200;
+    status[Adapter::HTTP_RESULTS_NOT_SUBMITTED] = local;
+    status[Adapter::HTTP_RESULTS_MAY_HAVE_BEEN_SENT] = uncertain;
+    return result;
+}
+static LLSD row(unsigned id, const std::string& text = "row")
+{
+    LLSD data; data[Cache::EXPERIENCE_ID] = LLUUID{id}; data[Cache::NAME] = text; data[Cache::EXPIRES] = 60.; return data;
+}
+static LLAdmission write(Cache& cache, unsigned method, const Cache::CapabilityQuery_t& cap,
+                         const LLSD& body, const Cache::ExperienceGetFn_t& callback)
+{
+    switch (method)
+    {
+    case 0: return cache.setRegionExperiences(cap, body, callback);
+    case 1: return cache.setExperiencePermission({1}, "Allow", callback);
+    case 2: return cache.forgetExperiencePermission({1}, callback);
+    default: return cache.updateExperience(body, callback);
+    }
+}
+struct WriteCallback
+{
+    std::shared_ptr<Owner> owner;
+    explicit WriteCallback(Count& count) : owner(std::make_shared<Owner>(Owner{count})) { count.destroyed = 0; }
+    WriteCallback(const WriteCallback& other) : owner(other.owner)
+    { ++owner->count.copied; if (owner->count.failCopy) throw std::bad_alloc(); }
+    void operator()(const LLSD& result) const { assert(result.has(Adapter::HTTP_RESULTS)); ++owner->count.invoked; }
+};
+static void writeOwnershipAndFaults()
+{
+    auto& pool = LLCoprocedureManager::instance();
+    const Cache::CapabilityQuery_t cap = [](const std::string&) { return "fixture-capability-no-server"; };
+    LLSD body = row(1); body[Cache::QUOTA] = 4; body[Cache::AGENT_ID] = LLUUID{5};
+    for (unsigned method = 0; method < 4; ++method)
+    {
+        Cache::sShutdown = false; Cache cache; cache.mCapability = cap;
+        Count count; const Cache::ExperienceGetFn_t callback{WriteCallback(count)};
+        for (const auto code : {Code::Busy, Code::Closed, Code::AllocationDeferred, Code::TooLarge})
+        {
+            pool.reset(); pool.next = code; const auto copies = count.copied;
+            const auto result = write(cache, method, cap, body, callback);
+            assert(result.code() == code && count.copied == copies && count.invoked == 0 && count.destroyed == 0);
+            assert(body.has(Cache::QUOTA) && body.has(Cache::AGENT_ID) && cache.mCache.empty());
+            assert(pool.constructed == 0 && pool.count == 0 && pool.bytes == 0);
+        }
+        pool.reset(); pool.next = Code::Accepted; count.failCopy = true;
+        assert(write(cache, method, cap, body, callback).code() == Code::AllocationDeferred);
+        assert(pool.count == 0 && pool.bytes == 0 && count.invoked == 0 && count.destroyed == 0);
+        count.failCopy = false;
+        pool.reset(); pool.next = Code::Accepted;
+        pool.beforeConstruct = [&] { assert(pool.count == 1 && pool.bytes > 0 && count.invoked == 0); };
+        pool.adapter->responses[0] = reply(403); pool.adapter->responseCount = 1;
+        assert(write(cache, method, cap, body, callback).accepted());
+        assert(count.invoked == 0 && cache.mCache.empty() && pool.lastKind == LLCoprocedureManager::WorkClass::Write);
+        pool.complete();
+        assert(count.invoked == 1 && pool.adapter->calls == 1 && count.destroyed == 0);
+        assert(body.has(Cache::QUOTA) && body.has(Cache::AGENT_ID));
+        if (method == 3)
+            assert(!pool.adapter->lastBody.has(Cache::QUOTA) && !pool.adapter->lastBody.has(Cache::EXPIRES) && !pool.adapter->lastBody.has(Cache::AGENT_ID));
+        Cache::sShutdown = true;
+        assert(write(cache, method, cap, body, callback).code() == Code::Closed && count.invoked == 1);
+    }
+    // Fault every allocation on the actual frozen update factory/public path.
+    for (int fault = 0; fault < 70; ++fault)
+    {
+        Cache::sShutdown = false; Cache cache; cache.mCapability = cap;
+        Count count; const Cache::ExperienceGetFn_t callback{WriteCallback(count)};
+        pool.reset(); pool.next = Code::Accepted; pool.adapter->responses[0] = reply(); pool.adapter->responseCount = 1;
+        failAfter = fault;
+        const auto admission = cache.updateExperience(body, callback);
+        failAfter = -1;
+        assert(body.has(Cache::QUOTA) && body.has(Cache::AGENT_ID) && cache.mCache.empty());
+        if (admission.accepted()) pool.complete();
+        else assert(admission.code() == Code::AllocationDeferred && pool.count == 0 && pool.bytes == 0);
+        assert(count.invoked == (admission.accepted() ? 1u : 0u) && count.destroyed == 0);
+    }
+    Cache::sShutdown = false; Cache cache; Count count; const Cache::ExperienceGetFn_t callback{WriteCallback(count)};
+    pool.reset(); pool.next = Code::Accepted;
+    assert(cache.updateExperience(body, callback).code() == Code::Unavailable && pool.constructed == 0);
+    const Cache::CapabilityQuery_t absent;
+    assert(cache.setRegionExperiences(absent, body, callback).code() == Code::Unavailable);
+    cache.mCapability = cap;
+    LLSD oversized; oversized.write().kind = LLSD::TypeURI; // Payload traversal refuses without copying/conversion.
+    const auto copies = count.copied;
+    assert(cache.updateExperience(oversized, callback).code() == Code::TooLarge);
+    assert(count.copied == copies && count.invoked == 0 && pool.constructed == 0);
+}
+static void terminalAndRetrySemantics()
+{
+    auto& pool = LLCoprocedureManager::instance();
+    Cache::sShutdown = false; Cache cache;
+    cache.mCapability = [](const std::string&) { return "frozen-no-server"; };
+    const LLSD body = row(1);
+    for (unsigned scenario = 0; scenario < 8; ++scenario)
+    {
+        pool.reset(); pool.next = Code::Accepted; llcoro::waits = 0;
+        pool.adapter->responses[0] = reply(LLCore::HttpStatus::LLCORE, LLCore::HE_QUEUE_FULL, true);
+        pool.adapter->responses[1] = reply(); pool.adapter->responseCount = 2;
+        if (scenario == 1) pool.adapter->responseCount = 1; // persistent local pressure: bounded three attempts
+        if (scenario == 2) pool.adapter->responses[0] = reply(503, 0, false); // no positive local proof
+        if (scenario == 3) pool.adapter->responses[0] = reply(503, 0, true, true); // ambiguous write
+        if (scenario == 4) pool.adapter->throwHttp = true; // possible submission -> uncertain once
+        if (scenario == 5) pool.adapter->responses[0][Adapter::HTTP_RESULTS][Adapter::HTTP_RESULTS_NOT_SUBMITTED] = "true";
+        if (scenario == 6) pool.adapter->responses[0] = LLSD(); // malformed success envelope
+        if (scenario == 7) pool.adapter->responses[0] = reply(200); // accepted, then shutdown before entry
+        unsigned invoked = 0; LLSD completion;
+        const Cache::ExperienceGetFn_t callback = [&](const LLSD& result) { ++invoked; completion = result; };
+        assert(cache.updateExperience(body, callback).accepted());
+        // Capability changes cannot redirect an accepted write.
+        cache.mCapability = [](const std::string&) { return "changed-no-server"; };
+        if (scenario == 7) Cache::sShutdown = true;
+        llcoro::onWait = [&] { assert(pool.count == 1 && pool.bytes > 0 && invoked == 0); };
+        pool.complete(); llcoro::onWait = {};
+        assert(invoked == 1 && completion.has(Adapter::HTTP_RESULTS));
+        if (scenario == 0) assert(pool.adapter->calls == 2 && llcoro::waits == 1);
+        else if (scenario == 1) assert(pool.adapter->calls == 3 && llcoro::waits == 2);
+        else if (scenario == 7) assert(pool.adapter->calls == 0);
+        else assert(pool.adapter->calls == 1 && llcoro::waits == 0);
+        if (scenario == 4) assert(completion[Adapter::HTTP_RESULTS][Adapter::HTTP_RESULTS_MAY_HAVE_BEEN_SENT].asBoolean());
+        Cache::sShutdown = false;
+        cache.mCapability = [](const std::string&) { return "frozen-no-server"; };
+    }
+    // The operation remains owned until callback completion, including count pressure.
+    pool.reset(); pool.next = Code::Accepted; pool.adapter->responses[0] = reply(); pool.adapter->responseCount = 1;
+    unsigned invoked = 0; Cache::ExperienceGetFn_t callback = [&](const LLSD&) { ++invoked; };
+    for (unsigned i = 0; i < pool.accepted.size(); ++i) assert(cache.updateExperience(body, callback).accepted());
+    assert(cache.updateExperience(body, callback).code() == Code::Busy && invoked == 0);
+    pool.complete(); assert(invoked == pool.accepted.size());
+    // Byte pressure independently refuses long before this boundary's count cap.
+    pool.reset(); pool.next = Code::Accepted; pool.adapter->responses[0] = reply(); pool.adapter->responseCount = 1;
+    LLSD large; large["payload"] = std::string(6 * 1024 * 1024, 'x');
+    large["payload"].write().text.reserve(12 * 1024 * 1024);
+    // Both old size*2 and current capacity accounting hit byte pressure first.
+    assert(cache.updateExperience(large, callback).accepted());
+    assert(pool.lastCharge == llAdmissionPayloadBytes(large) + 16 * 1024 + 2 * std::string("frozen-no-server").size());
+    assert(cache.updateExperience(large, callback).accepted());
+    assert(cache.updateExperience(large, callback).code() == Code::Busy && pool.count == 2);
+    pool.complete();
+}
+static void readPublicOperations()
+{
+    auto& pool = LLCoprocedureManager::instance();
+    Cache::sShutdown = false;
+    auto& cache = Cache::instance(); cache.mCache.clear(); cache.mCacheCharges.clear(); cache.mCacheBytes = 0;
+    const Cache::CapabilityQuery_t cap = [](const std::string&) { return "read-no-server"; };
+    cache.mCapability = cap;
+    for (unsigned method = 0; method < 7; ++method)
+    {
+        pool.reset(); unsigned invoked = 0; LLSD delivered;
+        const Cache::ExperienceGetFn_t callback = [&](const LLSD& value) { ++invoked; delivered = value; };
+        const auto invoke = [&]() -> LLAdmission
+        {
+            switch (method)
+            {
+            case 0: return cache.fetchAssociatedExperience({11}, {12}, callback);
+            case 1: return cache.fetchAssociatedExperience({11}, {12}, "supplied-no-server", callback);
+            case 2: return cache.findExperienceByName("search", 2, callback);
+            case 3: return cache.getGroupExperiences({13}, callback);
+            case 4: return cache.getRegionExperiences(cap, callback);
+            case 5: return cache.getExperiencePermission({14}, callback);
+            default: return cache.getExperienceAdmin({14}, callback);
+            }
+        };
+        assert(invoke().code() == Code::Busy && invoked == 0 && pool.constructed == 0);
+        pool.next = Code::Accepted; pool.adapter->responses[0] = reply(503); pool.adapter->responseCount = 1;
+        assert(invoke().accepted()); pool.complete();
+        assert(invoked == 1 && delivered.has(Adapter::HTTP_RESULTS) && pool.adapter->calls == 1);
+        pool.reset(); pool.next = Code::Accepted; invoked = 0;
+        LLSD result = reply();
+        result["experience"] = LLUUID{77}; result["experience_ids"].append(LLUUID{88});
+        for (unsigned id = 100; id < 135; ++id) result["experience_keys"].append(row(id));
+        pool.adapter->responses[0] = result; pool.adapter->responseCount = 1;
+        if (method <= 1) cache.insert(row(77));
+        assert(invoke().accepted()); pool.complete(); assert(invoked == 1);
+        if (method <= 1) assert(delivered[Cache::EXPERIENCE_ID].asUUID() == LLUUID{77} && pool.adapter->verb == 'P');
+        else if (method == 3) assert(delivered.type() == LLSD::TypeArray && delivered.size() == 1);
+        else assert(delivered.has(Adapter::HTTP_RESULTS));
+        if (method == 2) { assert(cache.mCache.count({129}) && cache.mCache.count({130}) == 0); }
+    }
+    pool.reset(); pool.next = Code::Accepted;
+    unsigned invoked = 0;
+    const Cache::ExperienceGetFn_t callback = [&](const LLSD& result) { ++invoked; assert(result.has(Adapter::HTTP_RESULTS)); };
+    assert(cache.findExperienceByName(std::string(Cache::MAX_URL_BYTES, 'x'), 0, callback).code() == Code::TooLarge);
+    assert(pool.constructed == 0 && invoked == 0);
+    // An accepted metadata lookup may encounter callback-model backpressure.
+    // It returns an explicit read error; it cannot occupy a worker waiting on its own lane.
+    cache.eraseCacheEntry({77});
+    for (unsigned id = 2000; id < 2000 + Cache::MAX_CALLBACK_KEYS; ++id) assert(cache.get({id}, callback).accepted());
+    pool.adapter->responses[0] = reply(); pool.adapter->responses[0]["experience"] = LLUUID{77}; pool.adapter->responseCount = 1;
+    assert(cache.fetchAssociatedExperience({1}, {2}, callback).accepted()); pool.complete();
+    assert(invoked == 1 && cache.mCallbackCount == Cache::MAX_CALLBACK_KEYS && pool.adapter->calls == 1);
+    // Explicit release here is fixture teardown of read demand, never a production write path.
+    cache.mSignalMap.clear(); cache.mCallbackCount = cache.mCallbackBytes = 0;
+    cache.mRequestQueue.clear();
+}
+static void cacheAndPendingBudgets()
+{
+    Cache::sShutdown = false; Cache cache; LLFrameTimer::now = 0.;
+    for (unsigned key = 1; key <= Cache::MAX_CACHE_ENTRIES + 20; ++key) assert(cache.storeExperience({key}, row(key), true));
+    assert(cache.mCache.size() == Cache::MAX_CACHE_ENTRIES && cache.mCacheCharges.size() == cache.mCache.size());
+    LLSD large = row(9000, std::string(100 * 1024, 'x'));
+    large[Cache::NAME].write().text.reserve(200 * 1024);
+    for (unsigned key = 9000; key < 9120; ++key) assert(cache.storeExperience({key}, large, true));
+    size_t measured = 0; for (const auto& item : cache.mCache) measured += llAdmissionPayloadBytes(item.second) + Cache::CACHE_NODE_CHARGE;
+    assert(cache.mCacheBytes == measured && measured <= Cache::CACHE_BYTE_LIMIT && cache.mCache.size() < Cache::MAX_CACHE_ENTRIES);
+    const auto bytes = cache.mCacheBytes;
+    assert(!cache.storeExperience({9999}, row(9999, std::string(Cache::CACHE_ENTRY_LIMIT, 'x')), true));
+    assert(cache.mCacheBytes == bytes && cache.mCache.count({9999}) == 0);
+    // Transactional cache-node allocation failure leaves neither an uncharged row nor charge-only node.
+    for (int fault = 0; fault < 8; ++fault)
+    {
+        Cache::sShutdown = false; Cache isolated; LLSD data = row(1);
+        failAfter = fault; const bool retained = isolated.storeExperience({1}, data, true); failAfter = -1;
+        assert(isolated.mCache.size() == isolated.mCacheCharges.size());
+        assert(isolated.mCacheBytes == (retained ? llAdmissionPayloadBytes(isolated.mCache.at({1})) + Cache::CACHE_NODE_CHARGE : 0));
+    }
+    // Cache-model overflow is rederived when the lane opens, without another list.
+    Cache::sShutdown = false;
+    cache.mRequestQueue.clear();
+    for (unsigned key = 10000; key < 10000 + Cache::MAX_REQUESTS; ++key) assert(cache.fetch({key}));
+    assert(!cache.fetch({9119}, true) && cache.mCacheCharges.at({9119}).refresh);
+    cache.mRequestQueue.clear(); cache.mRefreshCursor = LLUUID::null; cache.rebuildRequests();
+    assert(cache.mRequestQueue.count({9119}) || cache.mRefreshCursor.value < 9119);
+    for (unsigned i = 0; i < 40 && !cache.mRequestQueue.count({9119}); ++i) cache.rebuildRequests();
+    assert(cache.mRequestQueue.count({9119}) && cache.mRequestQueue.size() <= Cache::MAX_REQUESTS);
+    for (unsigned key = 1; key <= Cache::MAX_PENDING; ++key)
+        cache.mPendingQueue.emplace(LLUUID{key}, Cache::PendingEntry{0., 0., key, true});
+    assert(cache.mPendingQueue.size() * Cache::PENDING_NODE_CHARGE == Cache::PENDING_BYTE_LIMIT);
+    LLFrameTimer::now = 301.; cache.prunePending(); assert(cache.mPendingQueue.empty());
+    LLFrameTimer::now = 0.;
+}
+static void sourceBatchAndRealResponse()
+{
+    auto& pool = LLCoprocedureManager::instance();
+    for (unsigned mode = 0; mode < 6; ++mode)
+    {
+        Cache::sShutdown = false; Cache cache; LLFrameTimer::now = 0.;
+        cache.mCapability = [](const std::string&) { return "fixture-no-server"; };
+        unsigned invoked = 0; LLSD delivered;
+        Cache::ExperienceGetFn_t callback = [&](const LLSD& result) { ++invoked; delivered = result; };
+        assert(cache.get({1}, callback).accepted());
+        const auto source = cache.mRequestQueue;
+        pool.reset(); // Busy cannot consume IDs or callbacks or retain pending markers.
+        cache.requestExperiences();
+        assert(cache.mRequestQueue == source && cache.mPendingQueue.empty() && invoked == 0);
+        pool.next = Code::Accepted; pool.adapter->responses[0] = reply(); pool.adapter->responseCount = 1;
+        if (mode == 0 || mode == 5) pool.adapter->responses[0]["experience_keys"].append(row(1));
+        if (mode == 1) pool.adapter->responses[0] = reply(LLCore::HttpStatus::LLCORE, LLCore::HE_QUEUE_FULL, true);
+        if (mode == 2) pool.adapter->responses[0] = reply(503);
+        if (mode == 3) pool.adapter->responses[0]["error_ids"].append(LLUUID{1});
+        // mode4 omits the row: don't invent not-found; recover from model later.
+        if (mode == 5)
+        {
+            callback = [&](const LLSD&) { ++invoked; cache.eraseCacheEntry({1}); assert(cache.fetch({1}, true)); };
+            cache.mSignalMap.at({1}).slots[0].fn = callback;
+            pool.synchronous = true;
+        }
+        cache.requestExperiences();
+        assert(pool.lastKind == LLCoprocedureManager::WorkClass::Read);
+        if (mode != 5) assert(cache.mRequestQueue.empty() && cache.isRequestPending({1}) && invoked == 0);
+        pool.complete();
+        if (mode == 0) assert(invoked == 1 && delivered[Cache::EXPERIENCE_ID].asUUID() == LLUUID{1} && cache.mCache.count({1}));
+        if (mode == 1 || mode == 4)
+        {
+            assert(invoked == 0 && cache.mCache.empty() && cache.mSignalMap.count({1}));
+            cache.rebuildRequests(); assert(cache.mRequestQueue.empty());
+            LLFrameTimer::now = 2.; cache.rebuildRequests(); assert(cache.mRequestQueue.count({1}));
+        }
+        if (mode == 2) assert(invoked == 1 && delivered.has(Adapter::HTTP_RESULTS) && !delivered.has(Cache::MISSING) && cache.mCache.empty());
+        if (mode == 3) assert(invoked == 1 && delivered[Cache::MISSING].asBoolean() && cache.mCache.at({1})[Cache::MISSING].asBoolean());
+        if (mode == 5) assert(invoked == 1 && cache.mRequestQueue.count({1}) && cache.mPendingQueue.empty());
+        assert(cache.mCallbackCount == (mode == 1 || mode == 4 ? 1u : 0u));
+    }
+    // Batch preparation faults are rolled back without callbacks or source loss.
+    for (int fault = 0; fault < 14; ++fault)
+    {
+        Cache::sShutdown = false; Cache cache; LLFrameTimer::now = 0.;
+        cache.mCapability = [](const std::string&) { return "fixture-no-server"; };
+        unsigned invoked = 0; Cache::ExperienceGetFn_t callback = [&](const LLSD&) { ++invoked; };
+        assert(cache.get({1}, callback).accepted());
+        pool.reset(); pool.next = Code::Accepted; pool.adapter->responses[0] = reply(); pool.adapter->responseCount = 1;
+        failAfter = fault; cache.requestExperiences(); failAfter = -1;
+        if (pool.count) { assert(cache.mRequestQueue.empty()); pool.complete(); }
+        else assert(cache.mRequestQueue.count({1}) && cache.mPendingQueue.empty());
+        assert(invoked == 0 && cache.mSignalMap.count({1}));
+    }
+    Cache::sShutdown = false; Cache cache; unsigned invoked = 0;
+    Cache::ExperienceGetFn_t callback = [&](const LLSD&) { ++invoked; };
+    assert(cache.get({1}, callback).accepted());
+    cache.mPendingQueue.emplace(LLUUID{1}, Cache::PendingEntry{0., 0., 123, true});
+    cache.processExperience({1}, row(1), 122); // stale result cannot consume newer demand
+    assert(invoked == 0 && cache.mCache.empty() && cache.mSignalMap.count({1}));
+}
+static void diskCacheAndCopyReentry()
+{
+    Cache::sShutdown = false; Cache cache;
+    LLSDSerialize::document = LLSD();
+    LLSDSerialize::document["experiences"]["1"] = row(1);
+    LLSDSerialize::document["experiences"]["2"] = row(2, std::string(Cache::CACHE_ENTRY_LIMIT, 'x'));
+    std::istringstream disk("fixture cache input");
+    cache.importFile(disk);
+    assert(cache.mCache.size() == 1 && cache.mCacheCharges.size() == 1 && cache.mCacheBytes > 0);
+    std::ostringstream exported; cache.exportFile(exported);
+    assert(LLSDSerialize::exported["experiences"].size() == 1);
+    cache.eraseCacheEntry({1}); assert(cache.mCache.empty() && cache.mCacheCharges.empty() && cache.mCacheBytes == 0);
+    // Seekable logical oversized input; no large artifact or RAM allocation.
+    struct Oversized : std::stringbuf
+    {
+        off_type cursor = 0;
+        pos_type seekoff(off_type offset, std::ios_base::seekdir direction, std::ios_base::openmode) override
+        {
+            if (direction == std::ios_base::end) cursor = 64 * 1024 * 1024 + 1 + offset;
+            else if (direction == std::ios_base::cur) cursor += offset;
+            else cursor = offset;
+            return pos_type(cursor);
+        }
+        pos_type seekpos(pos_type position, std::ios_base::openmode) override
+        { cursor = off_type(position); return position; }
+    } oversized;
+    std::istream tooLarge(&oversized); const auto parses = LLSDSerialize::parses;
+    cache.importFile(tooLarge); assert(LLSDSerialize::parses == parses && cache.mCache.empty());
+    // A user callback copy can reenter and populate the requested row. It must
+    // still complete the outer accepted listener rather than strand it behind a cached hit.
+    struct Reentering
+    {
+        Cache& cache; unsigned& invoked; bool& armed;
+        Reentering(Cache& c, unsigned& n, bool& a) : cache(c), invoked(n), armed(a) {}
+        Reentering(const Reentering& other) : cache(other.cache), invoked(other.invoked), armed(other.armed)
+        { if (armed) { armed = false; cache.insert(row(77)); } }
+        void operator()(const LLSD& data) const { assert(data[Cache::EXPERIENCE_ID].asUUID() == LLUUID{77}); ++invoked; }
+    };
+    unsigned invoked = 0; bool armed = false;
+    Cache::ExperienceGetFn_t callback{Reentering(cache, invoked, armed)}; armed = true;
+    assert(cache.get({77}, callback).accepted() && invoked == 1);
+    assert(cache.mSignalMap.empty() && cache.mCallbackCount == 0 && cache.mCallbackBytes == 0);
+}
+static void boundedIdleLaunch()
+{
+    Cache::sShutdown = false; Cache cache; Count count;
+    Cache::ExperienceGetFn_t callback{Callback(count)};
+    const auto copied = count.copied;
+    LLCoros::next = LLCoros::LaunchStatus::NotStartedAllocation;
+    const auto launches = LLCoros::launches;
+    LLFrameTimer::now = 0.;
+    assert(cache.get({1}, callback).code() == Code::AllocationDeferred);
+    assert(cache.get({1}, callback).code() == Code::AllocationDeferred);
+    LLFrameTimer::now = 0.25;
+    assert(cache.get({1}, callback).code() == Code::AllocationDeferred);
+    LLFrameTimer::now = 0.5;
+    assert(cache.get({1}, callback).code() == Code::Unavailable);
+    LLFrameTimer::now = 1.; assert(cache.get({1}, callback).code() == Code::Unavailable);
+    assert(LLCoros::launches - launches == 3 && count.copied == copied && count.invoked == 0);
+    assert(cache.mSignalMap.empty() && cache.mRequestQueue.empty());
+    LLCoros::next = LLCoros::LaunchStatus::Started; LLFrameTimer::now = 0.;
+}
+int main()
+{
+    cachedAndRefusal(); boundsAndRefill(); byteAndTotalCount(); faultsAndReentry();
+    writeOwnershipAndFaults(); terminalAndRetrySemantics(); readPublicOperations(); cacheAndPendingBudgets();
+    sourceBatchAndRealResponse(); diskCacheAndCopyReentry(); boundedIdleLaunch();
+    std::cout << "actual cache/get/write factories and transport state: bounded ownership/refusal/OOM/cadence/callbacks PASS\n";
+}

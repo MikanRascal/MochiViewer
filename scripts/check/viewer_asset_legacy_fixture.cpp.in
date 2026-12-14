@@ -1,0 +1,126 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+static long fault=-1, allocations=0;
+void* operator new(std::size_t bytes){if(fault>=0&&allocations++==fault){fault=-1;throw std::bad_alloc();}if(auto p=std::malloc(bytes?bytes:1))return p;throw std::bad_alloc();}
+void operator delete(void* p)noexcept{std::free(p);} void operator delete(void* p,std::size_t)noexcept{std::free(p);}
+using S32=int;using S8=signed char;using U8=unsigned char;using F64Seconds=double;
+struct LLUUID { int value=0;static const LLUUID null;static int serial;void generate(){value=++serial;} };
+const LLUUID LLUUID::null{};int LLUUID::serial=1000;
+using LLAssetID=LLUUID;
+struct LLTransactionID:LLUUID {LLAssetID makeAssetID(LLUUID id)const{return {value+id.value};}};
+@ADMISSION@
+namespace LLAssetType{enum EType{AT_TEXTURE};}
+enum class LLExtStat{NONE};
+using LLStoreAssetCallback=std::function<void(const LLUUID&,void*,S32,LLExtStat)>;
+constexpr int LL_ERR_NOERR=0,LL_ERR_ASSET_REQUEST_UNCERTAIN=-23024;
+constexpr size_t LEGACY_UPLOAD_COUNT=128,LEGACY_UPLOAD_BYTES=32*1024*1024,LEGACY_REQUEST_CHARGE=16384;
+constexpr int MTUBYTES=1200;
+enum{_PREHASH_AssetUploadRequest,_PREHASH_AssetBlock,_PREHASH_TransactionID,_PREHASH_Type,_PREHASH_Tempfile,_PREHASH_StoreLocal,_PREHASH_AssetData};
+struct LLApp{static bool isExiting(){return false;}};
+struct Agent{LLUUID getSecureSessionID(){return {1};}}gAgent;
+struct LLHost{bool valid=true;bool isOk()const{return valid;}};
+struct LLAssetRequest
+{
+    LLUUID id;LLAssetType::EType type;LLStoreAssetCallback mUpCallback;void* mUserData=nullptr;
+    bool mIsPriority=false,mIsUserWaiting=false,mDataSentInFirstPacket=false;size_t mRetainedBytes=0;
+    LLAssetRequest(LLUUID value,LLAssetType::EType kind):id(value),type(kind){}
+    void setTimeout(double){}
+};
+struct LLFileSystem
+{
+    enum Mode{READ,WRITE};static inline std::map<int,std::vector<U8>> files;
+    int id;S32 last=0;
+    LLFileSystem(LLUUID value,LLAssetType::EType,Mode mode):id(value.value){if(mode==WRITE)files[id].clear();}
+    static bool getExists(LLUUID id,LLAssetType::EType){return files.count(id.value);}
+    S32 getSize(){return S32(files[id].size());}
+    bool read(U8* into,S32 size){std::copy_n(files[id].data(),size,into);last=size;return true;}
+    S32 getLastBytesRead(){return last;}
+    bool write(const U8* data,S32 size){files[id].insert(files[id].end(),data,data+size);return true;}
+    bool rename(LLUUID target,LLAssetType::EType){files[target.value]=std::move(files[id]);files.erase(id);id=target.value;return true;}
+};
+using LLFILE=FILE;
+struct LLFile
+{
+    static inline std::string source="FAKE_SOURCE_PAYLOAD";static inline unsigned removed=0;
+    static LLFILE* fopen(const std::string&,const char*){return ::fmemopen(source.data(),source.size(),"rb");}
+    static void remove(const std::string&){++removed;}
+};
+struct Messages
+{
+    unsigned sends=0;bool throwOnSend=false,zeroOnSend=false;std::vector<U8> bytes;bool temp=false,local=false;
+    void newMessageFast(int){bytes.clear();}void nextBlockFast(int){}
+    void addUUIDFast(int,const LLUUID&){}void addS8Fast(int,S8){}
+    void addBOOLFast(int key,bool value){if(key==_PREHASH_Tempfile)temp=value;else local=value;}
+    void addBinaryDataFast(int,const U8* data,S32 size){bytes.assign(data,data+size);}
+    S32 sendReliable(LLHost){++sends;if(throwOnSend)throw std::bad_alloc();return zeroOnSend?0:1;}
+};
+struct LLViewerAssetStorage
+{
+    bool mShutDown=false;LLHost mUpstreamHost;Messages* mMessageSys;
+    std::list<LLAssetRequest*> mPendingUploads;
+    explicit LLViewerAssetStorage(Messages& messages):mMessageSys(&messages){}
+    ~LLViewerAssetStorage(){for(auto p:mPendingUploads)delete p;}
+    LLAdmission tryStoreAssetData(const LLTransactionID&,LLAssetType::EType,const LLStoreAssetCallback&,void*,bool,bool,bool,bool,F64Seconds,size_t);
+    LLAdmission tryStoreAssetData(const std::string&,const LLTransactionID&,LLAssetType::EType,const LLStoreAssetCallback&,void*,bool,bool,bool,F64Seconds,size_t);
+};
+@METHODS@
+static void acknowledge(LLViewerAssetStorage& storage,int status)
+{
+    std::unique_ptr<LLAssetRequest> request(storage.mPendingUploads.front());storage.mPendingUploads.pop_front();
+    if(request->mUpCallback)request->mUpCallback(request->id,request->mUserData,status,LLExtStat::NONE);
+}
+int main()
+{
+    LLTransactionID tid;tid.value=10;unsigned callbacks=0;int last=999;
+    const LLStoreAssetCallback callback=[&](const LLUUID&,void*,S32 status,LLExtStat){++callbacks;last=status;};
+    auto cache=[&](LLViewerAssetStorage& storage,size_t charge=0){return storage.tryStoreAssetData(tid,LLAssetType::AT_TEXTURE,callback,nullptr,true,false,false,false,300,charge);};
+    LLFileSystem::files[11]=std::vector<U8>(16,7);
+    Messages message;LLViewerAssetStorage storage(message);
+    auto admitted=cache(storage);assert(admitted.accepted()&&message.sends==1&&message.bytes.size()==16&&callbacks==0);
+    acknowledge(storage,0);assert(callbacks==1&&last==0);
+    LLFileSystem::files[11]=std::vector<U8>(4096,7);
+    admitted=cache(storage);assert(admitted.accepted()&&message.bytes.empty()&&!storage.mPendingUploads.front()->mDataSentInFirstPacket);acknowledge(storage,0);
+    message.throwOnSend=true;const auto before=callbacks;
+    admitted=cache(storage);assert(admitted.accepted()&&!admitted.retryLater()&&callbacks==before+1&&last==LL_ERR_ASSET_REQUEST_UNCERTAIN&&storage.mPendingUploads.empty());message.throwOnSend=false;
+    message.zeroOnSend=true;const auto zeroBefore=callbacks;
+    admitted=cache(storage);assert(admitted.accepted()&&callbacks==zeroBefore+1&&last==LL_ERR_ASSET_REQUEST_UNCERTAIN&&storage.mPendingUploads.empty());message.zeroOnSend=false;
+    // All allocations before transfer refuse without callback; nothing reports
+    // retryLater after the protocol entry. Inputs are constructed before fault injection.
+    unsigned refusalSites=0;
+    for(long site=0;site<12;++site)
+    {
+        Messages msg;LLViewerAssetStorage owner(msg);const auto cbBefore=callbacks;
+        fault=site;allocations=0;auto result=cache(owner);fault=-1;
+        if(!result.accepted()){++refusalSites;assert(msg.sends==0&&callbacks==cbBefore&&owner.mPendingUploads.empty());}
+        else {assert(msg.sends==1);acknowledge(owner,0);}
+    }
+    assert(refusalSites>=2);
+    for(size_t i=0;i<LEGACY_UPLOAD_COUNT;++i)storage.mPendingUploads.push_back(new LLAssetRequest({0},LLAssetType::AT_TEXTURE));
+    const auto cbBefore=callbacks;const auto sendsBefore=message.sends;
+    assert(cache(storage).code()==LLAdmission::Code::Busy&&callbacks==cbBefore&&message.sends==sendsBefore);
+    for(auto p:storage.mPendingUploads) { delete p; }
+    storage.mPendingUploads.clear();
+    assert(cache(storage,LEGACY_UPLOAD_BYTES).code()==LLAdmission::Code::TooLarge);
+    auto large=new LLAssetRequest({0},LLAssetType::AT_TEXTURE);large->mRetainedBytes=LEGACY_UPLOAD_BYTES-1;storage.mPendingUploads.push_back(large);
+    assert(cache(storage).code()==LLAdmission::Code::Busy);delete large;storage.mPendingUploads.clear();
+    LLFileSystem::files[11].clear();assert(!cache(storage).accepted()&&callbacks==cbBefore);
+    const std::string filename="fake-owned-source.bin";LLFile::removed=0;
+    auto file=[&]{return storage.tryStoreAssetData(filename,tid,LLAssetType::AT_TEXTURE,callback,nullptr,true,false,false,300,0);};
+    assert(file().accepted()&&LLFile::removed==0);acknowledge(storage,0);assert(LLFile::removed==1);
+    message.throwOnSend=true;assert(file().accepted()&&LLFile::removed==1&&last==LL_ERR_ASSET_REQUEST_UNCERTAIN);message.throwOnSend=false;
+    storage.mShutDown=true;assert(file().code()==LLAdmission::Code::Closed&&LLFile::removed==1);
+    std::cout<<"native legacy allocation/refusal/ownership/protocol/uncertain-send/tempfile cases passed\n";
+}

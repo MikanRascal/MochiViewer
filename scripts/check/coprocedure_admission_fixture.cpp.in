@@ -1,0 +1,329 @@
+// Production enqueue, close, reservation and capture lifetime, inert scheduler.
+#include <cassert>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <chrono>
+#include <array>
+#include <algorithm>
+#include <new>
+#include <string>
+#include <utility>
+
+static bool failAllocation = false, denyAllocation = false;
+static std::function<void()> onPauseWait;
+void* operator new(std::size_t bytes)
+{
+    if (denyAllocation || std::exchange(failAllocation, false)) throw std::bad_alloc();
+    if (auto* value = std::malloc(bytes ? bytes : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+using U32 = unsigned;
+using S32 = int;
+struct LLUUID
+{
+    unsigned value = 0;
+    static const LLUUID null;
+    static LLUUID generateNewID() { static unsigned next = 0; return {++next}; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+namespace boost
+{
+struct noncopyable {};
+namespace fibers
+{
+struct mutex { void lock() {} void unlock() {} };
+struct condition_variable
+{
+    void notify_all() {}
+    template<class Lock, class Predicate> void wait(Lock&, Predicate predicate) { if(onPauseWait)onPauseWait();assert(predicate()); }
+};
+
+enum class channel_op_status { success, full, closed, timeout };
+template<class T> struct buffered_channel
+{
+    std::deque<T> items;
+    bool closed = false;
+    std::size_t capacity;
+    explicit buffered_channel(std::size_t ring) : capacity(ring - 1) {}
+    channel_op_status try_push(const T& item)
+    {
+        if (closed) return channel_op_status::closed;
+        if (items.size() == capacity) return channel_op_status::full;
+        items.push_back(item);
+        return channel_op_status::success;
+    }
+    void close() { closed = true; }
+    template<class Duration>channel_op_status pop_wait_for(T& result,Duration)
+    {if(items.empty())return channel_op_status::closed;result=std::move(items.front());items.pop_front();return channel_op_status::success;}
+};
+}
+}
+namespace boost { namespace this_fiber { inline void yield() { assert(false); } } }
+
+namespace LLCore { struct HttpRequest { using policy_t = unsigned; }; }
+namespace LLCoreHttpUtil { struct HttpCoroutineAdapter { using ptr_t = std::shared_ptr<int>; }; }
+using LLTempBoundListener = int;
+class LLCoprocedurePool;
+struct LLCoprocedureManager
+{
+    @KIND@
+    using CoProcedure_t = std::function<void(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&, const LLUUID&)>;
+    @FACTORY@
+    LLCoprocedurePool* target = nullptr;
+    static LLCoprocedureManager& instance() { static LLCoprocedureManager manager; return manager; }
+    LLAdmission enqueueCoprocedure(const std::string&, const std::string&, WorkClass, const CoProcedure_t&, size_t);
+    LLAdmission enqueueCoprocedure(const std::string&, const std::string&, WorkClass, size_t, const CoProcedureFactory&);
+};
+struct LLCoros{struct Stop:std::exception{};};
+struct NullLog{template<class T>NullLog&operator<<(const T&){return*this;}};
+#define LL_WARNS(...) NullLog()
+#define LL_INFOS(...) NullLog()
+#define LL_ENDL 0
+@POOL@
+// The scheduler/constructor is independently covered by http-pool-policy.
+LLCoprocedurePool::LLCoprocedurePool(const std::string& name, size_t size, size_t ring,
+    LLCore::HttpRequest::policy_t policy)
+    : mPoolName(name), mPoolSize(size), mQueueSize(ring),
+      mPendingCoprocs(std::make_shared<CoprocQueue_t>(ring)), mHTTPPolicy(policy) {}
+LLCoprocedurePool::~LLCoprocedurePool() = default;
+@ENQUEUE@
+@CLOSE@
+@WORKER@
+LLAdmission LLCoprocedureManager::enqueueCoprocedure(const std::string&, const std::string& name,
+    WorkClass kind, const CoProcedure_t& proc, size_t bytes)
+{
+    const auto copy = [&proc]() -> CoProcedure_t { return proc; };
+    return enqueueCoprocedure("fixture", name, kind, bytes, copy);
+}
+LLAdmission LLCoprocedureManager::enqueueCoprocedure(const std::string&, const std::string& name,
+    WorkClass kind, size_t bytes, const CoProcedureFactory& construct)
+{
+    return target->enqueueCoprocedure(name, kind, construct, bytes);
+}
+static LLAdmission enqueue(LLCoprocedurePool& pool, const std::string& name,
+    const LLCoprocedureManager::CoProcedure_t& proc, size_t bytes)
+{
+    const auto copy = [&proc]() -> LLCoprocedureManager::CoProcedure_t { return proc; };
+    return pool.enqueueCoprocedure(name, LLCoprocedureManager::WorkClass::Write, copy, bytes);
+}
+struct AISAPI
+{
+    @COMMANDS@
+    using completion_t = std::function<void(const LLUUID&)>;
+    static LLAdmission EnqueueAISCommand(const std::string&, const LLCoprocedureManager::CoProcedureFactory&, size_t, COMMAND_TYPE);
+    static LLAdmission RemoveItem(const LLUUID&, const completion_t& callback)
+    {
+        const auto construct = [&]() -> LLCoprocedureManager::CoProcedure_t
+        {
+            return [callback](auto&, const LLUUID&) { if (callback) callback(LLUUID::null); };
+        };
+        return EnqueueAISCommand("fixture", construct, 1, REMOVEITEM);
+    }
+};
+@AISENQUEUE@
+template<class T> using LLPointer = std::shared_ptr<T>;
+struct LLInventoryObject { LLUUID getUUID() const { return {900}; } };
+struct LLInventoryCallback
+{
+    unsigned calls = 0;
+    void fire(const LLUUID&) { ++calls; }
+};
+static void doInventoryCb(LLPointer<LLInventoryCallback> callback, const LLUUID& id)
+{
+    if (callback) callback->fire(id);
+}
+namespace boost
+{
+    struct Placeholder {};
+    static auto bind(void (*)(LLPointer<LLInventoryCallback>, const LLUUID&),
+                     LLPointer<LLInventoryCallback> callback, Placeholder)
+    {
+        return [callback](const LLUUID& id) { doInventoryCb(callback, id); };
+    }
+}
+static boost::Placeholder _1;
+struct LLInventoryCopyPacer
+{
+    static bool hasPendingCopyFrom(const LLUUID&) { return false; }
+};
+struct Inventory
+{
+    unsigned deleted = 0;
+    bool allocationFault = false;
+    void onObjectDeletedFromServer(const LLUUID&)
+    {
+        if (allocationFault) throw std::bad_alloc();
+        ++deleted;
+    }
+} gInventory;
+@COMMITHELPER@
+@REMOVECALLER@
+
+struct Events { unsigned fired = 0; unsigned released = 0; };
+struct Owner
+{
+    Events& events;
+    explicit Owner(Events& value) : events(value) {}
+    ~Owner() { ++events.released; }
+};
+static auto operation(Events& events)
+{
+    return [owner = std::make_shared<Owner>(events)](auto&, const LLUUID&)
+    {
+        ++owner->events.fired;
+    };
+}
+static void finish(LLCoprocedurePool& pool)
+{
+    LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter;
+    while (!pool.mPendingCoprocs->items.empty())
+    {
+        // A detached active operation keeps its reservation, as the actual
+        // invoker's local QueuedCoproc does. No callback is released by pop.
+        auto active = pool.mPendingCoprocs->items.front();
+        pool.mPendingCoprocs->items.pop_front();
+        --pool.mQuota->pending;
+        active->mProc(adapter, active->mId);
+    }
+}
+struct CopyFault
+{
+    bool* fail;
+    explicit CopyFault(bool& flag) : fail(&flag) {}
+    CopyFault(const CopyFault& other) : fail(other.fail) { if (*fail) throw std::bad_alloc(); }
+    void operator()(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&, const LLUUID&) const {}
+};
+
+int main()
+{
+    using Code = LLAdmission::Code;
+    LLCoprocedurePool pool("fixture", 1, 4, 19);
+    Events oldEvents, refusedEvents;
+    LLCoprocedureManager::CoProcedure_t original = operation(oldEvents);
+    LLCoprocedureManager::CoProcedure_t refused = operation(refusedEvents);
+    const auto source = LLUUID{900};
+    assert(enqueue(pool, "fixture", original, 1).accepted());
+    assert(pool.mPendingCoprocs->items.back()->mKind == LLCoprocedureManager::WorkClass::Write);
+    assert(enqueue(pool, "fixture", original, 1).accepted());
+    assert(enqueue(pool, "fixture", original, 1).accepted());
+    const auto bytes = pool.mQuota->bytes;
+    failAllocation = true;
+    const auto busy = enqueue(pool, "fixture", refused, 1);
+    assert(busy.code() == Code::Busy && busy.id().value == 0);
+    assert(failAllocation); // No allocation/callback clone when capacity is absent.
+    failAllocation = false;
+    assert(source.value == 900 && refusedEvents.fired == 0 && refusedEvents.released == 0);
+    assert(pool.mQuota->bytes == bytes && pool.mQuota->count == 3 && pool.mQuota->pending == 3);
+    auto active = pool.mPendingCoprocs->items.front();
+    pool.mPendingCoprocs->items.pop_front();
+    --pool.mQuota->pending;
+    assert(enqueue(pool, "fixture", refused, 1).code() == Code::Busy);
+    LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter;
+    active->mProc(adapter, active->mId);
+    active.reset();
+    assert(enqueue(pool, "fixture", refused, 1).accepted());
+    finish(pool);
+    assert(pool.mQuota->count == 0 && pool.mQuota->bytes == 0);
+    assert(oldEvents.fired == 3 && refusedEvents.fired == 1);
+    assert(oldEvents.released == 0 && refusedEvents.released == 0);
+
+    // Count permits work, byte quota independently refuses it.
+    assert(enqueue(pool, "fixture", original, 20 * 1024 * 1024).accepted());
+    assert(enqueue(pool, "fixture", refused, 20 * 1024 * 1024).code() == Code::Busy);
+    finish(pool);
+    assert(enqueue(pool, "fixture", original, size_t(-1)).code() == Code::TooLarge);
+    assert(pool.mQuota->count == 0 && pool.mQuota->bytes == 0);
+
+    // Both pre-construction allocation and callback-copy faults roll back quota.
+    failAllocation = true;
+    assert(enqueue(pool, "fixture", original, 1).code() == Code::AllocationDeferred);
+    assert(!failAllocation && pool.mQuota->count == 0 && pool.mQuota->bytes == 0);
+    bool copyFails = false;
+    LLCoprocedureManager::CoProcedure_t copyFault{CopyFault(copyFails)};
+    copyFails = true;
+    assert(enqueue(pool, "fixture", copyFault, 1).code() == Code::AllocationDeferred);
+    assert(pool.mQuota->count == 0 && pool.mQuota->bytes == 0);
+    copyFails = false;
+    assert(enqueue(pool, "fixture", copyFault, 1).accepted());
+    finish(pool);
+
+    // Closed channel at handoff: retain all original owners, release provisional quota.
+    pool.mPendingCoprocs->close();
+    assert(enqueue(pool, "fixture", refused, 1).code() == Code::Closed);
+    assert(pool.mQuota->count == 0 && pool.mQuota->bytes == 0);
+    assert(refusedEvents.fired == 1 && refusedEvents.released == 0);
+    pool.close();
+    pool.close();
+    failAllocation = true;
+    assert(enqueue(pool, "fixture", refused, 1).code() == Code::Closed);
+    assert(failAllocation);
+    failAllocation = false;
+    assert(pool.mPendingCoprocs->items.empty());
+    std::cout << "production pool admission PASS: count/bytes/active/full/closed/allocation/callback ownership\n";
+
+    LLCoprocedurePool sourcePool("fixture", 1, 4, 19);
+    LLCoprocedureManager::instance().target = &sourcePool;
+    for (unsigned i = 0; i < 3; ++i)
+        assert(enqueue(sourcePool, "fixture", original, 1).accepted());
+    auto sourceObject = std::make_shared<LLInventoryObject>();
+    auto sourceCallback = std::make_shared<LLInventoryCallback>();
+    assert(remove_inventory_item(sourceObject, sourceCallback, true).code() == Code::Busy);
+    assert(gInventory.deleted == 0 && sourceCallback->calls == 0);
+    assert(sourceObject->getUUID().value == 900 && sourcePool.mQuota->count == 3);
+    finish(sourcePool);
+    assert(remove_inventory_item(sourceObject, sourceCallback, true).accepted());
+    assert(gInventory.deleted == 1 && sourceCallback->calls == 0);
+    finish(sourcePool);
+    finish(sourcePool);
+    assert(sourceCallback->calls == 1 && sourcePool.mQuota->count == 0);
+    gInventory.allocationFault = true;
+    assert(remove_inventory_item(sourceObject, sourceCallback, true).accepted());
+    assert(gInventory.deleted == 1 && sourcePool.mQuota->count == 1);
+    finish(sourcePool);
+    assert(sourceCallback->calls == 2 && sourcePool.mQuota->count == 0);
+    sourcePool.close();
+    assert(remove_inventory_item(sourceObject, sourceCallback, true).code() == Code::Closed);
+    assert(gInventory.deleted == 1 && sourceCallback->calls == 2);
+    assert(sourceObject->getUUID().value == 900);
+    std::cout << "production AIS handoff and immediate-delete caller PASS: busy/closed preserve original model/callback\n";
+    // The actual worker retains an uncertain mutation in its existing active
+    // frame; pending closures/byte credits survive, and shutdown does not start
+    // another queued mutation. The pause boundary verifies ownership under OOM.
+    {
+        LLCoprocedurePool retained("hold",1,4,19);
+        unsigned attempted=0;
+        LLCoprocedureManager::CoProcedure_t uncertain=[&](auto&,const LLUUID&)
+        {++attempted;denyAllocation=true;throw std::bad_alloc();};
+        for(unsigned i=0;i<3;++i)assert(enqueue(retained,"hold",uncertain,1024).accepted());
+        const auto before=retained.mQuota->bytes;
+        onPauseWait=[&]
+        {
+            assert(attempted==1&&retained.mQuota->count==3&&retained.mQuota->pending==2
+                &&retained.mQuota->active==1&&retained.mQuota->pausedWrites==1&&retained.mQuota->bytes==before);
+            assert(enqueue(retained,"hold",uncertain,1024).code()==Code::Busy);
+            retained.close();
+        };
+        LLCoprocedurePool::coprocedureInvokerCoro(retained.mQuota,retained.mPendingCoprocs,{});
+        denyAllocation=false;onPauseWait={};
+        assert(attempted==1&&!retained.mQuota->pausedWrites&&!retained.mQuota->active);
+        assert(retained.mQuota->count==2&&retained.mPendingCoprocs->items.size()==2);
+    }
+    {
+        LLCoprocedurePool reads("read",1,4,19);unsigned attempted=0;
+        auto construct=[&]()->LLCoprocedureManager::CoProcedure_t
+        {return[&](auto&,const LLUUID&){++attempted;throw std::bad_alloc();};};
+        assert(reads.enqueueCoprocedure("read",LLCoprocedureManager::WorkClass::Read,construct,1).accepted());
+        LLCoprocedurePool::coprocedureInvokerCoro(reads.mQuota,reads.mPendingCoprocs,{});
+        assert(attempted==1&&!reads.mQuota->count&&!reads.mQuota->bytes&&!reads.mQuota->active);
+    }
+    std::cout<<"actual worker uncertain write ownership/shutdown/read release PASS\n";
+
+}

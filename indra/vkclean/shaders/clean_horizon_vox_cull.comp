@@ -1,0 +1,199 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// vkclean - GPU compute filter selecting large static authored objects whose center falls
+// inside a 64x64x256 m horizon chunk (direct authored-mesh HLOD harvesting, v3).
+
+layout(local_size_x = 64) in;
+
+struct Instance {
+    mat4 model_matrix;
+    vec4 aabb_min;
+    vec4 aabb_max;
+    vec4 tint;
+    mat4 uv_matrix;
+    uint lod_group_id;
+    uint material_id;
+    uint flags;
+    uint skin_id;
+    vec4 spin_axis;
+    vec4 spin_pivot;
+};
+
+struct SlotInfo {
+    uint first_index;
+    uint index_count;
+    int  base_vertex;
+    uint has_weights;
+    uint vert_count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct LodGroup { uint slot[4]; };
+
+struct HarvestJob {
+    uint inst_id;
+    uint first_index;
+    uint tri_count;
+    int  base_vertex;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+#define LOD_SENTINEL 0xFFFFFFFFu
+
+layout(std430, set = 0, binding = 0) readonly  buffer Instances { Instance   instances[]; };
+layout(std430, set = 0, binding = 1) readonly  buffer Slots     { SlotInfo   slots[]; };
+layout(std430, set = 0, binding = 2) readonly  buffer LodGroups { LodGroup   lod_groups[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Jobs      { HarvestJob jobs[]; };
+layout(std430, set = 0, binding = 4) coherent  buffer JobCount  { uint       count[]; };
+
+layout(push_constant) uniform HorizonVoxCullPush {
+    vec4  chunk_min;  // xyz agent-space chunk min, w = bitcast(inst_count)
+    vec4  chunk_max;  // xyz agent-space chunk max, w = bitcast(max_jobs)
+    uvec4 flags;      // x = max_slots, y = max_groups, z = min_extent_mm, w = 0
+} pc;
+
+void main()
+{
+    const uint id = gl_GlobalInvocationID.x;
+    const uint inst_count = floatBitsToUint(pc.chunk_min.w);
+    if (id >= inst_count) return;
+
+    const Instance inst = instances[id];
+    if (inst.lod_group_id == LOD_SENTINEL || inst.lod_group_id >= pc.flags.y) return;
+
+    // Keep large static world architecture and foliage canopies:
+    // skip rigged (1), HUD (8), terrain (32), attached (512), water (2048),
+    // invisiprim (65536), sysavi (131072), flexi (524288).
+    // Linden vegetation (32768) and alpha-blend/mask trees pass into Pass 2 where foliage
+    // canopies are routed to compact impostor clusters instead of solid triangle soup.
+    if ((inst.flags & (1u | 8u | 32u | 512u | 2048u | 65536u | 131072u | 524288u)) != 0u) return;
+
+    // Transform local AABB corners to agent space.
+    const vec3 lmin = inst.aabb_min.xyz;
+    const vec3 lmax = inst.aabb_max.xyz;
+    vec3 wmin = vec3( 1e30);
+    vec3 wmax = vec3(-1e30);
+    for (int i = 0; i < 8; ++i)
+    {
+        const vec3 corner = vec3(((i & 1) != 0) ? lmax.x : lmin.x,
+                                 ((i & 2) != 0) ? lmax.y : lmin.y,
+                                 ((i & 4) != 0) ? lmax.z : lmin.z);
+        const vec3 wp = (inst.model_matrix * vec4(corner, 1.0)).xyz;
+        wmin = min(wmin, wp);
+        wmax = max(wmax, wp);
+    }
+
+    // Assign each object to the single chunk containing its XY center so cross-chunk buildings
+    // and roads are never duplicated across adjacent chunks.
+    const vec2 center = (wmin.xy + wmax.xy) * 0.5;
+    if (center.x < pc.chunk_min.x || center.x >= pc.chunk_max.x ||
+        center.y < pc.chunk_min.y || center.y >= pc.chunk_max.y)
+        return;
+    if (wmax.z < pc.chunk_min.z || wmin.z > pc.chunk_max.z)
+        return;
+
+    // Size filter: keep buildings, modular wall/roof panels (>= 1.25 x 0.70 m), roads, bridges,
+    // billboards, and trees; skip small thin clutter (chairs, lamps, posts, grass tufts).
+    const vec3 ext = wmax - wmin;
+    const float max_dim = max(ext.x, max(ext.y, ext.z));
+    const float min_dim = min(ext.x, min(ext.y, ext.z));
+    const float mid_dim = (ext.x + ext.y + ext.z) - max_dim - min_dim;
+    const bool is_alpha_or_veg = ((inst.flags & (2u | 4u | 32768u)) != 0u);
+    const bool modular_arch = (!is_alpha_or_veg) && (max_dim >= 1.25) && (mid_dim >= 0.70);
+    const float min_ext = is_alpha_or_veg ? 1.65 : (float(pc.flags.z) * 0.001);
+    if (!modular_arch && max_dim < min_ext)
+        return;
+
+    // Smart LOD selection:
+    // - Low-poly prims/meshes (HIGH <= 150 tris): take HIGH directly.
+    // - Standard SL buildings and sculpted roads: prefer MEDIUM (64..2000 tris) when it is not
+    //   a creator-cheated Land-Impact stub (HIGH/MEDIUM <= 12x), keeping raw chunk triangle
+    //   counts compact (~4-10k) without mangling or dropping roads during simplification.
+    // - Creator LI-cheated skyscrapers (MEDIUM < 64 tris or > 12x drop): fall back to HIGH
+    //   (<= 6000 tris) so jagged full-height MEDIUM spikes are never baked.
+    const LodGroup lg = lod_groups[inst.lod_group_id];
+    const uint sHi  = lg.slot[3];
+    const uint sMed = lg.slot[2];
+    const uint icHi  = (sHi  != LOD_SENTINEL && sHi  < pc.flags.x) ? slots[sHi ].index_count : 0u;
+    const uint icMed = (sMed != LOD_SENTINEL && sMed < pc.flags.x) ? slots[sMed].index_count : 0u;
+
+    uint chosen = LOD_SENTINEL;
+    if (icHi >= 3u && icHi <= 450u)
+    {
+        chosen = sHi;
+    }
+    else if (icMed >= 192u && icMed <= 6000u && (icHi == 0u || icHi <= icMed * 12u))
+    {
+        chosen = sMed;
+    }
+    else if (icHi >= 3u && icHi <= 18000u)
+    {
+        chosen = sHi;
+    }
+    else
+    {
+        const uint pref[4] = uint[4](2u, 1u, 3u, 0u);
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint s = lg.slot[pref[i]];
+            if (s != LOD_SENTINEL && s < pc.flags.x)
+            {
+                const uint ic = slots[s].index_count;
+                if (ic >= 3u && ic <= 18000u)
+                {
+                    chosen = s;
+                    break;
+                }
+            }
+        }
+    }
+    if (chosen == LOD_SENTINEL)
+    {
+        const uint pref[4] = uint[4](2u, 1u, 3u, 0u);
+        uint bestIc = 0xFFFFFFFFu;
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint s = lg.slot[pref[i]];
+            if (s != LOD_SENTINEL && s < pc.flags.x)
+            {
+                const uint ic = slots[s].index_count;
+                if (ic >= 3u && ic < bestIc)
+                {
+                    bestIc = ic;
+                    chosen = s;
+                }
+            }
+        }
+    }
+    if (chosen == LOD_SENTINEL) return;
+
+    const SlotInfo si = slots[chosen];
+    if (si.base_vertex < 2 || si.index_count < 3u) return;
+
+    const uint max_jobs   = floatBitsToUint(pc.chunk_max.w);
+    const uint total_tris = min(si.index_count / 3u, 24000u);
+    const uint slice_max  = 6000u;
+    const uint n_slices   = (total_tris + slice_max - 1u) / slice_max;
+    const uint dst        = atomicAdd(count[0], n_slices);
+    for (uint s = 0u; s < n_slices; ++s)
+    {
+        if (dst + s >= max_jobs)
+            break;
+        const uint tri_off = s * slice_max;
+        HarvestJob job;
+        job.inst_id     = id;
+        job.first_index = si.first_index + tri_off * 3u;
+        job.tri_count   = min(total_tris - tri_off, slice_max);
+        job.base_vertex = si.base_vertex;
+        job.flags       = inst.flags;
+        job._pad0       = 0u;
+        job._pad1       = 0u;
+        job._pad2       = 0u;
+        jobs[dst + s]   = job;
+    }
+}

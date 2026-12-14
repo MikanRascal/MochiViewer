@@ -1,0 +1,567 @@
+// Actual changed producer bodies. UI/model/network are controlled boundaries.
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <cstdlib>
+#include <new>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+bool denyAllocation=false;
+void* operator new(std::size_t bytes)
+{ if(denyAllocation) throw std::bad_alloc(); if(auto* p=std::malloc(bytes?bytes:1)) return p; throw std::bad_alloc(); }
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer,std::size_t) noexcept { std::free(pointer); }
+struct LLUUID
+{
+    unsigned value=0;
+    LLUUID()=default; explicit LLUUID(unsigned v):value(v) {}
+    bool isNull() const { return !value; } bool notNull() const { return value; }
+    bool operator==(LLUUID v) const { return value==v.value; }
+    bool operator!=(LLUUID v) const { return value!=v.value; }
+    bool operator<(LLUUID v) const { return value<v.value; }
+    std::string asString() const { return std::to_string(value); }
+    static LLUUID generateNewID() { static unsigned next=100000; return LLUUID(++next); }
+    static const LLUUID null, tnull;
+};
+inline const LLUUID LLUUID::null{}, LLUUID::tnull{};
+using LLTransactionID=LLUUID;
+@ADMISSION@
+using U32=unsigned; using S32=int; using F32=float; using F64=double; using U8=unsigned char;
+using MASK=unsigned;
+using uuid_vec_t=std::vector<LLUUID>; using uuid_set_t=std::set<LLUUID>;
+struct LLRefCount
+{
+    mutable unsigned refs=0;
+    LLRefCount()=default; LLRefCount(const LLRefCount&) {}
+    virtual ~LLRefCount()=default;
+    void ref() const { ++refs; } void unref() const { assert(refs); if (!--refs) delete this; }
+};
+template<class T> struct LLPointer
+{
+    T* value=nullptr;
+    LLPointer()=default; LLPointer(T* p):value(p) { if (value) value->ref(); }
+    LLPointer(const LLPointer& p):LLPointer(p.value) {}
+    template<class U> LLPointer(const LLPointer<U>& p):LLPointer(p.get()) {}
+    ~LLPointer() { if (value) value->unref(); }
+    LLPointer& operator=(const LLPointer& p) { auto* next=p.value; if (next) next->ref(); if (value) value->unref(); value=next; return *this; }
+    LLPointer& operator=(T* next) { return *this=LLPointer(next); }
+    T* get() const { return value; } T* operator->() const { return value; }
+    operator T*() const { return value; }
+};
+template<class T> using LLConstPointer=LLPointer<const T>;
+@CALLBACK_BASE@
+using inventory_func_type=std::function<void(const LLUUID&)>;
+using nullary_func_type=std::function<void()>;
+void no_op() {}
+@CALLBACK_FUNCTION@
+namespace boost { using std::bind; }
+inline auto _1=std::placeholders::_1; inline auto _2=std::placeholders::_2;
+struct LLSD
+{
+    std::map<std::string,LLSD> fields; std::string text; LLUUID uuid;
+    LLSD()=default; LLSD(const LLUUID& v):uuid(v) {} LLSD(const std::string& v):text(v) {} LLSD(const char* v):text(v) {}
+    LLSD& operator[](const std::string& name) { return fields[name]; }
+    const LLSD& operator[](const std::string& name) const { static LLSD empty; auto found=fields.find(name); return found==fields.end()?empty:found->second; }
+    LLSD& with(const std::string& name,const LLSD& value) { fields[name]=value; return *this; }
+    std::string asString() const { return text; } LLUUID asUUID() const { return uuid; }
+};
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_INFOS(...) Log()
+#define LL_DEBUGS(...) Log()
+#define LL_WARNS(...) Log()
+#define LL_ERRS(...) Log()
+#define LL_ENDL 0
+#define LL_NEWLINE 0
+#define LOG_CLASS(name)
+#define llassert(expr) assert(expr)
+std::string llformat(const char*,unsigned value) { return std::to_string(value); }
+struct LLStringUtil
+{
+    using format_map_t=std::map<std::string,std::string>;
+    static void trim(std::string&) {}
+};
+
+// The queue, inventory, UDP and UI below are inert dependency boundaries. The
+// namespace, admission body, callbacks and compatibility wrappers are extracted
+// from production for every run. No viewer/server write path is executed.
+namespace LLFolderType { enum EType { FT_NONE, FT_MARKETPLACE_STOCK, FT_OUTFIT }; }
+constexpr int PERM_COPY=1, LL_ERR_NOERR=0, LL_DEFAULT_RELIABLE_RETRIES=3;
+constexpr float LL_PING_BASED_TIMEOUT_DUMMY=1.f;
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;
+size_t llAdmissionPayloadBytes(const LLSD& sd) { return 128+sd.text.capacity(); }
+struct Permissions
+{
+    bool copy=true; LLUUID owner{9};
+    bool allowOperationBy(int,LLUUID,LLUUID) const { return copy; }
+    LLUUID getOwner() const { return owner; }
+};
+struct LLInventoryObject:LLRefCount
+{
+    LLUUID id,parent; std::string name="source";
+    LLInventoryObject()=default;
+    LLInventoryObject(LLUUID i,LLUUID p):id(i),parent(p) {}
+    const LLUUID& getUUID() const { return id; }
+    const LLUUID& getParentUUID() const { return parent; }
+    void setParent(LLUUID p) { parent=p; }
+    std::string getName() const { return name; }
+    LLSD asLLSD() const { return LLSD(name); }
+};
+struct LLInventoryCategory:LLInventoryObject { using LLInventoryObject::LLInventoryObject; };
+struct LLViewerInventoryCategory:LLInventoryCategory
+{
+    LLFolderType::EType type=LLFolderType::FT_NONE;
+    using LLInventoryCategory::LLInventoryCategory;
+    LLViewerInventoryCategory(const LLViewerInventoryCategory* p):LLViewerInventoryCategory(*p) {}
+    LLFolderType::EType getPreferredType() const { return type; }
+    bool acceptItem(LLInventoryObject*) const { return true; }
+};
+struct LLInventoryItem:LLInventoryObject { using LLInventoryObject::LLInventoryObject; };
+struct LLViewerInventoryItem:LLInventoryItem
+{
+    Permissions perms; LLViewerInventoryItem* linkedItem=nullptr; LLViewerInventoryCategory* linkedCategory=nullptr;
+    using LLInventoryItem::LLInventoryItem;
+    LLViewerInventoryItem(const LLViewerInventoryItem* p):LLViewerInventoryItem(*p) {}
+    const Permissions& getPermissions() const { return perms; }
+    LLViewerInventoryItem* getLinkedItem() const { return linkedItem; }
+    LLViewerInventoryCategory* getLinkedCategory() const { return linkedCategory; }
+};
+using Code=LLAdmission::Code;
+std::vector<Code> createCodes, copyCodes, graphCodes;
+bool synchronousFolders=false, throwCreateAfter=false, throwCopyAfter=false;
+unsigned createAttempts=0,copyAttempts=0,graphAttempts=0;
+LLInventoryCallback* refusedCopy=nullptr;
+struct FolderCall { LLUUID parent; LLFolderType::EType type; inventory_func_type cb; };
+std::vector<FolderCall> folderCalls;
+struct CopyCall { LLUUID source,parent; LLPointer<LLInventoryCallback> cb; };
+std::vector<CopyCall> copyCalls;
+struct GraphCall { LLUUID source,parent; LLPointer<LLInventoryCallback> cb; bool preserveType,moveNoCopy; };
+std::vector<GraphCall> graphCalls;
+LLInventoryCallback* refusedGraph=nullptr;
+Code take(std::vector<Code>& codes) { if(codes.empty()) return Code::Accepted; Code c=codes.front(); codes.erase(codes.begin()); return c; }
+LLAdmission answer(Code code) { return code==Code::Accepted?LLAdmission::admitted():LLAdmission::refused(code); }
+struct LLInventoryModel
+{
+    struct LLCategoryUpdate { LLCategoryUpdate(LLUUID,int,bool=true) {} };
+    std::map<LLUUID,LLPointer<LLViewerInventoryCategory>> folders;
+    std::map<LLUUID,LLPointer<LLViewerInventoryItem>> items;
+    unsigned notifications=0,accounts=0,localMoves=0;
+    LLViewerInventoryCategory* getCategory(LLUUID id) { auto p=folders.find(id); return p==folders.end()?nullptr:p->second.get(); }
+    LLViewerInventoryItem* getItem(LLUUID id) { auto p=items.find(id); return p==items.end()?nullptr:p->second.get(); }
+    LLInventoryObject* getObject(LLUUID id) { if(auto* p=getCategory(id)) return p; return getItem(id); }
+    bool isObjectDescendentOf(LLUUID id,LLUUID parent)
+    {
+        for(unsigned i=0;i<32 && id.notNull();++i) { if(id==parent) return true; auto* object=getObject(id); if(!object) break; id=object->parent; }
+        return false;
+    }
+    LLAdmission createNewCategory(LLUUID parent,LLFolderType::EType type,const std::string&,const inventory_func_type& cb)
+    {
+        ++createAttempts; const auto code=take(createCodes);
+        if(code!=Code::Accepted) return answer(code);
+        folderCalls.push_back({parent,type,cb});
+        if(synchronousFolders)
+        {
+            auto id=LLUUID::generateNewID(); auto* folder=new LLViewerInventoryCategory(id,parent); folder->type=type; folders[id]=folder; cb(id);
+        }
+        if(throwCreateAfter) throw std::bad_alloc();
+        return LLAdmission::admitted();
+    }
+    void accountForUpdate(const LLCategoryUpdate&) { ++accounts; }
+    void moveObject(LLUUID id,LLUUID destination) { ++localMoves; getObject(id)->parent=destination; }
+    void notifyObservers() { ++notifications; }
+} gInventory;
+bool can_move_to_marketplace(LLInventoryItem*,std::string&,bool) { return true; }
+bool has_correct_permissions_for_sale(LLInventoryCategory*,std::string&) { return true; }
+bool quotaAllowed=true;
+bool can_move_folder_to_marketplace(const LLInventoryCategory*,LLInventoryCategory*,LLInventoryCategory*,std::string&,int,bool,bool) { return quotaAllowed; }
+bool can_move_item_to_marketplace(const LLInventoryCategory*,LLInventoryCategory*,LLInventoryItem*,std::string&,int,bool) { return quotaAllowed; }
+LLUUID nested_parent_id(LLUUID,int) { return LLUUID(101); }
+int depth_nesting_in_marketplace(LLUUID id)
+{
+    if(id==LLUUID(100)) return 0;
+    if(id==LLUUID(101)) return 1;
+    return gInventory.isObjectDescendentOf(id,LLUUID(100))?2:-1;
+}
+unsigned destructiveConsistency=0;
+void update_marketplace_category(LLUUID,bool destructive=true) { if(destructive) ++destructiveConsistency; }
+void open_marketplace_listings() {}
+bool inventory_operation_admitted(const LLAdmission& a) { return a.accepted(); }
+LLAdmission copy_inventory_category(LLInventoryModel*,LLViewerInventoryCategory*,LLUUID,LLUUID,bool)
+{ ++graphAttempts; return answer(take(graphCodes)); }
+// A fixed weak root-receipt callback is the only capture the real graph owns.
+// Its bounded recursive implementation is exercised by the companion canonical
+// inventory-folder-copy-admission check, not emulated as terminal success here.
+struct LLInventoryFolderCopySource
+{
+    static LLAdmission start(LLInventoryModel*,LLUUID source,LLUUID parent,LLUUID,bool moveNoCopy,
+        const inventory_func_type&,const LLPointer<LLInventoryCallback>& cb,bool preserveType,bool=false)
+    {
+        ++graphAttempts; auto code=take(graphCodes);
+        if(code!=Code::Accepted) { if(refusedGraph) assert(refusedGraph==cb.get()); refusedGraph=cb.get(); return answer(code); }
+        if(refusedGraph) assert(refusedGraph==cb.get());
+        graphCalls.push_back({source,parent,cb,preserveType,moveNoCopy}); return LLAdmission::admitted();
+    }
+};
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID source,LLUUID parent,const std::string&,const LLPointer<LLInventoryCallback>& cb)
+{
+    ++copyAttempts; auto code=take(copyCodes);
+    if(code!=Code::Accepted) { if(refusedCopy) assert(refusedCopy==cb.get()); refusedCopy=cb.get(); return answer(code); }
+    if(refusedCopy) assert(refusedCopy==cb.get());
+    copyCalls.push_back({source,parent,cb}); if(throwCopyAfter) throw std::bad_alloc(); return LLAdmission::admitted();
+}
+struct Region {} region;
+struct Agent
+{
+    LLUUID id{1},session{2};
+    LLUUID getID() const { return id; } LLUUID getSessionID() const { return session; }
+    LLUUID getGroupID() const { return LLUUID(3); } Region* getRegion() { return &region; } int getRegionHost() { return 1; }
+} gAgent;
+bool gDisconnected=false;
+const char* _PREHASH_MoveInventoryFolder="MoveInventoryFolder";
+const char* _PREHASH_MoveInventoryItem="MoveInventoryItem";
+const char* _PREHASH_AgentData="AgentData"; const char* _PREHASH_AgentID="AgentID";
+const char* _PREHASH_SessionID="SessionID"; const char* _PREHASH_InventoryData="InventoryData";
+const char* _PREHASH_FolderID="FolderID"; const char* _PREHASH_ParentID="ParentID";
+const char* _PREHASH_ItemID="ItemID";
+struct Message
+{
+    struct Call { void(*cb)(void**,int); void** cookie; };
+    std::vector<Call> calls; int sendResult=100; bool buildOOM=false,sendOOM=false;
+    std::string message; LLUUID item,folder;
+    void newMessageFast(const char* name) { if(buildOOM) throw std::bad_alloc(); message=name; }
+    void nextBlockFast(const char*) {}
+    void addUUIDFast(const char* key,LLUUID id) { if(key==_PREHASH_ItemID) item=id; if(key==_PREHASH_FolderID) folder=id; }
+    void addBOOL(const char*,bool) {} void addString(const char*,const char*) {}
+    int sendReliable(int,int,bool,float,void(*cb)(void**,int),void** cookie)
+    { calls.push_back({cb,cookie}); if(sendOOM) throw std::bad_alloc(); return sendResult; }
+} message, *gMessageSystem=&message;
+F64 now=0;
+struct LLFrameTimer { static F64 getTotalSeconds() { return now; } };
+struct LLUploadQueue
+{
+    struct Job
+    {
+        std::string mName; size_t mRetainedBytes=0;
+        std::function<LLAdmission(std::function<void()>)> mAfter;
+    };
+    struct Held { Job job; bool done=false,paused=false; unsigned failures=0; };
+    std::vector<std::shared_ptr<Held>> jobs;
+    size_t cap=56,bytes=0; bool submitOOM=false;
+    static LLUploadQueue& instance() { static LLUploadQueue q; return q; }
+    LLAdmission submit(const Job& job)
+    {
+        if(submitOOM) throw std::bad_alloc();
+        if(jobs.size()>=cap || bytes+job.mRetainedBytes>LL_ADMISSION_BYTE_LIMIT) return LLAdmission::refused(Code::Busy);
+        auto entry=std::make_shared<Held>(); entry->job=job; jobs.push_back(entry); bytes+=job.mRetainedBytes; return LLAdmission::admitted();
+    }
+    void tick()
+    {
+        for(auto& held:jobs) if(!held->done && !held->paused)
+        {
+            auto result=held->job.mAfter([weak=std::weak_ptr<Held>(held)] { if(auto p=weak.lock()) p->done=true; });
+            if(!result.accepted() && result.code()!=Code::Busy)
+                if(result.code()!=Code::AllocationDeferred || ++held->failures>=3) held->paused=true;
+        }
+    }
+    void drain(unsigned n=20) { while(n--) tick(); }
+    void clear() { jobs.clear(); bytes=0; cap=56; submitOOM=false; }
+};
+namespace LLNotificationsUtil { void add(const char*,const LLSD&) {} }
+// The validator is another typed, inert boundary here. Its repair source and
+// real queue are owned/checked by the separate functions worker. This fixture
+// proves only the marketplace producer's admission/receipt coupling to it.
+struct LLMarketplaceValidator
+{
+    using validation_done_callback_t=std::function<void(bool)>;
+    using validation_msg_callback_t=std::function<void(std::string&,int,int)>;
+    struct Call { LLUUID category; validation_done_callback_t done; size_t bytes; };
+    std::vector<Call> calls;
+    std::vector<Code> codes;
+    unsigned attempts=0;
+    bool synchronous=true,throwAfter=false;
+    static LLMarketplaceValidator* getInstance() { static LLMarketplaceValidator v; return &v; }
+    @VALIDATOR_CONTRACT@
+    void clear() { calls.clear(); codes.clear(); attempts=0; synchronous=true; throwAfter=false; }
+};
+LLAdmission LLMarketplaceValidator::tryValidateMarketplaceListings(const LLUUID& category,const validation_done_callback_t& done,
+        const validation_msg_callback_t&,bool fix,int depth,size_t bytes)
+    {
+        assert(fix && depth==-1 && bytes); ++attempts; auto code=take(codes);
+        if(code!=Code::Accepted) return answer(code);
+        calls.push_back({category,done,bytes});
+        if(synchronous) done(true);
+        if(throwAfter) throw std::bad_alloc();
+        return LLAdmission::admitted();
+    }
+
+@MARKETPLACE_CONTRACT@
+@PRODUCTION@
+@API@
+@WRAPPERS@
+void reset()
+{
+    LLUploadQueue::instance().clear(); LLMarketplaceValidator::getInstance()->clear(); gInventory.folders.clear(); gInventory.items.clear();
+    folderCalls.clear(); copyCalls.clear(); graphCalls.clear(); refusedGraph=nullptr; createCodes.clear(); copyCodes.clear(); graphCodes.clear();
+    createAttempts=copyAttempts=graphAttempts=0; refusedCopy=nullptr; message=Message();
+    synchronousFolders=throwCreateAfter=throwCopyAfter=false; gDisconnected=false; quotaAllowed=true; now=0;
+    gAgent.id=LLUUID(1); gAgent.session=LLUUID(2); destructiveConsistency=0;
+    gInventory.accounts=gInventory.localMoves=0;
+    for(unsigned i=100;i<=102;++i) gInventory.folders[LLUUID(i)]=new LLViewerInventoryCategory(LLUUID(i),i==100?LLUUID():LLUUID(i-1));
+    gInventory.folders[LLUUID(50)]=new LLViewerInventoryCategory(LLUUID(50),LLUUID());
+    gInventory.items[LLUUID(10)]=new LLViewerInventoryItem(LLUUID(10),LLUUID(50));
+}
+void folderReceipt(size_t index,LLUUID id)
+{
+    const auto call=folderCalls.at(index);
+    if(id.notNull()) { auto* cat=new LLViewerInventoryCategory(id,call.parent); cat->type=call.type; gInventory.folders[id]=cat; }
+    call.cb(id);
+}
+void copyReceipt(size_t index,LLUUID id)
+{
+    const auto call=copyCalls.at(index);
+    if(id.notNull()) gInventory.items[id]=new LLViewerInventoryItem(id,call.parent);
+    call.cb->fire(id);
+}
+void ack(size_t index,int status=0) { auto call=message.calls.at(index); call.cb(call.cookie,status); }
+void graphReceipt(size_t index,LLUUID id)
+{
+    const auto call=graphCalls.at(index);
+    if(id.notNull())
+    {
+        auto* cat=new LLViewerInventoryCategory(id,call.parent);
+        if(call.preserveType) cat->type=gInventory.getCategory(call.source)->type;
+        gInventory.folders[id]=cat;
+    }
+    call.cb->fire(id);
+}
+struct Selection:LLInventoryCallback
+{
+    std::vector<LLUUID> ids; bool throwAfter=false;
+    void fire(const LLUUID& id) override { ids.push_back(id); if(throwAfter) throw std::bad_alloc(); }
+};
+int main()
+{
+    auto& q=LLUploadQueue::instance();
+    reset(); q.cap=0;
+    assert(!try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted());
+    assert(!createAttempts && !copyAttempts && message.calls.empty());
+    reset();
+    // A listing receipt is retained across refusal to admit its version. No
+    // callback is synthesized on Busy and no earlier category is created twice.
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted());
+    assert(!createAttempts); q.tick(); assert(createAttempts==1 && folderCalls.size()==1);
+    folderReceipt(0,LLUUID(200)); createCodes={Code::Busy,Code::AllocationDeferred,Code::Accepted};
+    q.tick(); q.tick(); q.tick(); assert(createAttempts==4 && folderCalls.size()==2);
+    assert(folderCalls[1].parent==LLUUID(200));
+    folderReceipt(1,LLUUID(201)); q.tick();
+    copyCodes={Code::Busy,Code::AllocationDeferred,Code::Accepted};
+    q.tick(); q.tick(); q.tick(); assert(copyAttempts==3 && copyCalls.size()==1);
+    assert(copyCalls[0].parent==LLUUID(201)); copyReceipt(0,LLUUID(202)); q.drain();
+    assert(q.jobs[0]->done && createAttempts==4 && !destructiveConsistency);
+    // Null / malformed / late receipts never recreate the accepted prefix.
+    reset(); assert(move_item_to_marketplacelistings(gInventory.getItem(LLUUID(10)),LLUUID(100),true));
+    q.tick(); folderReceipt(0,LLUUID()); q.drain(); assert(createAttempts==1 && q.jobs[0]->paused);
+    folderReceipt(0,LLUUID(210)); q.jobs[0]->paused=false; q.drain(); assert(createAttempts==1 && q.jobs[0]->paused);
+    reset(); assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted());
+    q.tick(); now=301; q.tick(); folderReceipt(0,LLUUID(211)); q.drain(); assert(createAttempts==1 && q.jobs[0]->paused);
+    // Synchronous callbacks are armed before submission, never overwritten by
+    // the return path. Accepted write + throwing native boundary is not replayed.
+    reset(); synchronousFolders=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted());
+    q.drain(); assert(folderCalls.size()==2 && copyCalls.size()==1);
+    copyReceipt(0,LLUUID(220)); q.drain(); assert(q.jobs[0]->done);
+    reset(); throwCreateAfter=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted()); q.drain();
+    assert(createAttempts==1 && q.jobs[0]->paused);
+    folderReceipt(0,LLUUID(230)); q.jobs[0]->paused=false; q.drain(); assert(createAttempts==1);
+    // No-copy path makes stock once, preserves UDP, never waits for a refused
+    // create's callback. ACK is only delivery; no destructive server consistency.
+    reset(); gInventory.getItem(LLUUID(10))->perms.copy=false;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted());
+    q.tick(); assert(folderCalls.size()==1 && folderCalls[0].type==LLFolderType::FT_MARKETPLACE_STOCK);
+    folderReceipt(0,LLUUID(240)); q.tick(); assert(message.calls.size()==1 && !gInventory.localMoves);
+    assert(message.message=="MoveInventoryItem" && message.folder==LLUUID(240));
+    const auto oldCookie=message.calls[0]; ack(0); q.drain();
+    assert(q.jobs[0]->done && gInventory.localMoves==1 && gInventory.getItem(LLUUID(10))->parent==LLUUID(240));
+    assert(!destructiveConsistency); oldCookie.cb(oldCookie.cookie,0); assert(gInventory.localMoves==1);
+    // Failed/uncertain native handoff retains source and does not move cache or
+    // retry. A later unrelated intent cannot consume its duplicate callback.
+    reset(); message.sendResult=0;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted()); q.drain();
+    assert(message.calls.size()==1 && !gInventory.localMoves && q.jobs[0]->paused);
+    q.jobs[0]->paused=false; q.drain(); assert(message.calls.size()==1);
+    reset(); message.sendOOM=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted()); q.drain();
+    assert(message.calls.size()==1 && !gInventory.localMoves && q.jobs[0]->paused); ack(0); q.drain(); assert(!gInventory.localMoves);
+    reset(); message.buildOOM=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted()); q.drain();
+    assert(message.calls.empty() && q.jobs[0]->failures==3 && q.jobs[0]->paused);
+    message.buildOOM=false; q.jobs[0]->paused=false; q.tick(); assert(message.calls.size()==1);
+    ack(0,-1); q.drain(); assert(!gInventory.localMoves && q.jobs[0]->paused);
+    // Whole folder graph transfers ownership only once accepted; no synthetic
+    // root callback can be mistaken for all descendants completing.
+    reset(); gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    graphCodes={Code::Busy,Code::AllocationDeferred,Code::Accepted};
+    assert(move_folder_to_marketplacelistings(gInventory.getCategory(LLUUID(20)),LLUUID(102),true,true));
+    q.drain(); assert(graphAttempts==3 && q.jobs[0]->done && !gInventory.localMoves);
+    // A mixed selection owns the complete intent before its first producer.
+    // A later copy refusal keeps the first accepted folder graph untouched.
+    reset(); gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20),LLUUID(10)},LLUUID(102),true).accepted());
+    q.tick(); q.tick(); q.tick(); // folder delegation, cursor, stock test
+    copyCodes={Code::Busy,Code::Accepted}; q.tick(); q.tick();
+    assert(graphAttempts==1 && copyAttempts==2 && copyCalls.size()==1);
+    copyReceipt(0,LLUUID(260)); q.drain(); assert(q.jobs[0]->done && graphAttempts==1);
+    // Folder moves retain the established wire format. Their ACK does not
+    // authorize deletion, and only the live object's parent is updated.
+    reset(); gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20)},LLUUID(102)).accepted());
+    q.tick(); assert(message.calls.size()==1 && message.message=="MoveInventoryFolder");
+    gInventory.getCategory(LLUUID(20))->name="new metadata arrived";
+    ack(0); q.drain();
+    assert(gInventory.getCategory(LLUUID(20))->name=="new metadata arrived" && gInventory.localMoves==1);
+    assert(q.jobs[0]->done && !destructiveConsistency);
+    // If authoritative inventory arrives before UDP ACK, do not account or
+    // publish the same local parent change a second time.
+    reset(); assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted());
+    q.drain(2); gInventory.getItem(LLUUID(10))->parent=LLUUID(102); ack(0); q.drain();
+    assert(q.jobs[0]->done && !gInventory.localMoves && !gInventory.accounts);
+    // A previous intent's duplicated ACK cannot release a later move owner.
+    const auto previous=message.calls[0];
+    reset(); assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted()); q.drain(2);
+    previous.cb(previous.cookie,0); q.tick(); assert(!gInventory.localMoves && !q.jobs[0]->done);
+    ack(0); q.drain(); assert(gInventory.localMoves==1 && q.jobs[0]->done);
+    // Once a copy entered its native boundary, even an exception and later
+    // positive callback cannot cause another write from the paused intent.
+    reset(); throwCopyAfter=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),true).accepted()); q.drain();
+    assert(copyCalls.size()==1 && q.jobs[0]->paused);
+    copyReceipt(0,LLUUID(270)); q.jobs[0]->paused=false; q.drain(); assert(copyAttempts==1);
+    // Late positive evidence is retained for review without changing Unknown.
+    auto pending=std::make_shared<MarketplaceSource::Intent>(); pending->entries.resize(1);
+    pending->entries[0].phase=MarketplaceSource::Phase::Unknown; pending->entries[0].destination=LLUUID(102);
+    MarketplaceSource::copyReady(pending,0,LLUUID(270));
+    assert(pending->entries[0].copied==LLUUID(270) && pending->entries[0].phase==MarketplaceSource::Phase::Unknown);
+    // Source object removed while a prefix is in flight pauses without copying
+    // or creating another folder; explicit resume cannot overwrite this guard.
+    reset(); assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(100),true).accepted());
+    q.tick(); gInventory.items.erase(LLUUID(10)); folderReceipt(0,LLUUID(280)); q.drain();
+    assert(createAttempts==1 && !copyAttempts && q.jobs[0]->paused);
+    // Atomic refusal, selected overlap, alias collapse, byte/count bounds and
+    // session change are all checked before a child mutation.
+    reset(); assert(!try_move_items_to_marketplacelistings({LLUUID(10),LLUUID(10)},LLUUID(102)).accepted());
+    quotaAllowed=false; assert(!try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted());
+    quotaAllowed=true; std::vector<LLUUID> tooMany(4097,LLUUID(10));
+    assert(try_move_items_to_marketplacelistings(tooMany,LLUUID(102)).code()==Code::TooLarge);
+    assert(!createAttempts && q.jobs.empty());
+    gInventory.getItem(LLUUID(10))->name.assign(17*1024*1024,'x');
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).code()==Code::TooLarge);
+    reset(); assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).accepted());
+    gAgent.session=LLUUID(4); q.drain(); assert(message.calls.empty() && q.jobs[0]->paused);
+    reset(); q.submitOOM=true; assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102)).code()==Code::AllocationDeferred);
+    assert(!createAttempts && q.jobs.empty());
+    reset(); const std::vector<LLUUID> borrowed{LLUUID(10)};
+    denyAllocation=true;
+    const auto oomResult=try_move_items_to_marketplacelistings(borrowed,LLUUID(102));
+    denyAllocation=false;
+    assert(oomResult.code()==Code::AllocationDeferred && !createAttempts && q.jobs.empty());
+    // Original selection callbacks are borrowed on refusal and retained by the
+    // source root only after their complete known graph fits. No synthetic fire
+    // follows root acceptance, local refusal, unknown/null or malformed receipt.
+    reset(); LLPointer<Selection> selection=new Selection();
+    const auto originalRefs=selection->refs;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),true,false,selection,0).code()==Code::TooLarge);
+    assert(selection->refs==originalRefs && selection->ids.empty() && q.jobs.empty());
+    q.cap=0;
+    assert(!try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),true,false,selection,4096).accepted());
+    assert(selection->refs==originalRefs && selection->ids.empty()); q.cap=56;
+    copyCodes={Code::Busy,Code::Accepted};
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),true,false,selection,4096).accepted());
+    assert(selection->refs>originalRefs && selection->ids.empty());
+    q.drain(); assert(copyAttempts==2 && selection->ids.empty());
+    copyReceipt(0,LLUUID(290)); q.drain(); copyReceipt(0,LLUUID(290)); q.drain();
+    assert(selection->ids.size()==1 && selection->ids[0]==LLUUID(290) && q.jobs[0]->done);
+    reset(); selection=new Selection();
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),true,false,selection,4096).accepted());
+    q.drain(); copyReceipt(0,LLUUID()); q.drain(); assert(selection->ids.empty() && q.jobs[0]->paused);
+    // Graph ownership is not its root receipt. Same weak callback survives Busy;
+    // preserveType=true keeps the previous marketplace FT_OUTFIT behavior. A
+    // positive root receipt only selects that root while children remain owned.
+    reset(); selection=new Selection();
+    gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    gInventory.getCategory(LLUUID(20))->type=LLFolderType::FT_OUTFIT;
+    graphCodes={Code::Busy,Code::Accepted};
+    assert(try_move_items_to_marketplacelistings({LLUUID(20)},LLUUID(102),true,true,selection,4096).accepted());
+    q.drain(); assert(graphAttempts==2 && graphCalls.size()==1 && selection->ids.empty() && !q.jobs[0]->done);
+    assert(graphCalls[0].preserveType && graphCalls[0].moveNoCopy);
+    graphReceipt(0,LLUUID(291)); q.drain(); graphReceipt(0,LLUUID(291));
+    assert(selection->ids.size()==1 && q.jobs[0]->done);
+    assert(gInventory.getCategory(LLUUID(291))->type==LLFolderType::FT_OUTFIT);
+    q.clear(); const auto afterRelease=selection->refs;
+    graphReceipt(0,LLUUID(292)); assert(selection->refs==afterRelease && selection->ids.size()==1);
+    // Move selection follows delivery and cache publication once, never an ACK
+    // failure. UI callback entry throwing is also not an excuse to repeat.
+    reset(); selection=new Selection();
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),false,false,selection,4096).accepted());
+    q.drain(2); assert(selection->ids.empty()); ack(0); q.drain();
+    assert(selection->ids.size()==1 && selection->ids[0]==LLUUID(10));
+    reset(); selection=new Selection(); selection->throwAfter=true;
+    assert(try_move_items_to_marketplacelistings({LLUUID(10)},LLUUID(102),false,false,selection,4096).accepted());
+    q.drain(2); ack(0); q.drain();
+    assert(selection->ids.size()==1 && message.calls.size()==1 && q.jobs[0]->paused);
+    q.jobs[0]->paused=false; q.drain(); assert(selection->ids.size()==1 && message.calls.size()==1);
+    // Fresh unlisted folder moves still explicitly normalize their destination
+    // after ACK + cache publication. Validator Busy preserves this exact phase,
+    // callback and move prefix, and keeps the next selected item unsent.
+    reset(); selection=new Selection();
+    auto* validator=LLMarketplaceValidator::getInstance(); validator->synchronous=false;
+    validator->codes={Code::Busy,Code::AllocationDeferred,Code::Accepted};
+    gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20),LLUUID(10)},LLUUID(100),false,false,selection,4096).accepted());
+    q.tick(); assert(validator->attempts==0); ack(0); q.tick();
+    assert(gInventory.localMoves==1 && validator->attempts==0);
+    q.tick(); q.tick(); q.tick(); q.drain();
+    assert(validator->attempts==3 && validator->calls.size()==1 && validator->calls[0].category==LLUUID(100));
+    assert(message.calls.size()==1 && !createAttempts && selection->ids.empty());
+    validator->calls[0].done(true); q.tick();
+    assert(selection->ids.size()==1 && selection->ids[0]==LLUUID(20));
+    q.tick(); assert(createAttempts==1 && message.calls.size()==1);
+    // Failed or timeout normalization is not another move or validation. Late
+    // positive evidence is recorded for review and cannot select/advance items.
+    reset(); selection=new Selection(); validator->synchronous=false;
+    gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20)},LLUUID(100),false,false,selection,4096).accepted());
+    q.tick(); ack(0); q.tick(); q.tick(); validator->calls[0].done(false); q.drain();
+    assert(q.jobs[0]->paused && selection->ids.empty() && message.calls.size()==1);
+    validator->calls[0].done(true); q.jobs[0]->paused=false; q.drain();
+    assert(q.jobs[0]->paused && selection->ids.empty() && validator->attempts==1);
+    reset(); validator->synchronous=false;
+    gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20)},LLUUID(100)).accepted());
+    q.tick(); ack(0); q.tick(); q.tick(); now=301; q.tick();
+    assert(q.jobs[0]->paused && message.calls.size()==1 && validator->attempts==1);
+    validator->calls[0].done(true); q.jobs[0]->paused=false; q.drain(); assert(validator->attempts==1 && q.jobs[0]->paused);
+    // An accepted validator call followed by an exception remains uncertain,
+    // even when it invoked its callback synchronously before throwing.
+    reset(); validator->throwAfter=true;
+    gInventory.folders[LLUUID(20)]=new LLViewerInventoryCategory(LLUUID(20),LLUUID(50));
+    assert(try_move_items_to_marketplacelistings({LLUUID(20)},LLUUID(100)).accepted());
+    q.tick(); ack(0); q.drain(); assert(q.jobs[0]->paused && validator->attempts==1 && message.calls.size()==1);
+    // The fixed token table saturates before packet submission and never wraps.
+    reset(); auto intent=std::make_shared<MarketplaceSource::Intent>();
+    for(auto& slot:MarketplaceSource::ackSlots()) slot=MarketplaceSource::AckSlot();
+    std::vector<uintptr_t> tokens;
+    for(unsigned i=0;i<64;++i) { auto token=MarketplaceSource::reserveAck(intent); assert(token); tokens.push_back(token); }
+    assert(!MarketplaceSource::reserveAck(intent));
+    for(auto token:tokens) MarketplaceSource::discardAck(token);
+    MarketplaceSource::nextAckToken()=std::numeric_limits<uintptr_t>::max();
+    assert(MarketplaceSource::reserveAck(intent)); assert(!MarketplaceSource::reserveAck(intent));
+    return 0;
+}

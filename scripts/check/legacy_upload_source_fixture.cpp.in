@@ -1,0 +1,131 @@
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+using U8=unsigned char;using S8=signed char;using S32=int;using U32=unsigned;
+struct LLUUID{int n=0;static const LLUUID null;bool isNull()const{return n==0;}bool notNull()const{return n!=0;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;constexpr int LL_ERR_ASSET_REQUEST_FAILED=-1,LL_ERR_ASSET_REQUEST_UNCERTAIN=-23024;constexpr double LL_ASSET_STORAGE_TIMEOUT=300;
+namespace LLAssetType{enum EType{AT_TEXTURE,AT_SOUND,AT_ANIMATION};}namespace LLFolderType{enum EType{FT_NONE,FT_TEXTURE};static EType assetTypeToFolderType(LLAssetType::EType){return FT_TEXTURE;}}namespace LLInventoryType{enum EType{IT_NONE,IT_TEXTURE};static std::string lookupHumanReadable(EType){return "fake";}}
+enum class LLExtStat{NONE};
+struct LLSD{std::map<std::string,LLSD>data;std::string text;LLSD()=default;LLSD(const std::string&s):text(s){}LLSD&operator[](const char*k){return data[k];}bool has(const char*k)const{return data.count(k);}};
+struct LLAssetInfo{LLUUID mTransactionID,mUuid,mCreatorID;LLAssetType::EType mType=LLAssetType::AT_TEXTURE;std::string name,desc;void setName(const std::string&s){name=s;}void setDescription(const std::string&s){desc=s;}const std::string&getName()const{return name;}const std::string&getDescription()const{return desc;}};
+@DATA@
+using Callback=std::function<void(const LLUUID&,void*,S32,LLExtStat)>;
+struct LLAssetStorage
+{
+    using LLStoreAssetCallback=Callback;static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline unsigned stores=0;static inline bool synchronous=false;static inline S32 result=0;static inline Callback completion;static inline void*userdata=nullptr;
+    static std::string getErrorString(S32){return "fake error";}
+    LLAdmission tryStoreAssetData(LLUUID,LLAssetType::EType,const Callback&cb,void*data,bool,bool,bool,bool,double,size_t bytes)
+    {assert(bytes&&bytes<LL_ADMISSION_BYTE_LIMIT);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);++stores;completion=cb;userdata=data;if(synchronous)cb({7},data,result,LLExtStat::NONE);return LLAdmission::admitted();}
+};
+static LLAssetStorage storage;static LLAssetStorage*gAssetStorage=&storage;
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;size_t charge=1024;unsigned prepared=0;bool throwPrepare=false;std::string name="fake",desc="description";
+    virtual~LLResourceUploadInfo()=default;bool retainedBytes(size_t limit,size_t&bytes)const noexcept{bytes=charge;return bytes<=limit;}
+    LLSD prepareUpload(){++prepared;if(throwPrepare)throw std::bad_alloc();return {};}
+    LLUUID getTransactionId()const{return {5};}LLUUID getAssetId()const{return {7};}LLAssetType::EType getAssetType()const{return LLAssetType::AT_TEXTURE;}
+    LLInventoryType::EType getInventoryType()const{return LLInventoryType::IT_TEXTURE;}U32 getNextOwnerPerms()const{return 0;}S32 getExpectedUploadCost()const{return 10;}
+    std::string getName()const{return name;}std::string getDescription()const{return desc;}LLFolderType::EType getDestinationFolderType()const{return LLFolderType::FT_NONE;}
+};
+struct LLNewFileResourceUploadInfo:LLResourceUploadInfo{template<class...Args>LLNewFileResourceUploadInfo(Args&&...){}};
+struct LLApp{static bool isExiting(){return false;}};static bool gDisconnected=false;static LLUUID gAgentID{1};
+struct Region{int getHost()const{return 1;}};
+struct Agent{static inline bool modern=false;Region region;std::string getRegionCapability(const char*)const{return modern?"https://fake.invalid/FAKE":"";}Region*getRegion(){return &region;}LLUUID getID()const{return {1};}LLUUID getSessionID()const{return {2};}}gAgent;
+struct LLViewerAssetUpload{static inline unsigned modernCalls=0;static LLAdmission EnqueueInventoryUpload(const std::string&,const LLResourceUploadInfo::ptr_t&){++modernCalls;return LLAdmission::admitted();}};
+struct LLUploadQueue
+{
+    struct Job{std::string mName;LLResourceUploadInfo::ptr_t mInfo;size_t mRetainedBytes=0;std::function<LLAdmission(std::function<void()>)>mAfter;};
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline std::vector<Job>jobs;
+    static LLUploadQueue&instance(){static LLUploadQueue q;return q;}
+    LLAdmission submit(const Job&j){assert(j.mRetainedBytes>=LLLegacyReserved&&j.mRetainedBytes<=LL_ADMISSION_BYTE_LIMIT);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);jobs.push_back(j);return LLAdmission::admitted();}
+    static constexpr size_t LLLegacyReserved=512*1024;
+};
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+struct LLNotificationsUtil{static inline unsigned notices=0;static void add(const char*,const LLSD&){++notices;}};
+static bool funds=true;static bool can_afford_transaction(S32){return funds;}
+struct LLBuyCurrencyHTML{static inline unsigned notices=0;static void openCurrencyFloater(const char*,S32){++notices;}};
+struct StatusBar{unsigned debits=0;void debitBalance(S32){++debits;}}statusBar;static StatusBar*gStatusBar=&statusBar;
+struct LLAggregatePermissions{enum{AP_EMPTY=0};};constexpr U32 PERM_NONE=0,PERM_MOVE=1,PERM_TRANSFER=2;constexpr int NO_INV_SUBTYPE=0,TRANS_UPLOAD_CHARGE=1;
+enum{_PREHASH_MoneyTransferRequest,_PREHASH_AgentData,_PREHASH_AgentID,_PREHASH_SessionID,_PREHASH_MoneyData,_PREHASH_SourceID,_PREHASH_DestID,_PREHASH_Amount,_PREHASH_AggregatePermNextOwner,_PREHASH_AggregatePermInventory,_PREHASH_TransactionType,_PREHASH_Description};
+struct Messages
+{
+    unsigned sends=0;bool throwBuild=false,throwSend=false,zero=false;
+    void newMessageFast(int){if(std::exchange(throwBuild,false))throw std::bad_alloc();}void nextBlockFast(int){}void addUUIDFast(int,LLUUID){}void addU8(const char*,U8){}void addS32Fast(int,S32){}void addU8Fast(int,U8){}void addStringFast(int,const char*){}
+    S32 sendReliable(int){++sends;if(throwSend)throw std::bad_alloc();return zero?0:1;}
+}messages;static Messages*gMessageSystem=&messages;
+struct Inventory{LLUUID findCategoryUUIDForType(LLFolderType::EType){return {3};}}gInventory;
+struct LLInventoryCallback{};template<class T>using LLPointer=std::shared_ptr<T>;
+static LLAdmission::Code createCode=LLAdmission::Code::Busy;static unsigned creates=0,createAttempts=0;
+static LLAdmission create_inventory_item(LLUUID,LLUUID,LLUUID,LLUUID,const std::string&,const std::string&,LLAssetType::EType,LLInventoryType::EType,int,U32,const LLPointer<LLInventoryCallback>&,size_t)
+{++createAttempts;if(createCode!=LLAdmission::Code::Accepted)return LLAdmission::refused(createCode);++creates;return LLAdmission::admitted();}
+struct LLFilePicker
+{
+    static inline std::vector<std::string>files;static inline S32 index=0;static inline bool throwAdvance=false;
+    static LLFilePicker&instance(){static LLFilePicker p;return p;}std::string getCurFile(){return size_t(index)<files.size()?files[index]:"";}S32 getCurFileNum()const{return index;}
+    std::string getNextFile(){++index;if(throwAdvance)throw std::bad_alloc();return {};}
+};
+struct Dir{std::string getBaseFileName(const std::string&s,bool){return s;}}dir;static Dir*gDirUtilp=&dir;
+namespace LLStringUtil{static void replaceNonstandardASCII(std::string&,char){}static void replaceChar(std::string&,char,char){}static void stripNonprintable(std::string&){}static void trim(std::string&) {}}
+struct LLFloaterPerms{static U32 getNextOwnerPerms(const char*){return 0;}static U32 getGroupPerms(const char*){return 0;}static U32 getEveryonePerms(const char*){return 0;}};
+static LLAdmission upload_new_resource(const LLResourceUploadInfo::ptr_t&,Callback={},void* = nullptr);
+@CALLBACK@
+@CONTROLLER@
+@HELPER@
+static void ack(S32 status=0){LLAssetStorage::completion({7},LLAssetStorage::userdata,status,LLExtStat::NONE);}
+int main()
+{
+    auto info=std::make_shared<LLResourceUploadInfo>();unsigned releases=0;const std::function<void()>release=[&]{++releases;};
+    unsigned custom=0;int original=42;
+    const Callback callback=[&](const LLUUID&,void*raw,S32,LLExtStat){++custom;auto*data=static_cast<LLResourceData*>(raw);assert(data->mUserData==&original);delete data;};
+    assert(!upload_new_resource(info,callback,&original).accepted()&&custom==0&&info->prepared==0&&LLAssetStorage::stores==0);
+    LLUploadQueue::code=LLAdmission::Code::Accepted;assert(upload_new_resource(info,callback,&original).accepted());auto step=LLUploadQueue::jobs.back().mAfter;
+    assert(!step(release).accepted()&&custom==0&&info->prepared==1&&LLAssetStorage::stores==0);
+    LLAssetStorage::code=LLAdmission::Code::Accepted;assert(!step(release).accepted()&&LLAssetStorage::stores==1&&info->prepared==1);ack();assert(step(release).accepted()&&custom==1&&releases==1&&messages.sends==0);
+    // Synchronous custom completion still runs only after native admission.
+    LLAssetStorage::synchronous=true;assert(upload_new_resource(std::make_shared<LLResourceUploadInfo>(),callback,&original).accepted());assert(LLUploadQueue::jobs.back().mAfter(release).accepted()&&custom==2);
+    LLAssetStorage::synchronous=false;
+    info=std::make_shared<LLResourceUploadInfo>();assert(upload_new_resource(info).accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);ack();
+    const auto stored=LLAssetStorage::stores;messages.throwBuild=true;
+    assert(step(release).code()==LLAdmission::Code::AllocationDeferred&&messages.sends==0&&statusBar.debits==0);
+    assert(!step(release).accepted()&&messages.sends==1&&statusBar.debits==1&&creates==0);
+    createCode=LLAdmission::Code::AllocationDeferred;assert(!step(release).accepted()&&messages.sends==1&&LLAssetStorage::stores==stored);
+    createCode=LLAdmission::Code::Accepted;assert(step(release).accepted()&&messages.sends==1&&creates==1&&info->prepared==1);
+    // Confirmed asset cannot re-store/recharge while funds/create are Busy.
+    info=std::make_shared<LLResourceUploadInfo>();assert(upload_new_resource(info).accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);ack();funds=false;(void)step(release);(void)step(release);assert(LLBuyCurrencyHTML::notices==1&&messages.sends==1);funds=true;assert(step(release).accepted()&&messages.sends==2);
+    // Zero/throw after possible charge entry are held with no replay/debit/create.
+    for(bool zero:{false,true})
+    {
+        info=std::make_shared<LLResourceUploadInfo>();assert(upload_new_resource(info).accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);ack();const auto sends=messages.sends,debits=statusBar.debits,made=creates;
+        messages.zero=zero;messages.throwSend=!zero;assert(step(release).code()==LLAdmission::Code::Unavailable);assert(step(release).code()==LLAdmission::Code::Unavailable&&messages.sends==sends+1&&statusBar.debits==debits&&creates==made);messages.zero=messages.throwSend=false;
+    }
+    info=std::make_shared<LLResourceUploadInfo>();assert(upload_new_resource(info).accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);ack(LL_ERR_ASSET_REQUEST_UNCERTAIN);const auto uncertainStore=LLAssetStorage::stores;assert(step(release).code()==LLAdmission::Code::Unavailable&&step(release).code()==LLAdmission::Code::Unavailable&&LLAssetStorage::stores==uncertainStore);
+    // The next picker source is held across refusal; its cursor advances only
+    // after the child root is admitted, with no accepted-prefix replay.
+    LLFilePicker::files={"fake-next.wav"};LLFilePicker::index=0;info=std::make_shared<LLResourceUploadInfo>();assert(upload_new_resource(info).accepted());step=LLUploadQueue::jobs.back().mAfter;(void)step(release);ack();LLUploadQueue::code=LLAdmission::Code::Busy;
+    const auto prefixStores=LLAssetStorage::stores,prefixSends=messages.sends;assert(!step(release).accepted()&&LLFilePicker::index==0);const auto afterSends=messages.sends;assert(!step(release).accepted()&&messages.sends==afterSends&&LLAssetStorage::stores==prefixStores);
+    LLUploadQueue::code=LLAdmission::Code::Accepted;LLFilePicker::throwAdvance=true;assert(step(release).accepted()&&LLFilePicker::index==1&&messages.sends==prefixSends+1);LLFilePicker::throwAdvance=false;
+    LLFilePicker::files.clear();funds=false;const auto jobs=LLUploadQueue::jobs.size();info=std::make_shared<LLResourceUploadInfo>();
+    assert(!upload_new_resource(info).accepted()&&info->prepared==0&&LLUploadQueue::jobs.size()==jobs);funds=true;
+    // Explicit original default function still selects the default controller;
+    // a custom callback that consumes userdata before throwing is never replayed.
+    LLAssetStorage::synchronous=true;const auto priorCreates=creates;
+    assert(upload_new_resource(std::make_shared<LLResourceUploadInfo>(),&upload_done_callback,nullptr).accepted());
+    assert(LLUploadQueue::jobs.back().mAfter(release).accepted()&&creates==priorCreates+1);
+    unsigned thrownCalls=0;
+    const Callback throwsAfterDelete=[&](const LLUUID&,void*raw,S32,LLExtStat){++thrownCalls;auto*data=static_cast<LLResourceData*>(raw);assert(data->mUserData==&original);delete data;throw std::bad_alloc();};
+    assert(upload_new_resource(std::make_shared<LLResourceUploadInfo>(),throwsAfterDelete,&original).accepted());
+    assert(LLUploadQueue::jobs.back().mAfter(release).accepted()&&thrownCalls==1);
+    auto failedPrepare=std::make_shared<LLResourceUploadInfo>();failedPrepare->throwPrepare=true;
+    assert(upload_new_resource(failedPrepare).accepted());auto failedStep=LLUploadQueue::jobs.back().mAfter;
+    assert(failedStep(release).code()==LLAdmission::Code::Unavailable&&failedStep(release).code()==LLAdmission::Code::Unavailable&&failedPrepare->prepared==1);
+    Agent::modern=true;assert(upload_new_resource(info).accepted()&&LLViewerAssetUpload::modernCalls==1);
+    std::cout<<"actual legacy source/store/charge/create/custom/picker checkpoint cases passed\n";
+}

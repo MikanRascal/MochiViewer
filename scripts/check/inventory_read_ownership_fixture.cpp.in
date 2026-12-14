@@ -1,0 +1,259 @@
+// Native PendingRead and special read admissions; model/HTTP/scheduler are inert.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <cstdint>
+using U32=unsigned;
+using U64=std::uint64_t;
+using U8=unsigned char;
+@INTENT@
+static bool denyAllocation = false;
+static int faultIndex = -1;
+void* operator new(std::size_t size)
+{
+    if (denyAllocation || faultIndex == 0) { faultIndex = -1; throw std::bad_alloc(); }
+    if (faultIndex > 0) --faultIndex;
+    if (void* value = std::malloc(size ? size : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+struct LLUUID
+{
+    int value = 0;
+    static const LLUUID null;
+    bool notNull() const { return value != 0; }
+    bool isNull() const { return value == 0; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+struct LLViewerInventoryCategory
+{
+    enum EFetchType { FETCH_NONE, FETCH_NORMAL, FETCH_RECURSIVE, FETCH_FAILED };
+    static constexpr int VERSION_UNKNOWN = -1;
+    LLInventoryReadIntent mReadAdmission;
+    EFetchType fetching = FETCH_NONE;
+    int version = 42;
+    EFetchType getFetching() const { return fetching; }
+    void setFetching(EFetchType value) { fetching = value; }
+    int getVersion() const { return version; }
+};
+namespace LLFolderType { static constexpr int FT_CURRENT_OUTFIT = 1; }
+struct Model
+{
+    std::map<int, LLViewerInventoryCategory> categories;
+    LLViewerInventoryCategory* getCategory(LLUUID id)
+    {
+        const auto found = categories.find(id.value);
+        return found == categories.end() ? nullptr : &found->second;
+    }
+    LLUUID findCategoryUUIDForType(int) const { return {1}; }
+} gInventory;
+struct LLApp { static inline bool exiting = false; static bool isExiting() { return exiting; } };
+static bool gDisconnected = false;
+struct Idle
+{
+    bool fail = false;
+    void addFunction(void (*)(void*), void*) { if (fail) throw std::bad_alloc(); }
+} gIdleCallbacks;
+struct LLAppearanceMgr
+{
+    static LLAppearanceMgr& instance() { static LLAppearanceMgr value; return value; }
+    LLUUID getBaseOutfitUUID() const { return {}; }
+};
+static void no_op() {}
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+struct AISAPI
+{
+    using completion_t=std::function<void(const LLUUID&)>;
+    static inline LLAdmission::Code next = LLAdmission::Code::Busy;
+    static inline std::function<void(const LLUUID&)> held;
+    static LLAdmission FetchCategoryLinks(const LLUUID&, const std::function<void(const LLUUID&)>& callback)
+    {
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        held = callback;
+        return LLAdmission::admitted();
+    }
+    static LLAdmission FetchCOF(const std::function<void(const LLUUID&)>& callback)
+    { return FetchCategoryLinks({}, callback); }
+};
+class LLInventoryModelBackgroundFetch
+{
+public:
+    static constexpr size_t MAX_FETCH_QUEUED = 2048;
+    using nullary_func_t = std::function<void()>;
+    class PendingRead;
+    enum EFetchType { FT_DEFAULT, FT_FORCED, FT_RECURSIVE };
+    bool mReadDriverRegistered=false;
+    struct FetchQueueInfo { LLUUID mUUID; EFetchType mFetchType; bool mIsCategory,mForceRead=false;
+        FetchQueueInfo(LLUUID id,EFetchType type,bool category=true):mUUID(id),mFetchType(type),mIsCategory(category){} };
+    LLInventoryReadIntent* readIntent(LLUUID id,bool category){
+        auto* value=category?gInventory.getCategory(id):nullptr;
+        return value?&value->mReadAdmission:nullptr;
+    }
+    void abandonRead(LLUUID id,bool category,bool,U32){if(auto* intent=readIntent(id,category))intent->needed=true;}
+    bool ensureReadDriver(){if(mReadDriverRegistered)return true;
+        try{gIdleCallbacks.addFunction(&backgroundFetchCB,nullptr);mReadDriverRegistered=true;return true;}
+        catch(const std::bad_alloc&){return false;}}
+
+    int mFetchCount = 0, mFetchFolderCount = 0, mReadActiveHighWater=0;
+    std::list<LLUUID> mExpectedFolderIds;
+    std::shared_ptr<unsigned char> mReadLifetime;
+    bool mBackgroundFetchActive = false, mFolderFetchActive = false;
+    static inline LLInventoryModelBackgroundFetch* current = nullptr;
+    static LLInventoryModelBackgroundFetch& instance() { assert(current); return *current; }
+    static void backgroundFetchCB(void*) {}
+    LLAdmission fetchFolderAndLinks(const LLUUID&, const nullary_func_t&);
+    LLAdmission fetchCOF(const nullary_func_t&);
+    void onAISFolderCalback(const LLUUID&, const LLUUID&, EFetchType)
+    {
+        assert(!mFetchCount && !mFetchFolderCount && mExpectedFolderIds.empty());
+    }
+    ~LLInventoryModelBackgroundFetch() { mReadLifetime.reset(); }
+};
+@PENDING@
+@METHODS@
+static void clean(const LLInventoryModelBackgroundFetch& source)
+{
+    assert(source.mFetchCount == 0 && source.mFetchFolderCount == 0 && source.mExpectedFolderIds.empty());
+}
+int main()
+{
+    using BG = LLInventoryModelBackgroundFetch;
+    using Cat = LLViewerInventoryCategory;
+    gInventory.categories[1] = {};
+    const LLUUID id{1};
+    BG source;
+    BG::current = &source;
+    auto* category = gInventory.getCategory(id);
+    unsigned calls = 0;
+    {
+        BG::PendingRead pending(source, true);
+        assert(pending.ready() && pending.add(id, category, Cat::FETCH_NORMAL));
+        auto callback = pending.once([&](const LLUUID&) { ++calls; });
+        pending.commit();
+        assert(source.mFetchCount == 1);
+        denyAllocation = true;
+        callback(id); callback(id);
+        clean(source);
+        assert(category->fetching == Cat::FETCH_NONE && calls == 1);
+        denyAllocation = false;
+    }
+    for (bool accepted : {false, true})
+    {
+        std::function<void(const LLUUID&)> callback;
+        {
+            BG::PendingRead pending(source, true);
+            assert(pending.add(id, category, Cat::FETCH_RECURSIVE));
+            callback = pending.once([&](const LLUUID&) { ++calls; });
+            if (accepted) pending.commit();
+        }
+        if (accepted) assert(source.mFetchCount == 1);
+        else { clean(source); callback(id); assert(calls == 1); }
+        denyAllocation = true;
+        callback = {}; // abandoning accepted read rolls back without allocating
+        clean(source);
+        assert(category->fetching == Cat::FETCH_NONE);
+        denyAllocation = false;
+    }
+    {
+        BG::PendingRead pending(source, true);
+        assert(pending.add(id, category, Cat::FETCH_NORMAL));
+        auto callback = pending.once([&](const LLUUID&) { ++calls; throw std::bad_alloc(); });
+        pending.commit();
+        try { callback(id); assert(false); } catch (const std::bad_alloc&) {}
+        clean(source);
+        callback(id);
+        assert(calls == 3 && category->fetching == Cat::FETCH_NONE);
+    }
+    {
+        BG::PendingRead pending(source, true);
+        for (int i = 0; i < 40; ++i) assert(pending.add({100 + i}, nullptr, Cat::FETCH_NONE));
+        assert(!pending.add({200}, nullptr, Cat::FETCH_NONE));
+    }
+    clean(source);
+    source.mFetchCount = 128;
+    denyAllocation = true;
+    { BG::PendingRead full(source, false); assert(!full.ready()); }
+    denyAllocation = false;
+    assert(source.mFetchCount == 128);
+    source.mFetchCount = 0;
+    {
+        BG::PendingRead pending(source, true);
+        for (int i = 0; i < 2048; ++i) source.mExpectedFolderIds.push_back({100 + i});
+        denyAllocation = true;
+        assert(!pending.add(id, category, Cat::FETCH_NORMAL));
+        denyAllocation = false;
+        source.mExpectedFolderIds.clear();
+    }
+    clean(source);
+    {
+        std::function<void(const LLUUID&)> callback;
+        { BG::PendingRead pending(source, true); assert(pending.add(id, category, Cat::FETCH_NORMAL));
+          callback = pending.once([](const LLUUID&) {}); pending.commit(); }
+        gInventory.categories.erase(1); // no retained category pointer in gate
+        callback = {};
+        clean(source);
+        gInventory.categories[1] = {};
+        category = gInventory.getCategory(id);
+    }
+    for (unsigned special = 0; special < 2; ++special)
+    {
+        const std::function<void()> callback = [&] { ++calls; };
+        const auto invoke = [&] { return special ? source.fetchCOF(callback) : source.fetchFolderAndLinks(id, callback); };
+        for (auto refusal : {LLAdmission::Code::Busy, LLAdmission::Code::Closed, LLAdmission::Code::AllocationDeferred})
+        {
+            AISAPI::next = refusal;
+            assert(invoke().code() == refusal);
+            clean(source);
+            assert(category->fetching == Cat::FETCH_NONE && !AISAPI::held);
+        }
+        AISAPI::next = LLAdmission::Code::Accepted;
+        for (int fault = 0; fault < 12; ++fault)
+        {
+            const auto before = calls;
+            faultIndex = fault;
+            const auto admitted = invoke();
+            faultIndex = -1;
+            if (admitted.accepted())
+            {
+                assert(AISAPI::held && source.mFetchCount == 1);
+                AISAPI::held(id); AISAPI::held(id);
+                assert(calls == before + 1);
+                AISAPI::held = {};
+            }
+            else assert(calls == before);
+            clean(source);
+            assert(category->fetching == Cat::FETCH_NONE);
+        }
+        source.mReadDriverRegistered=false;
+        gIdleCallbacks.fail = true;
+        assert(invoke().code() == LLAdmission::Code::AllocationDeferred);
+        gIdleCallbacks.fail = false;
+        clean(source);
+    }
+    {
+        auto dying = std::make_unique<BG>();
+        std::function<void(const LLUUID&)> callback;
+        { BG::PendingRead pending(*dying, true); assert(pending.add(id, category, Cat::FETCH_NORMAL));
+          callback = pending.once([&](const LLUUID&) { assert(false); }); pending.commit(); }
+        dying.reset();
+        denyAllocation = true;
+        callback(id); callback = {}; // expired owner is never touched
+        denyAllocation = false;
+        category->fetching = Cat::FETCH_NONE;
+    }
+    std::puts("actual inventory read ownership PASS: count/marker rollback, last callback, duplicate/throw, source death, special admission and recovery");
+}

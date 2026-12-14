@@ -1,0 +1,265 @@
+#include "httppolicyrole.h"
+#include "httpassettrial.h"
+// Production app HTTP init/stop/cleanup and viewer failure gate, inert platform.
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+static bool failHeap = false, failReserve = false, failWarning = false, enableFetch = false;
+static std::size_t reserveBytes = 0;
+void* operator new(std::size_t bytes)
+{
+    if (failHeap || (failReserve && bytes == reserveBytes))
+    {
+        failReserve = false;
+        throw std::bad_alloc();
+    }
+    if (void* memory = std::malloc(bytes)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+using U32 = unsigned;
+using F64 = double;
+using S32 = int;
+static unsigned classFailure = 0, classes = 0, threads = 0, starts = 0, consumers = 0;
+static bool failService = false, failThread = false, failRequest = false, failRefresh = false, serviceAlive = false;
+static unsigned slept = 0, statsDumps = 0;
+namespace boost
+{
+template<class... T> int bind(T&&...) { return 0; }
+template<class T> T& ref(T& value) { return value; }
+namespace signals2
+{
+struct connection
+{
+    unsigned id = 0;
+    inline static std::array<bool, 128> live{};
+    inline static unsigned attempts = 0, failAt = 0;
+    static connection create()
+    {
+        unsigned next = ++attempts;
+        if (next == failAt) throw std::bad_alloc();
+        assert(next < live.size());
+        live[next] = true;
+        return {next};
+    }
+    void disconnect() { if (id) live[id] = false; }
+    static unsigned count() { unsigned count = 0; for (bool state : live) count += state; return count; }
+    static void reset() { assert(count() == 0); live.fill(false); attempts = failAt = 0; }
+};
+}
+}
+static constexpr int _1 = 1, _2 = 2, _3 = 3;
+struct LLSD { bool asBoolean() const { return false; } };
+struct Signal { template<class T> boost::signals2::connection connect(T) { return boost::signals2::connection::create(); } };
+struct LLControlVariable
+{
+    enum Persist { PERSIST_NONDFT, PERSIST_ALWAYS };
+    Signal* getCommitSignal() { static Signal signal; return &signal; }
+    LLSD getValue() { return {}; }
+};
+template<class T> struct LLPointer
+{
+    T* ptr = nullptr;
+    LLPointer() = default;
+    LLPointer(T* value) : ptr(value) {}
+    bool isNull() const { return !ptr; }
+    bool notNull() const { return ptr; }
+    T* operator->() { return ptr; }
+};
+struct LLControlGroup
+{
+    bool getBOOL(const std::string&) { return false; }
+    U32 getU32(const std::string&) { return 0; }
+    void declareBOOL(const std::string&, bool, const std::string&, LLControlVariable::Persist) {}
+    bool controlExists(const std::string& key)
+    {
+        return enableFetch && (key == "SLFetchMaxConnections" || key == "SLFetchTextureStartsPerSec" ||
+                               key == "SLFetchMeshStartsPerSec" || key == "SLFetchBusyBackoffMaxMs");
+    }
+    LLControlVariable* getControl(const std::string&) { static LLControlVariable control; return &control; }
+};
+static LLControlGroup gSavedSettings;
+struct Dirs { std::string getCAFile() { return "fixture-ca"; } };
+static Dirs dirs;
+static Dirs* gDirUtilp = &dirs;
+struct LLFile { static bool isfile(const std::string&) { return true; } };
+namespace LLError { struct LLUserWarningMsg { static void showMissingFiles() {} }; }
+struct Warning
+{
+    template<class T> Warning& operator<<(const T&) { if (failWarning) throw std::bad_alloc(); return *this; }
+};
+#define LL_WARNS(...) Warning{}
+#define LL_DEBUGS(...) std::cerr
+#define LL_ENDL '\n'
+#define LL_ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
+#define llassert(value) assert(value)
+static void ms_sleep(U32 delay) { slept += delay; }
+struct LLTimer { static F64 getTotalSeconds() { static F64 time = 0; return ++time; } };
+namespace LLCore
+{
+struct HttpStatus
+{
+    static constexpr int LLCORE = 2;
+    int code = 0;
+    HttpStatus() = default;
+    HttpStatus(int, int value) : code(value) {}
+    static HttpStatus fromCodeNoAlloc(int type, short value) noexcept { return {type, value}; }
+    explicit operator bool() const { return code == 0; }
+    std::string toString() const { return std::to_string(code); }
+};
+@ERRORS@
+using HttpHandle = void*;
+struct HttpHandler { using ptr_t = std::shared_ptr<HttpHandler>; virtual ~HttpHandler() = default; };
+static constexpr HttpHandle LLCORE_HTTP_HANDLE_INVALID = nullptr;
+struct HttpRequest
+{
+    using policy_t = unsigned;
+    static constexpr policy_t DEFAULT_POLICY_ID = 0, INVALID_POLICY_ID = ~policy_t(0), GLOBAL_POLICY_ID = INVALID_POLICY_ID - 1;
+    enum PolicyOption { PO_CA_FILE, PO_LLPROXY, PO_SSL_VERIFY_CALLBACK, PO_TRACE };
+    HttpRequest() { if (failRequest) throw std::bad_alloc(); }
+    static HttpStatus createService()
+    {
+        if (failService) return {HttpStatus::LLCORE, HE_BAD_ALLOC};
+        serviceAlive = true; classes = 1; return {};
+    }
+    static HttpStatus destroyService() { serviceAlive = false; classes = threads = 0; return {}; }
+    static policy_t createPolicyClass()
+    {
+        if (classFailure == classes) return INVALID_POLICY_ID;
+        return classes++;
+    }
+    static HttpStatus setPolicyClassRole(policy_t, HttpPolicyRole role)
+    { assert(role == HttpPolicyRole::LongPoll || AssetTrial::cdnRole(role) || AssetTrial::textureRole(role)); return {}; }
+    template<class... T> static HttpStatus setStaticPolicyOption(T&&...) { return {}; }
+    static HttpStatus startThread()
+    {
+        ++starts;
+        if (failThread) return {HttpStatus::LLCORE, HE_BAD_ALLOC};
+        ++threads; return {};
+    }
+    HttpHandle requestStopThread(HttpHandler::ptr_t) { return this; }
+    void update(unsigned) {}
+};
+struct HttpOptions { static void setDefaultSSLVerifyPeer(bool) {} };
+struct HTTPStats { static HTTPStats& instance() { static HTTPStats stats; return stats; } void dumpStats() { ++statsDumps; } };
+namespace LLHttp { void initialize() {} }
+}
+using LLCore::LLCORE_HTTP_HANDLE_INVALID;
+namespace LLCoreHttpUtil { template<class... T> void setPropertyMethods(T&&...) {} }
+static void setting_changed() {}
+static void ssl_verification_changed() {}
+static void NoOpDeletor(LLCore::HttpHandler*) {}
+struct LLAppCoreHttp : LLCore::HttpHandler
+{
+    using policy_t = LLCore::HttpRequest::policy_t;
+    @POLICIES@
+    struct HttpClass
+    {
+        policy_t mPolicy = LLCore::HttpRequest::INVALID_POLICY_ID;
+        boost::signals2::connection mSettingsSignal;
+    };
+    static constexpr F64 MAX_THREAD_WAIT_TIME = 10;
+    LLCore::HttpRequest* mRequest = nullptr;
+    LLCore::HttpHandle mStopHandle = LLCORE_HTTP_HANDLE_INVALID;
+    F64 mStopRequested = 0;
+    bool mStopped = false, mStarted = false;
+    HttpClass mHttpClasses[AP_COUNT];
+    boost::signals2::connection mSSLNoVerifySignal;
+    std::vector<boost::signals2::connection> mFetchSignals;
+    static constexpr int sslVerify = 0;
+    LLCore::HttpStatus init();
+    void cleanup();
+    void requestStop();
+    void refreshSettings(bool) { if (failRefresh) throw std::bad_alloc(); }
+};
+@TABLE@
+@INIT@
+@STOP@
+@CLEANUP@
+struct LLAppViewer
+{
+    LLAppCoreHttp mAppCoreHttp;
+    bool init()
+    {
+        @VIEWERGATE@
+        ++consumers;
+        return true;
+    }
+};
+int main()
+{
+    static_assert(LLAppCoreHttp::AP_CAPS + 1 == LLAppCoreHttp::AP_COUNT, "new class appended, existing IDs stable");
+    assert(init_data[LLAppCoreHttp::AP_CAPS].mDefault == 4);
+    assert(init_data[LLAppCoreHttp::AP_INVENTORY].mDefault == 6);
+    assert(init_data[LLAppCoreHttp::AP_DEFAULT].mDefault == 8);
+    for (unsigned failedClass = 1; failedClass < LLAppCoreHttp::AP_COUNT; ++failedClass)
+    {
+        LLAppViewer viewer;
+        classFailure = failedClass;
+        auto status = viewer.mAppCoreHttp.init();
+        assert(!status && status.code == LLCore::HE_BAD_ALLOC);
+        assert(!serviceAlive && !threads && !starts && !classes && !viewer.mAppCoreHttp.mRequest);
+        assert(!viewer.init() && !consumers);
+        viewer.mAppCoreHttp.requestStop(); viewer.mAppCoreHttp.cleanup(); viewer.mAppCoreHttp.cleanup();
+        assert(!slept && !statsDumps);
+        for (auto& entry : viewer.mAppCoreHttp.mHttpClasses)
+            assert(entry.mPolicy == LLCore::HttpRequest::INVALID_POLICY_ID);
+    }
+    classFailure = 0;
+    for (unsigned point = 0; point < 4; ++point)
+    {
+        failService = point == 0; failRequest = point == 1; failRefresh = point == 2; failThread = point == 3;
+        starts = 0;
+        LLAppViewer viewer;
+        assert(!viewer.init() && !consumers);
+        assert(!threads && !serviceAlive && !classes && !viewer.mAppCoreHttp.mRequest);
+        viewer.mAppCoreHttp.requestStop(); viewer.mAppCoreHttp.cleanup();
+        assert(!slept && !statsDumps);
+        assert(starts == (failThread ? 1U : 0U));
+    }
+    failService = failRequest = failRefresh = failThread = false;
+    LLAppViewer viewer;
+    assert(viewer.init() && consumers == 1 && threads == 1 && serviceAlive);
+    assert(classes == LLAppCoreHttp::AP_COUNT);
+    viewer.mAppCoreHttp.cleanup();
+    assert(!serviceAlive && !threads && !viewer.mAppCoreHttp.mStarted);
+
+    using Connection = boost::signals2::connection;
+    enableFetch = true;
+    for (unsigned point = 0; point <= 4; ++point)
+    {
+        Connection::reset();
+        LLAppViewer failed;
+        starts = 0;
+        reserveBytes = 4 * sizeof(Connection);
+        failReserve = point == 0;
+        Connection::failAt = point;
+        auto status = failed.mAppCoreHttp.init();
+        assert(!status && status.code == LLCore::HE_BAD_ALLOC);
+        assert(Connection::count() == 0 && !serviceAlive && !threads && starts == 0);
+        if (point == 0) assert(Connection::attempts == 0); // reserve fails before connecting
+        failReserve = false;
+        Connection::failAt = 0;
+        assert(failed.mAppCoreHttp.init());
+        assert(Connection::count() == 4 && serviceAlive && threads == 1);
+        failed.mAppCoreHttp.cleanup();
+        assert(Connection::count() == 0 && !serviceAlive && !threads);
+        failed.mAppCoreHttp.cleanup();
+        assert(Connection::count() == 0);
+    }
+    enableFetch = false;
+    LLAppViewer exhausted;
+    failHeap = failWarning = true;
+    auto exhaustedStatus = exhausted.mAppCoreHttp.init();
+    failHeap = failWarning = false;
+    assert(!exhaustedStatus && exhaustedStatus.code == LLCore::HE_BAD_ALLOC);
+    assert(!serviceAlive && !threads && Connection::count() == 0);
+}

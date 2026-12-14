@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<panel_camera_item
+ background_visible="false"
+ height="26"
+ layout="topleft"
+ width="26">
+  <panel_camera_item.icon_over
+   follows="top|left"
+     height="26"
+     image_name="ListItem_Over"
+     left="0"
+     mouse_opaque="false"
+     name="hovered_icon"
+     bottom="0"
+     scale_image="true"
+     visible="false"
+     width="26" />
+  <panel_camera_item.icon_selected
+   follows="top|left"
+     height="26"
+     image_name="ListItem_Select"
+     left="0"
+     mouse_opaque="false"
+     name="selected_icon"
+     bottom="0"
+     scale_image="true"
+     visible="false"
+     width="26" />
+  <panel_camera_item.picture
+     follows="top|left"
+     height="22"
+     image_name="Icon_For_Sale"
+     left="2"
+     mouse_opaque="false"
+     name="picture"
+     scale_image="true"
+     tab_stop="false"
+     bottom="2"
+     width="22" />
+  <panel_camera_item.selected_picture
+     follows="top|left"
+     height="22"
+     image_name="Cam_Rotate_In"
+     left="2"
+     mouse_opaque="false"
+     name="selected_picture"
+     scale_image="true"
+     tab_stop="false"
+     bottom="2"
+     visible="false"
+     width="22" />
+  <panel_camera_item.text
+   follows="top|left|right"
+     font="SansSerifMedium"
+     height="15"
+     left="30"
+     name="picture_name"
+     text_color="white"
+     bottom="4"
+     use_ellipses="true"
+     visible="false"
+     width="170"
+     word_wrap="false" >
+   Text
+   </panel_camera_item.text>
+</panel_camera_item>

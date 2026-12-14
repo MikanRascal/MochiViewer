@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// vkclean -- PASS-2 ALPHA INDIRECT DRAW PRUNE (LLCleanRendererVK::recordAlphaPrune).
+// Runs once after Pass 1a / c_vis_shade finishes reading alpha draw lists and before Pass 2
+// alpha passes (g_av_alpha_depth, MBOIT moments/shade, split blend). Zeroes instanceCount in
+// place (preserving gl_DrawID against g_bs_front) on draws that Pass 2 would otherwise fetch
+// and collapse per-vertex (invisible faceA < 1/255, untextured opaque-always, hashed crowd
+// avatar alpha, and worn-rigid attachments excluded from static world MBOIT lists).
+#include "clean_vs_inst.glsl"
+layout(local_size_x = 64) in;
+
+struct DrawCmd
+{
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer CmdBuf { DrawCmd c[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer CtrBuf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VsRows { VsInst r[]; };
+
+layout(push_constant) uniform AlphaPrunePush
+{
+    uvec2 cmd_addr;
+    uvec2 ctr_addr;
+    uvec2 vs_addr;
+    uint  ctr_slot;
+    uint  cap;
+    uint  n_inst;
+    uint  prune_flags; // bit 0: invisible, bit 1: opaque_always, bit 2: av_stochastic, bit 3: worn_rigid_static
+} pp; // 40 B
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    const uint cnt = min(CtrBuf(pp.ctr_addr).v[pp.ctr_slot], pp.cap);
+    if (i >= cnt) return;
+    CmdBuf cb = CmdBuf(pp.cmd_addr);
+    if (cb.c[i].instanceCount == 0u) return;
+    const uint id = cb.c[i].firstInstance;
+    if (id >= pp.n_inst) return;
+    const VsInst vi = VsRows(pp.vs_addr).r[id];
+    bool drop = false;
+    if ((pp.prune_flags & 1u) != 0u && (vi.aux & VSI_BLEND_INVISIBLE) != 0u) drop = true;
+    if ((pp.prune_flags & 2u) != 0u && (vi.aux & VSI_BLEND_OPAQUE_ALWAYS) != 0u) drop = true;
+    if ((pp.prune_flags & 4u) != 0u && (vi.aux & VSI_AV_STOCHASTIC) != 0u) drop = true;
+    if ((pp.prune_flags & 8u) != 0u && (vi.flags & 8u) == 0u
+        && ((((vi.flags & 1u) != 0u) && (vi.flags & 524288u) == 0u) || (vi.flags & 512u) != 0u))
+        drop = true;
+    if (drop) cb.c[i].instanceCount = 0u;
+}

@@ -1,0 +1,160 @@
+// Exact production source controller, inert UI/model/admission dependencies.
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+using U32 = unsigned;
+struct LLUUID
+{
+    unsigned value = 0;
+    static const LLUUID null;
+    std::string asString() const { return std::to_string(value); }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+static float clockSeconds = 0;
+struct LLTimer
+{
+    float deadline = 0;
+    void setTimerExpirySec(float delay) { deadline = clockSeconds + delay; }
+    bool hasExpired() const { return clockSeconds >= deadline; }
+};
+template<class T> using LLPointer = std::shared_ptr<T>;
+struct LLSD
+{
+    LLSD& operator[](const char*) { return *this; }
+    LLSD with(const char*, const std::string&) const { return {}; }
+};
+struct LLFloater
+{
+    explicit LLFloater(const char*) {}
+    virtual ~LLFloater() = default;
+    virtual bool postBuild() { return true; }
+};
+struct LLUICtrl { bool enabled = true; void setEnabled(bool value) { enabled = value; } };
+struct LLViewerInventoryItem
+{
+    LLUUID id;
+    LLUUID thumbnail;
+    LLUUID getUUID() const { return id; }
+    void setThumbnailUUID(LLUUID value) { thumbnail = value; }
+};
+struct Inventory
+{
+    std::map<unsigned, LLViewerInventoryItem*> items;
+    LLViewerInventoryItem* getItem(LLUUID id) const
+    {
+        auto it = items.find(id.value);
+        return it == items.end() ? nullptr : it->second;
+    }
+} gInventory;
+struct Idle
+{
+    bool registered = false;
+    void addFunction(void (*)(void*), void*) { registered = true; }
+    void deleteFunction(void (*)(void*), void*) { registered = false; }
+} gIdleCallbacks;
+struct AISAPI
+{
+    static inline LLAdmission::Code next = LLAdmission::Code::Busy;
+    static inline unsigned calls = 0;
+    static inline unsigned admitted = 0;
+    static inline unsigned targets[16] = {};
+    static LLAdmission UpdateItem(LLUUID id, const LLSD&)
+    {
+        ++calls;
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        targets[admitted++] = id.value;
+        return LLAdmission::admitted({admitted});
+    }
+};
+static unsigned refusedNotices = 0;
+static bool inventory_operation_admitted(const LLAdmission& result)
+{
+    if (!result.accepted()) ++refusedNotices;
+    return result.accepted();
+}
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+@CLASS@
+static LLUICtrl controls[5];
+LLFloaterInventoryThumbnailsHelper::LLFloaterInventoryThumbnailsHelper(const LLSD&)
+    : LLFloater("fixture")
+{
+    mPasteItemsBtn = &controls[0]; mPasteTexturesBtn = &controls[1];
+    mWriteThumbnailsBtn = &controls[2]; mClearThumbnailsBtn = &controls[3];
+    mLogMissingThumbnailsBtn = &controls[4];
+}
+bool LLFloaterInventoryThumbnailsHelper::postBuild() { return true; }
+void LLFloaterInventoryThumbnailsHelper::updateDisplayList() {}
+@METHODS@
+
+int main()
+{
+    using Code = LLAdmission::Code;
+    auto first = std::make_shared<LLViewerInventoryItem>();
+    first->id = {101}; first->thumbnail = {10};
+    auto second = std::make_shared<LLViewerInventoryItem>();
+    second->id = {102}; second->thumbnail = {11};
+    gInventory.items[101] = first.get(); gInventory.items[102] = second.get();
+    {
+        LLFloaterInventoryThumbnailsHelper ui({});
+        ui.mItemNamesItems["a"] = first; ui.mItemNamesItems["b"] = second;
+        ui.mTextureNamesIDs["a"] = {20}; ui.mTextureNamesIDs["b"] = {21};
+        ui.startThumbnailOperation(false);
+        assert(gIdleCallbacks.registered && !controls[0].enabled);
+        ui.continueThumbnailOperation();
+        assert(ui.mThumbnailCursor->first == "a" && first->thumbnail.value == 10);
+        assert(AISAPI::admitted == 0 && ui.mThumbnailActive);
+        const auto calls = AISAPI::calls;
+        ui.continueThumbnailOperation();
+        assert(AISAPI::calls == calls); // bounded polling, no per-frame allocation loop
+        AISAPI::next = Code::AllocationDeferred;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            clockSeconds += 0.26f;
+            ui.continueThumbnailOperation();
+        }
+        assert(!ui.mThumbnailActive && !gIdleCallbacks.registered);
+        assert(ui.mThumbnailCursor->first == "a" && first->thumbnail.value == 10);
+        assert(AISAPI::admitted == 0 && refusedNotices == 1);
+        assert(controls[2].enabled && !controls[0].enabled);
+
+        AISAPI::next = Code::Accepted;
+        ui.startThumbnailOperation(false); // explicit source resume, original cursor
+        ui.continueThumbnailOperation();
+        assert(first->thumbnail.value == 20 && ui.mThumbnailCursor->first == "b");
+        assert(AISAPI::admitted == 1 && AISAPI::targets[0] == 101);
+        AISAPI::next = Code::Busy;
+        ui.continueThumbnailOperation();
+        assert(second->thumbnail.value == 11 && AISAPI::admitted == 1);
+        clockSeconds += 0.26f;
+        AISAPI::next = Code::Accepted;
+        ui.continueThumbnailOperation();
+        assert(second->thumbnail.value == 21 && AISAPI::admitted == 2);
+        assert(AISAPI::targets[1] == 102); // previously accepted first row never replayed
+        ui.continueThumbnailOperation();
+        assert(!ui.mThumbnailActive && !gIdleCallbacks.registered && controls[0].enabled);
+        ui.continueThumbnailOperation();
+        assert(AISAPI::admitted == 2);
+
+        ui.startThumbnailOperation(true);
+        AISAPI::next = Code::Closed;
+        ui.continueThumbnailOperation();
+        assert(first->thumbnail.value == 20 && !ui.mThumbnailActive);
+        assert(ui.mThumbnailCursor->first == "a" && AISAPI::admitted == 2);
+        AISAPI::next = Code::Accepted;
+        ui.startThumbnailOperation(true);
+        ui.continueThumbnailOperation();
+        assert(first->thumbnail.value == 0 && AISAPI::admitted == 3);
+        gInventory.items.erase(102); // source generation disappeared, no stale target write
+        ui.continueThumbnailOperation();
+        assert(second->thumbnail.value == 21 && AISAPI::admitted == 3);
+        assert(gIdleCallbacks.registered);
+    }
+    assert(!gIdleCallbacks.registered && AISAPI::admitted == 3);
+    std::cout << "production thumbnail controller PASS: busy/closed/3 allocation deferrals/source resume/no replay/dead target/close\n";
+}

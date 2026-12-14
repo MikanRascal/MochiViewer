@@ -1,0 +1,196 @@
+// Actual production consumer methods; no viewer, transport, notification engine or cache implementation.
+#include <array>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+#include <boost/function.hpp>
+#include <boost/bind/bind.hpp>
+using namespace boost::placeholders;
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+#define BTN_RIGHT "right"
+#define BTN_LEFT "left"
+struct LLUUID {
+    unsigned value = 0;
+    static const LLUUID null;
+    LLUUID() = default; LLUUID(unsigned v):value(v){} explicit LLUUID(const std::string& s):value(static_cast<unsigned>(std::stoul(s))){}
+    bool operator==(LLUUID other)const{return value==other.value;}
+    bool operator!=(LLUUID other)const{return value!=other.value;}
+    bool operator<(LLUUID other)const{return value<other.value;}
+    bool notNull()const{return value!=0;} bool isNull()const{return !notNull();}
+    void setNull(){value=0;} std::string asString()const{return std::to_string(value);}
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+static bool failCopy = false;
+struct LLSD {
+    std::map<std::string,LLSD> fields; std::vector<LLSD> array;
+    std::string text; LLUUID uuid; int integer=0; size_t retained=128;
+    LLSD()=default; LLSD(const char* s):text(s){} LLSD(const std::string& s):text(s){} LLSD(LLUUID v):uuid(v){}
+    LLSD(LLSD&&)=default; LLSD& operator=(LLSD&&)=default;
+    LLSD(const LLSD& s) { if(std::exchange(failCopy,false))throw std::bad_alloc(); fields=s.fields;array=s.array;text=s.text;uuid=s.uuid;integer=s.integer;retained=s.retained; }
+    LLSD& operator=(const LLSD& s){LLSD copy(s);*this=std::move(copy);return *this;}
+    LLSD& operator=(const std::string& s){text=s;return *this;} LLSD& operator=(const char*s){text=s;return *this;}
+    LLSD& operator=(int v){integer=v;return *this;}
+    LLSD& operator[](const std::string& key){return fields[key];}
+    const LLSD& operator[](const std::string& key)const{static LLSD empty;auto i=fields.find(key);return i==fields.end()?empty:i->second;}
+    bool has(const std::string& key)const{return fields.count(key);}
+    std::string asString()const{return text;} int asInteger()const{return integer;}
+    LLUUID asUUID()const{return uuid;} bool isUndefined()const{return fields.empty()&&text.empty()&&uuid.isNull()&&!integer;}
+    bool retainedBytes(size_t limit,size_t& charge)const noexcept{if(retained>limit)return false;charge=retained;return true;}
+};
+@PAYLOAD@
+template<class T> struct LLHandle{T* ptr=nullptr;std::weak_ptr<int> life;T*get()const{return life.expired()?nullptr:ptr;}bool isDead()const{return !get();}};
+template<class T> struct LLHandleProvider{
+    std::shared_ptr<int> life=std::make_shared<int>(0);
+    LLHandle<T> getHandle(){return {static_cast<T*>(this),life};}
+    virtual ~LLHandleProvider()=default;
+};
+namespace LLCoreHttpUtil {struct HttpCoroutineAdapter{
+    static inline const std::string HTTP_RESULTS="http";
+    static bool getStatusFromLLSD(const LLSD& data){return data.integer!=0;}
+};}
+using Fn=boost::function<void(const LLSD&)>;
+struct Notification{LLUUID id;bool cancelled=false;std::function<bool(const LLSD&,const LLSD&)> fn;bool isCancelled()const{return cancelled;}LLUUID getID()const{return id;}};
+using LLNotificationPtr=std::shared_ptr<Notification>;
+struct LLNotifications{
+    std::map<LLUUID,LLNotificationPtr> live;
+    static LLNotifications& instance(){static LLNotifications n;return n;}
+    LLNotificationPtr find(LLUUID id){auto it=live.find(id);return it==live.end()?nullptr:it->second;}
+    void cancel(LLNotificationPtr n){n->cancelled=true;live.erase(n->id);}
+};
+static unsigned notices=0,permissionPrompts=0; static LLSD lastPermissionArgs,lastPermissionPayload;
+static bool failNotice=false;
+struct LLNotificationsUtil{
+    static LLNotificationPtr add(const std::string& name,const LLSD& args={},const LLSD& payload={},bool(*fn)(const LLSD&,const LLSD&)=nullptr){
+        if(std::exchange(failNotice,false))throw std::bad_alloc();
+        ++notices;
+        if(name=="ScriptQuestionExperience"){++permissionPrompts;lastPermissionArgs=args;lastPermissionPayload=payload;}
+        if(!fn)return {};
+        static unsigned next=1;auto n=std::make_shared<Notification>();n->id={next++};n->fn=fn;LLNotifications::instance().live[n->id]=n;return n;
+    }
+    static int getSelectedOption(const LLSD&,const LLSD& response){return response.integer;}
+};
+struct Events {unsigned posts=0;LLSD last;void post(const LLSD& data){++posts;last=data;}} events;
+struct LLEventPumps{static LLEventPumps&instance(){static LLEventPumps p;return p;}Events&obtain(const char*){return events;}};
+struct LLExperienceCache{
+    using ExperienceGetFn_t=Fn;
+    static inline const std::string NAME="name",EXPERIENCE_ID="id",PROPERTIES="properties",MATURITY="maturity";
+    enum{PROPERTY_GRID=1};
+    static inline LLAdmission::Code next=LLAdmission::Code::Busy;
+    static inline unsigned calls=0,writeCalls=0;static inline size_t lastCharge=0;
+    static inline bool sync=false,throwAdmission=false,scalarMiss=false;static inline LLSD cached;
+    static inline std::vector<Fn> pending;
+    static inline Fn writeTerminal;
+    static inline const Fn* borrowed=nullptr;
+    static LLExperienceCache&instance(){static LLExperienceCache c;return c;}
+    const LLSD&get(LLUUID){static const LLSD empty;return scalarMiss?empty:cached;}
+    LLAdmission get(LLUUID,const Fn&fn,size_t charge=0){++calls;lastCharge=charge;
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        if(charge>8*1024*1024)return LLAdmission::refused(LLAdmission::Code::TooLarge);
+        if(sync)fn(cached);else{assert(pending.size()<2048);pending.push_back(fn);}return LLAdmission::admitted();}
+    LLAdmission setExperiencePermission(LLUUID,const std::string&,const Fn&fn){++writeCalls;borrowed=&fn;
+        if(std::exchange(throwAdmission,false))throw std::bad_alloc();
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        writeTerminal=fn;return LLAdmission::admitted();}
+};
+@READ_HELPER@
+struct LLTrans{static std::string getString(const char* key){return key;}};
+struct LLSLURL{LLSLURL(const char*,LLUUID,const char*){}std::string getSLURLString()const{return "experience-profile";}};
+struct LLStringUtil{static inline const std::string null;};
+static bool cacheName=true;static bool* gCacheName=&cacheName;
+using LLUrlLabelCallback=std::function<void(const std::string&,const std::string&,const std::string&)>;
+struct LLUrlLabelSignal{
+    static inline unsigned live=0;LLUrlLabelCallback fn;
+    LLUrlLabelSignal(){++live;}~LLUrlLabelSignal(){--live;}
+    void connect(const LLUrlLabelCallback& f){fn=f;}
+    void operator()(const std::string&a,const std::string&b,const std::string&c){fn(a,b,c);}
+};
+struct LLUrlEntryBase{
+    struct LLUrlEntryObserver{std::string url;LLUrlLabelSignal* signal;};
+    std::multimap<std::string,LLUrlEntryObserver>mObservers;
+    virtual ~LLUrlEntryBase()=default;
+    std::string getIDStringFromUrl(const std::string&url)const{return url;}
+    std::string unescapeUrl(const std::string&url)const{return url;}
+};
+@URL_CLASS@
+LLUrlEntryExperienceProfile::LLUrlEntryExperienceProfile()=default;
+struct RlvSettings{static bool isAllowedExperience(LLUUID,int){return false;}};
+struct Agent{std::string getRegionCapability(const char*){return {};}}gAgent;
+struct LLCoros{static LLCoros&instance(){static LLCoros c;return c;}template<class T>void launch(const char*,T){} };
+struct RlvHandler:LLHandleProvider<RlvHandler>{
+    static inline bool enabled=true;unsigned blocked=0;std::string lastName;
+    static bool isEnabled(){return enabled;}
+    void addBlockedObject(LLUUID,const std::string& s){++blocked;lastName=s;}
+    void getAttachmentResourcesCoro(std::string){}
+    void onExperienceAttach(const LLSD&,const std::string&);void onExperienceEvent(const LLSD&);
+};
+struct Control{bool enabled=true;std::string text;void setText(const std::string&s){text=s;}void setEnabled(bool v){enabled=v;}};
+struct LLTextBox:Control{};
+struct LLScriptEdCore{LLUUID associated{42};void setAssociatedExperience(LLUUID id){associated=id;}};
+struct LLLiveLSLEditor:LLHandleProvider<LLLiveLSLEditor>{LLScriptEdCore script;LLScriptEdCore*mScriptEd=&script;unsigned updates=0;void updateExperiencePanel(){++updates;}
+    static void setAssociatedExperience(LLHandle<LLLiveLSLEditor>,const LLSD&);};
+struct LLSidepanelItemInfo:LLHandleProvider<LLSidepanelItemInfo>{LLTextBox box;template<class T>T*getChild(const char*){return &box;}
+    static void setAssociatedExperience(LLHandle<LLSidepanelItemInfo>,const LLSD&);};
+struct LLPanelGroupExperiences:LLHandleProvider<LLPanelGroupExperiences>{unsigned renders=0;void setExperienceList(const LLSD&){++renders;}
+    static void groupExperiencesResults(LLHandle<LLPanelGroupExperiences>,const LLSD&);};
+struct LLPanelExperiencePicker{LLUUID mQueryID{5};LLSD mResponse;unsigned filters=0;Control c;
+    Control*getChildView(const char*){return &c;}void filterContent(){++filters;}
+    void processResponse(const LLUUID&,const LLSD&);};
+@METHODS@
+static LLSD failed(){LLSD r;r[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS]=0;return r;}
+static LLSD good(){LLSD r;r[LLExperienceCache::EXPERIENCE_ID]=LLUUID{7};r[LLExperienceCache::NAME]="Name";r[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS]=1;return r;}
+static void finishWrite(LLSD data){auto fn=LLExperienceCache::writeTerminal;LLExperienceCache::writeTerminal.clear();fn(data);}
+static void respond(LLUUID id,int choice){auto n=LLNotifications::instance().find(id);assert(n);LLSD notice,response;notice["id"]=id;response.integer=choice;n->fn(notice,response);LLNotifications::instance().live.erase(id);}
+struct View:LLHandleProvider<View>{unsigned refreshes=0;bool throws=false;void refresh(){++refreshes;if(throws)throw std::bad_alloc();}};
+int main(){
+    using Cache=LLExperienceCache;using Code=LLAdmission::Code;
+    const Code refused[]={Code::Busy,Code::AllocationDeferred,Code::Closed,Code::TooLarge,Code::Unavailable,Code::Unsupported};
+    for(auto code:refused){
+        Cache::next=code;View view;assert(!llRequestExperienceRefresh({7},view.getHandle(),&View::refresh).accepted());assert(!view.refreshes);
+        LLSD args,payload;args["original"]="args";payload["original"]="payload";args.retained=4096;payload.retained=8192;
+        assert(!requestScriptExperienceDetails({7},args,payload).accepted());assert(Cache::lastCharge==12288);
+        assert(args["original"].asString()=="args"&&payload["original"].asString()=="payload");
+        LLUrlEntryExperienceProfile url;unsigned labels=0;const auto before=LLUrlLabelSignal::live;
+        url.getLabel("7",[&](const auto&,const auto&,const auto&){++labels;});assert(!labels&&url.mObservers.empty()&&LLUrlLabelSignal::live==before);
+    }
+    Cache::next=Code::Accepted;Cache::cached=LLSD{};Cache::sync=false;
+    {View view;assert(llRequestExperienceRefresh({7},view.getHandle(),&View::refresh).accepted());auto fn=Cache::pending.back();Cache::pending.clear();fn(failed());assert(!view.refreshes);fn(good());assert(view.refreshes==1);}
+    {auto view=std::make_unique<View>();assert(llRequestExperienceRefresh({7},view->getHandle(),&View::refresh).accepted());auto fn=Cache::pending.back();Cache::pending.clear();view.reset();fn(good());}
+    {View view;Cache::sync=true;Cache::cached=good();view.throws=true;bool threw=false;try{(void)llRequestExperienceRefresh({7},view.getHandle(),&View::refresh);}catch(const std::bad_alloc&){threw=true;}assert(threw&&view.refreshes==1);Cache::sync=false;Cache::cached=LLSD{};}
+    {LLSD args,payload;args.retained=LL_ADMISSION_BYTE_LIMIT;payload.retained=1;auto before=Cache::calls;assert(requestScriptExperienceDetails({7},args,payload).code()==Code::TooLarge&&Cache::calls==before);
+     args.retained=4096;payload.retained=8192;failCopy=true;assert(requestScriptExperienceDetails({7},args,payload).code()==Code::AllocationDeferred);
+     args["source"]="original";payload["source"]="original";assert(requestScriptExperienceDetails({7},args,payload).accepted());assert(Cache::lastCharge==12288);auto fn=Cache::pending.back();Cache::pending.clear();args["source"]="changed";payload["source"]="changed";auto prompts=permissionPrompts;fn(failed());assert(permissionPrompts==prompts);fn(good());assert(permissionPrompts==prompts+1&&lastPermissionArgs["source"].asString()=="original"&&lastPermissionPayload["source"].asString()=="original");}
+    Cache::cached=LLSD{};Cache::sync=false;
+    {auto url=std::make_unique<LLUrlEntryExperienceProfile>();unsigned labels=0;url->getLabel("7",[&](const auto&,const auto&,const auto&){++labels;});auto fn=Cache::pending.back();Cache::pending.clear();url.reset();fn(good());assert(!labels&&LLUrlLabelSignal::live==0);}
+    {auto url=std::make_unique<LLUrlEntryExperienceProfile>();unsigned labels=0;url->getLabel("7",[&](const auto&,const auto&,const auto&){++labels;url.reset();});auto fn=Cache::pending.back();Cache::pending.clear();fn(good());assert(!url&&labels==1&&LLUrlLabelSignal::live==0);}
+    {Cache::sync=true;Cache::cached=good();Cache::scalarMiss=true;auto url=std::make_unique<LLUrlEntryExperienceProfile>();unsigned labels=0;url->getLabel("7",[&](const auto&,const auto&,const auto&){++labels;url.reset();});assert(!url&&labels==1&&LLUrlLabelSignal::live==0);Cache::sync=false;Cache::cached=LLSD{};Cache::scalarMiss=false;}
+    {LLUrlEntryExperienceProfile url;unsigned labels=0;std::string label;
+     url.getLabel("7",[&](const auto&,const auto& value,const auto&){++labels;label=value;});auto fn=Cache::pending.back();Cache::pending.clear();fn(failed());assert(labels==1&&label.find("unavailable")!=std::string::npos&&url.mObservers.empty());}
+    {LLUrlEntryExperienceProfile url;auto noOp=[](const auto&,const auto&,const auto&){};for(unsigned i=0;i<512;++i)url.getLabel("7",noOp);auto calls=Cache::calls;url.getLabel("7",noOp);assert(url.mObservers.size()==512&&Cache::calls==calls);Cache::pending.clear();}assert(LLUrlLabelSignal::live==0);
+    {LLSD event;event["Permission"]=4;event["public_id"]=LLUUID{7};event["ObjectName"]="retained object name";auto owner=std::make_unique<RlvHandler>();owner->onExperienceEvent(event);assert(Cache::lastCharge>=event["ObjectName"].asString().size()+1);auto fn=Cache::pending.back();Cache::pending.clear();fn(failed());assert(!owner->blocked);RlvHandler::enabled=false;fn(good());assert(!owner->blocked);RlvHandler::enabled=true;fn(good());assert(owner->blocked==1);owner.reset();fn(good());}
+    {LLLiveLSLEditor editor;LLLiveLSLEditor::setAssociatedExperience(editor.getHandle(),failed());assert(editor.script.associated==LLUUID{42}&&!editor.updates);
+     LLSidepanelItemInfo info;info.box.text="original";LLSidepanelItemInfo::setAssociatedExperience(info.getHandle(),failed());assert(info.box.text=="original");
+     LLPanelGroupExperiences group;LLPanelGroupExperiences::groupExperiencesResults(group.getHandle(),failed());assert(!group.renders);
+     LLPanelExperiencePicker picker;picker.mResponse["original"]="retained";picker.processResponse({5},failed());assert(!picker.filters&&picker.mResponse["original"].asString()=="retained");}
+    // One Block source/callback. Refusal does not publish Block or replace it with a second source.
+    Cache::pending.clear();Cache::next=Code::Busy;auto posts=events.posts;const LLUUID first{7},second{8};
+    requestExperienceBlock(first);assert(experienceBlockSource.pending&&!experienceBlockSource.accepted&&experienceBlockSource.experience==first);auto prompt=experienceBlockSource.prompt;assert(prompt.notNull()&&LLNotifications::instance().live.size()==1);auto borrowed=Cache::borrowed;
+    requestExperienceBlock(second);assert(second==LLUUID{8}&&experienceBlockSource.experience==first&&Cache::borrowed==borrowed&&LLNotifications::instance().live.size()==1&&events.posts==posts);
+    auto writes=Cache::writeCalls;assert(experienceBlockSource.pending&&Cache::writeCalls==writes); // no autonomous retry
+    respond(prompt,0);assert(experienceBlockSource.experience==first&&Cache::borrowed==borrowed&&LLNotifications::instance().live.size()==1);
+    prompt=experienceBlockSource.prompt;respond(prompt,1);assert(!experienceBlockSource.pending&&LLNotifications::instance().live.empty());
+    Cache::throwAdmission=true;requestExperienceBlock(first);assert(experienceBlockSource.pending&&!experienceBlockSource.accepted);prompt=experienceBlockSource.prompt;
+    Cache::next=Code::Accepted;respond(prompt,0);assert(experienceBlockSource.accepted&&events.posts==posts);writes=Cache::writeCalls;requestExperienceBlock(first);assert(Cache::writeCalls==writes);finishWrite(failed());assert(!experienceBlockSource.pending&&events.posts==posts);
+    requestExperienceBlock(first);assert(experienceBlockSource.accepted);finishWrite(good());assert(events.posts==posts+1&&events.last["7"]["permission"].asString()=="Block"&&!experienceBlockSource.pending);
+    Cache::next=Code::Busy;requestExperienceBlock(first);prompt=experienceBlockSource.prompt;LLNotifications::instance().cancel(LLNotifications::instance().find(prompt));requestExperienceBlock(second);assert(experienceBlockSource.experience==second);respond(experienceBlockSource.prompt,1);
+    Cache::next=Code::Busy;failNotice=true;requestExperienceBlock(first);assert(experienceBlockSource.pending);Cache::next=Code::Accepted;requestExperienceBlock(first);finishWrite(good());assert(!experienceBlockSource.pending);
+    assert(LLUrlLabelSignal::live==0);
+    std::cout<<"PASS production consumer ownership, callback charge/lifetime and one-slot Block admission\n";
+}

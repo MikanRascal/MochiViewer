@@ -1,0 +1,162 @@
+// Production methods/state; inert HTTP, source queue, callback and UI boundaries.
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+static bool failNew=false;
+void* operator new(size_t n){if(std::exchange(failNew,false))throw std::bad_alloc();if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+using S32=int;using U32=unsigned;using F64=double;
+struct LLUUID{int n=0;static const LLUUID null;bool notNull()const{return n!=0;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+constexpr size_t LL_ADMISSION_BYTE_LIMIT=32*1024*1024;
+constexpr unsigned LL_ASSET_UPLOAD_TIMEOUT_SEC=60;
+struct LLSD
+{
+    using Boolean=bool;
+    std::map<std::string,LLSD> values;std::string text;int number=0;
+    LLSD()=default;LLSD(bool b):number(b){}LLSD(int n):number(n){}LLSD(const char*s):text(s){}LLSD(std::string s):text(std::move(s)){}
+    LLSD& operator[](const char*k){return values[k];}const LLSD& operator[](const char*k)const{static LLSD empty;auto it=values.find(k);return it==values.end()?empty:it->second;}
+    void clear(){values.clear();text.clear();number=0;}
+    bool has(const char*k)const{return values.count(k);}size_t size()const{return values.size();}
+    bool asBoolean()const{return number!=0;}int asInteger()const{return number;}
+    std::string asString()const{return text;}const std::string& asStringRef()const{return text;}
+    LLSD& with(const char*k,const LLSD& v){values[k]=v;return *this;}
+};
+static size_t llAdmissionPayloadBytes(const LLSD&){return 128;}
+struct LLApp{static bool isExiting(){return false;}};
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+namespace LLAssetType{enum EType{AT_TEXTURE};}
+namespace LLCore
+{
+    enum{HE_BAD_ALLOC=1,HE_SHUTTING_DOWN=2,HE_QUEUE_FULL=3};
+    struct HttpStatus{enum{LLCORE=1};int code=200,type=0;HttpStatus()=default;explicit HttpStatus(int c):code(c){}HttpStatus(int t,int c):code(c),type(t){}int getType()const{return type;}int getStatus()const{return code;}explicit operator bool()const{return type==0&&code>=200&&code<300;}};
+    struct HttpRequest{using ptr_t=std::shared_ptr<HttpRequest>;};
+    struct HttpOptions{using ptr_t=std::shared_ptr<HttpOptions>;int retries=-1;void setTimeout(unsigned){}void setRetries(int n){retries=n;}};
+}
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t=std::shared_ptr<HttpCoroutineAdapter>;
+    static constexpr const char* HTTP_RESULTS="http", *HTTP_RESULTS_NOT_SUBMITTED="not_submitted";
+    std::vector<LLSD> slots,files;unsigned slotCalls=0,fileCalls=0;bool throwSlot=false,throwFile=false;
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& sd){return sd["type"].asInteger()?LLCore::HttpStatus(1,sd["status"].asInteger()):LLCore::HttpStatus(sd["status"].asInteger());}
+    LLSD postAndSuspend(const LLCore::HttpRequest::ptr_t&,const std::string&,const LLSD&,const LLCore::HttpOptions::ptr_t& options){assert(options->retries==0);++slotCalls;if(throwSlot)throw std::bad_alloc();assert(slotCalls<=slots.size());return slots[slotCalls-1];}
+    LLSD postFileAndSuspend(const LLCore::HttpRequest::ptr_t&,const std::string&,LLUUID,LLAssetType::EType,const LLCore::HttpOptions::ptr_t& options){assert(options->retries==0);++fileCalls;if(throwFile)throw std::bad_alloc();assert(fileCalls<=files.size());return files[fileCalls-1];}
+};
+}
+struct LLResourceUploadInfo
+{
+    using ptr_t=std::shared_ptr<LLResourceUploadInfo>;
+@STATE@
+    std::string mName,mDescription;size_t mAdditionalRetainedBytes=0;
+    unsigned prepared=0,finished=0,failed=0,released=0,cancelled=0;bool callbackThrows=false,progress=false;U32 batch=0;
+    virtual ~LLResourceUploadInfo()=default;
+    virtual bool retainedBytes(size_t,size_t&)const noexcept;
+    void deferAdmission(LLAdmission::Code)noexcept;
+    void resetAdmissionForRetry()noexcept;
+    bool admissionDeferred()const noexcept{return mLocalDeferred;}
+    void finishCoprocedure()noexcept{mCoprocedureQueued=false;}
+    LLSD prepareUpload(){++prepared;return {}; }LLSD generatePostBody(){return {};}
+    LLUUID finishUpload(LLSD&){++finished;if(callbackThrows)throw std::bad_alloc();return {8};}
+    void releasePipeline(){++released;}
+    unsigned getBatchId()const{return batch;}void setBatchId(U32 n){batch=n;}
+    bool tracksProgress()const{return progress;}int getExpectedUploadCost()const{return 0;}
+    std::string getDisplayName()const{return "fake upload";}
+    LLAssetType::EType getAssetType()const{return LLAssetType::AT_TEXTURE;}
+    LLUUID getAssetId()const{return {7};}LLUUID getItemId()const{return {};}
+    bool countsAsBatchItem()const{return true;}bool showInventoryPanel()const{return false;}
+    void discardPrepared(){}void onCancelled(){++cancelled;}
+};
+struct LLAudioClip{std::string mFormatName;std::vector<int16_t> mSamples;};
+struct LLNewFileResourceUploadInfo:LLResourceUploadInfo{std::string mFileName,mTempFile;LLSD mWorkerResult;std::shared_ptr<LLAudioClip>mAudioClip;bool retainedBytes(size_t,size_t&)const noexcept override;};
+struct LLNewBufferedResourceUploadInfo:LLResourceUploadInfo{std::string mBuffer;bool retainedBytes(size_t,size_t&)const noexcept override;};
+struct LLBufferedAssetUploadInfo:LLResourceUploadInfo{std::string mContents;bool retainedBytes(size_t,size_t&)const noexcept override;};
+struct LLScriptAssetUpload:LLBufferedAssetUploadInfo{std::string mCompileTarget;bool retainedBytes(size_t,size_t&)const noexcept override;};
+struct LLUploadTracker
+{
+    static inline unsigned begins=0;static bool instanceExists(){return true;}static LLUploadTracker& instance(){static LLUploadTracker t;return t;}
+    unsigned begin(const std::string&,int,int,bool){++begins;return begins;}
+    bool isCancelled(unsigned)const{return false;}void cancelled(unsigned){}void sent(unsigned,const std::string&){}void answered(unsigned){}void charged(unsigned,int){}void succeeded(unsigned,LLUUID){}
+};
+struct LLUploadQueue{static inline LLAdmission::Code code=LLAdmission::Code::Busy;static LLUploadQueue& instance(){static LLUploadQueue q;return q;}LLAdmission submit(const std::string&,const LLResourceUploadInfo::ptr_t&){return code==LLAdmission::Code::Accepted?LLAdmission::admitted():LLAdmission::refused(code);}};
+struct LLNotificationsUtil{static inline unsigned notices=0;static void add(const char*,const LLSD&){++notices;}};
+struct LLCoprocedureManager
+{
+    enum class WorkClass{Read,Write};using CoProcedure_t=std::function<void(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&,const LLUUID&)>;
+    static inline LLAdmission::Code code=LLAdmission::Code::Busy;static inline CoProcedure_t pending;
+    static bool wasDeleted(){return false;}static LLCoprocedureManager& instance(){static LLCoprocedureManager m;return m;}
+    template<class F>LLAdmission enqueueCoprocedure(const char*,const char*,WorkClass kind,size_t bytes,const F& factory)
+    {assert(kind==WorkClass::Write&&bytes<=LL_ADMISSION_BYTE_LIMIT);if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);pending=factory();return LLAdmission::admitted();}
+};
+namespace LLStringUtil{using format_map_t=std::map<std::string,std::string>;}
+static std::string llformat(const char*,int){return "fake";}
+struct LLTrans{static std::string getString(const char*,const LLStringUtil::format_map_t&){return "fake";}};
+static bool can_afford_transaction(int){return true;}
+namespace llcoro{static void suspend(){}}
+struct LLStatusBar{static void sendMoneyBalanceRequest(){}};
+struct LLFloater{bool isShown()const{return false;}void notify(const LLSD&){}};
+struct LLFloaterReg{static LLFloater* findInstance(const char*){return nullptr;}};
+struct LLViewerAssetUpload
+{
+    static bool CheckAdmission(const LLAdmission&)noexcept;
+    static LLAdmission EnqueueInventoryUpload(const std::string&,const LLResourceUploadInfo::ptr_t&);
+    static LLAdmission EnqueueUploadCoproc(const std::string&,const LLResourceUploadInfo::ptr_t&);
+    static void AssetInventoryUploadCoproc(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&,const LLUUID&,std::string,LLResourceUploadInfo::ptr_t);
+    static void HandleUploadError(LLCore::HttpStatus,LLSD&,LLResourceUploadInfo::ptr_t& info,bool=false){++info->failed;}
+};
+@METHODS@
+@SCOPE@
+@CORO@
+static LLSD response(int status=200,bool unsent=false)
+{LLSD r;r["http"]["status"]=status;r["http"]["not_submitted"]=unsent;r["state"]="complete";return r;}
+static void run(const LLResourceUploadInfo::ptr_t& info,LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter)
+{info->mLocalDeferred=false;LLViewerAssetUpload::AssetInventoryUploadCoproc(adapter,{},"https://fake.invalid/FAKE",info);}
+int main()
+{
+    const std::string url="https://fake.invalid/FAKE";
+    auto info=std::make_shared<LLResourceUploadInfo>();info->progress=true;
+    assert(!LLViewerAssetUpload::EnqueueInventoryUpload(url,info).accepted()&&info->batch==0&&LLUploadTracker::begins==0);
+    assert(!LLViewerAssetUpload::CheckAdmission(LLAdmission::refused(LLAdmission::Code::Busy))&&LLNotificationsUtil::notices==1);
+    failNew=true;assert(!LLViewerAssetUpload::CheckAdmission(LLAdmission::refused(LLAdmission::Code::TooLarge)));
+    LLUploadQueue::code=LLAdmission::Code::Accepted;
+    assert(LLViewerAssetUpload::EnqueueInventoryUpload(url,info).accepted()&&info->batch&&LLUploadTracker::begins==1);
+    assert(!LLViewerAssetUpload::EnqueueUploadCoproc(url,info).accepted()&&!info->mCoprocedureQueued&&info->finished==0);
+    LLCoprocedureManager::code=LLAdmission::Code::Accepted;failNew=true;
+    auto a=LLViewerAssetUpload::EnqueueUploadCoproc(url,info);assert(a.code()==LLAdmission::Code::AllocationDeferred&&!info->mCoprocedureQueued);
+    a=LLViewerAssetUpload::EnqueueUploadCoproc(url,info);assert(a.accepted()&&info->mCoprocedureQueued);LLCoprocedureManager::pending={};info->mCoprocedureQueued=false;
+    auto adapter=std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();
+    auto slot=response();slot["uploader"]="https://fake.invalid/FILE";
+    adapter->slots={response(503,true),slot};adapter->files={response(503,true),response()};
+    run(info,adapter);assert(info->admissionDeferred()&&info->prepared==1&&adapter->slotCalls==1&&info->finished==0&&info->released==0);
+    run(info,adapter);assert(info->admissionDeferred()&&info->prepared==1&&adapter->slotCalls==2&&adapter->fileCalls==1&&info->released==0);
+    run(info,adapter);assert(info->finished==1&&info->released==1&&adapter->slotCalls==2&&adapter->fileCalls==2);
+    assert(!LLViewerAssetUpload::EnqueueUploadCoproc(url,info).accepted());
+    auto timeout=std::make_shared<LLResourceUploadInfo>();auto t=std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();t->slots={slot};t->files={response(504)};
+    run(timeout,t);assert(timeout->failed==1&&!timeout->admissionDeferred()&&timeout->released==1&&t->slotCalls==1&&t->fileCalls==1);
+    auto thrown=std::make_shared<LLResourceUploadInfo>();auto u=std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();u->throwSlot=true;
+    try{run(thrown,u);assert(false);}catch(const std::bad_alloc&){}
+    assert(u->slotCalls==1&&thrown->released==0&&thrown->failed==0&&!thrown->admissionDeferred());
+    auto callback=std::make_shared<LLResourceUploadInfo>();callback->callbackThrows=true;auto c=std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();c->slots={response()};
+    try{run(callback,c);assert(false);}catch(const std::bad_alloc&){}
+    assert(callback->finished==1&&callback->released==0&&!LLViewerAssetUpload::EnqueueUploadCoproc(url,callback).accepted());
+    auto oversized=std::make_shared<LLResourceUploadInfo>();auto o=std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();slot["uploader"]=std::string(4097,'x');o->slots={slot};run(oversized,o);
+    assert(oversized->failed==1&&oversized->released==1&&oversized->mAdmissionUploader.empty()&&o->fileCalls==0);
+    auto fresh=std::make_shared<LLResourceUploadInfo>(*info);
+    fresh->mSourceQueued=fresh->mCoprocedureQueued=fresh->mLocalDeferred=true;
+    fresh->resetAdmissionForRetry();
+    assert(!fresh->mSourceQueued&&!fresh->mCoprocedureQueued&&!fresh->mLocalDeferred&&fresh->mUploadPhase==LLResourceUploadInfo::UploadPhase::Prepare&&fresh->mAdmissionUploader.empty());
+    LLNewBufferedResourceUploadInfo payload;payload.mBuffer.reserve(100000);size_t bytes=0;assert(payload.retainedBytes(LL_ADMISSION_BYTE_LIMIT,bytes)&&bytes>=100000);
+    payload.mAdditionalRetainedBytes=LL_ADMISSION_BYTE_LIMIT;assert(!payload.retainedBytes(LL_ADMISSION_BYTE_LIMIT,bytes));
+    LLNewFileResourceUploadInfo audio;audio.mAudioClip=std::make_shared<LLAudioClip>();audio.mAudioClip->mSamples.reserve(90000);assert(audio.retainedBytes(LL_ADMISSION_BYTE_LIMIT,bytes)&&bytes>=180000);
+    LLScriptAssetUpload script;script.mContents.reserve(50000);script.mCompileTarget.reserve(1000);assert(script.retainedBytes(LL_ADMISSION_BYTE_LIMIT,bytes)&&bytes>=51000);
+    std::cout<<"actual upload protocol/admission/callback/capacity cases passed\n";
+}

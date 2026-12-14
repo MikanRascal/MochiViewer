@@ -1,0 +1,626 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// vkclean — DIFFUSE / SPECULAR DENOISER, spatial pass (#85 phase 2; LLCleanDenoiserVK): ONE
+// a-trous iteration (Dammertz 2010, variance-guided as SVGF -- Schied 2017) per dispatch,
+// step 2^k, 5x5 B3-spline taps. Iteration k reads OUT (k even) or IN (k odd) and writes the
+// other (IN is free: the temporal pass consumed it), so the final image alternates with the
+// iteration count (LLCleanDenoiserVK::finalIsIn).
+//
+// EDGE STOPS (per tap):
+//   depth   the centre's depth PLANE (view depth + its gradient per texel) predicts the tap's
+//           depth; the miss is measured against the plane's own change over the offset (so a
+//           grazing floor keeps its taps, a silhouette does not), prm1.x sigmas;
+//   normal  max(N.Nq, 0)^p: diffuse p = prm1.y, specular sharper with smoothness (a glossy lobe
+//           changes faster with the normal);
+//   rough   (specular) exp(-8 |r - rq|);
+//   lum     |l - lq| against prm0.w x the 3x3-prefiltered standard deviation of the signal's
+//           variance (SVGF): noise is averaged, real edges (light pools, gobo patterns) stay.
+// SEPARATE KERNELS: the diffuse runs every iteration; the specular only while k is below the
+// texel's specular a-trous depth (GEOM w; pdnSpecIters: 0 for a mirror -- no spatial blur --,
+// all of them for a rough lobe), so the kernel radius follows roughness and hit distance.
+// DISOCCLUSION HISTORY FIX (DN_HFIX_SHIFT; the GI denoiser): a centre younger than N frames widens
+// its luminance stop and weights its taps by their history length (converged neighbours fill it);
+// a settled centre down-weights taps younger than N (dnMaturity: no halo of a young sparkle).
+// Variance propagates as sum(w^2 var) / sum(w)^2. The final iteration stores the view depth
+// in the diffuse alpha (the consumer's depth-aware upsample) and the debug views.
+// (#869) THE SPLIT CHANNEL (dnSplitAtrous): each split light filtered over the taps that carry the
+// same light, its luminance stop from the one-ray estimate's Bernoulli bound; the final iteration
+// writes GEOM layer 4 for the consumer (and debug views 8 / 9 into layer 0).
+layout(local_size_x = 8, local_size_y = 8) in;
+#define CLEAN_VIEW CLEAN_VIEW_Z   // (#1608: a stereo pipeline runs the N views in one dispatch, z = N -- clean_dn_common.glsl)
+#include "clean_dn_common.glsl"
+
+const float kB3[5] = float[5](1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+
+bool dnSrcIsOut() { return (dp.ctl.y & 1u) == 0u; }
+vec4 dnSrc(ivec2 q, int l) { return dnSrcIsOut() ? imageLoad(uDnOut, ivec3(q, DN_L(l))) : imageLoad(uDnIn, ivec3(q, DN_L(l))); }
+void dnDst(ivec2 q, int l, vec4 v)
+{
+    if (dnSrcIsOut()) imageStore(uDnIn, ivec3(q, DN_L(l)), v);
+    else              imageStore(uDnOut, ivec3(q, DN_L(l)), v);
+}
+
+// 3x3 Gaussian of the variance (alpha) at unit offsets: the luminance edge-stop's sigma.
+vec2 dnPrefilterVar(ivec2 m, ivec2 D)
+{
+    const float kG[2] = float[2](1.0 / 4.0, 1.0 / 8.0);
+    vec2 v = vec2(0.0);
+    float ws = 0.0;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const ivec2 q = clamp(m + ivec2(dx, dy), ivec2(0), D - 1);
+            const float w = kG[abs(dx)] * kG[abs(dy)] * 4.0;   // (1/4, 1/8, 1/16 normalized below)
+            v += w * vec2(dnSrc(q, 0).a, dnSrc(q, 1).a);
+            ws += w;
+        }
+    return v / ws;
+}
+
+// ==================== SUN / MOON + SPLIT + DIFFUSE / SPECULAR (FUSED 5x5) ====================
+// Sun penumbra blur radius helper (DN_F_SUN; merged RT shadow pass).
+float dnSunBlurRadius(float r, float len)
+{
+    if (r < 0.0) return 0.0;
+    const float youth = 1.0 - clamp(len / 8.0, 0.0, 1.0);
+    return min(r * mix(0.5, 1.0, youth), dp.sun1.x);
+}
+bool dnSunPartial(vec3 v) { return any(greaterThan(v, vec3(0.002))) && any(lessThan(v, vec3(0.998))); }
+
+// RenderVKDenoiseDebug 8 / 9: the slots in 4-texel diagonal bands (cycling through the slots in
+// use), each band the hue of its light's id (9: x its denoised visibility); near-black = no split
+// light at this texel.
+vec3 dnSplitDebug(uint dbg, ivec2 m, uvec2 ids, vec4 v)
+{
+    uint n = 0u;
+    for (uint k = 0u; k < PDN_SPLIT_MAX; ++k) if (pdnSplitWord(ids, k) != 0u) n = k + 1u;
+    if (n == 0u) return vec3(0.03);
+    const uint k = (uint(m.x + m.y) / 4u) % n;
+    const uint id = pdnSplitWord(ids, k);
+    if (id == 0u) return vec3(0.03);
+    const vec3 hue = pdnSplitHue(id);
+    return dbg == PDN_DBG_SPLIT_ID ? hue : hue * clamp(v[k], 0.0, 1.0);
+}
+
+void main()
+{
+    const ivec2 m = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 D = ivec2(dp.dims.xy);
+    if (any(greaterThanEqual(m, D))) return;
+    const uint k = dp.ctl.y & 7u;
+    const bool last = k + 1u >= dp.ctl.z;
+    const uint dbg = dnDebug();
+    const uint par = dnParity();
+
+#if defined(DN_COMBINED) && !defined(DN_AGE_NARROW)
+#define DN_SPLIT_CUR(q) dnCSplitLoad(q, par, PDN_C_HIST)
+#define DN_SPLIT_FINAL(v) dnCSplitStore(m, par, PDN_C_RAW, v)
+#else
+    const int spGl = PDN_SPLIT_GEOM_PAR + int(par);
+#define DN_SPLIT_CUR(q) imageLoad(uDnGeom, ivec3(q, DN_L(spGl)))
+#define DN_SPLIT_FINAL(v) imageStore(uDnGeom, ivec3(m, DN_L(PDN_SPLIT_GEOM_FINAL)), v)
+#endif
+
+    const bool splitActive = dnSplitOn();
+    const int spL = splitActive ? dnSplitLayer() : 0;
+    const bool sunActive = dnSunOn();
+
+    // Early sky exit before dnSurfGrad (4 loads), uDnGeom, uDnAge, dnSrc(0/1), and dnSpecularOwner.
+    {
+        float cz; vec3 cn; float cr;
+        dnTapSurf(m, par, cz, cn, cr);
+        if (cz <= 0.0)
+        {
+            if (splitActive)
+            {
+                dnDst(m, spL, dnExactSpecular() ? vec4(0.0) : vec4(1.0));
+                if (last) DN_SPLIT_FINAL(uvec4(0u));
+            }
+            dnDst(m, 0, vec4(0.0));   // (a = 0: no depth for the consumer's upsample)
+            dnDst(m, 1, vec4(0.0));
+            if (sunActive) dnDst(m, 2, vec4(1.0, 1.0, 1.0, last ? -1.0 : 0.0));
+            return;
+        }
+    }
+    const DnGeom g = dnGeomCentre(m, par);
+    const uint specularOwner = dnSpecularOwner(m, par);
+    const vec4 cD = dnSrc(m, 0), cS = dnSrc(m, 1);
+
+    const int stepK = 1 << int(min(k, 7u));
+    const bool rawV = dnRawView();
+
+    // ---- Split channel setup (#869) ----
+    vec4 spV = vec4(1.0);
+    uvec2 spIds = uvec2(0u);
+    uvec4 spCur = uvec4(0u);
+    vec4 spC = vec4(1.0), spO = vec4(1.0), spPhi = vec4(1.0), spLsc = vec4(1.0);
+    uvec4 spCid = uvec4(0u);
+    bvec4 spOn = bvec4(false);
+    bool runSplitLoop = false;
+    bool splitDirectDone = false;
+    if (splitActive)
+    {
+        spCur = DN_SPLIT_CUR(m);
+        spIds = spCur.xy;
+        if (dnExactSpecular())
+        {
+            spV = dnSrc(m, spL);
+            dnDst(m, spL, spV);
+            if (last) DN_SPLIT_FINAL(spCur);
+            splitDirectDone = true;
+        }
+        else
+        {
+            spC = dnSrc(m, spL);
+            spO = spC;
+            const vec4 mlen = dnSplitAges(m, par);
+            for (uint s = 0u; s < PDN_SPLIT_MAX; ++s)
+            {
+                spCid[s] = pdnSplitWord(spCur.xy, s);
+                if (spCid[s] == 0u) { spO[s] = 1.0; continue; }
+                const float len = mlen[s];
+                const float v = clamp(spC[s], 0.0, 1.0);
+                const float var = max(v * (1.0 - v), len < 4.0 ? 0.25 : 0.0) / max(len, 1.0);
+                spPhi[s] = dp.prm0.w * sqrt(var) + 1e-4;
+                spLsc[s] = len <= 0.0 ? 0.0 : 1.0;
+                spOn[s] = var > 1e-6;
+            }
+            runSplitLoop = any(spOn) && !rawV;
+        }
+    }
+
+    // ---- Sun / moon channel setup (DN_F_SUN) ----
+    vec4 sunC = vec4(1.0), sunO = vec4(1.0);
+    float sunLc = 0.0, sunSl = 1.0, sunLenc = 1.0;
+    bool sunYoung = false, sunMyoung = false;
+    bool runSunLoop = false;
+    if (sunActive)
+    {
+        sunC = dnSrc(m, 2);
+        PdnSunHist h = pdnUnpackSunHist(dnSunHistImg() ? imageLoad(uDnSunHist, ivec3(m, DN_L(int(par)))) : uvec4(0u));
+        h.len = dnAges(m, par).z / HT_REF_MS;
+        if (!dnSunHistImg() && k == 0u)
+        {
+            bool dyn0;
+            pdnSunDecA(imageLoad(uDnIn, ivec3(m, DN_L(2))).a, h.r, dyn0);
+        }
+        sunLenc = max(h.len, 1.0);
+        sunYoung = h.len < 4.0;
+        sunMyoung = sunYoung && h.cnt > 0u;
+        float rpen = h.r;
+        if (sunMyoung)
+        {
+            if (k == 0u)
+            {
+                const float mm = clamp(dnLum3(sunC.rgb), 0.0, 1.0);
+                sunC.a = mm * (1.0 - mm) / dnSunRays() / sunLenc;
+            }
+        }
+        else if (sunYoung && (k == 0u || dnSunHistImg()))
+        {
+            float s1 = 0.0, s2 = 0.0, nn = 0.0;
+            for (int j = -1; j <= 1; ++j)
+                for (int i = -1; i <= 1; ++i)
+                {
+                    const ivec2 o = ivec2(i, j);
+                    const ivec2 q = clamp(m + o, ivec2(0), D - 1);
+                    if (o != ivec2(0))
+                    {
+                        float qz; vec3 qn; float qr;
+                        dnTapSurf(q, par, qz, qn, qr);
+                        const float zp = dnSurfaceDepthAt(g, m, q);
+                        if (dnShadowPlane() && !(zp > 0.0)) continue;
+                        if (qz <= 0.0 || abs(qz - zp) > max(0.04 * g.z, 0.02)) continue;
+                        if (dnSunHistImg()) rpen = max(rpen, pdnUnpackSunHist(imageLoad(uDnSunHist, ivec3(q, DN_L(int(par))))).r);
+                    }
+                    if (k == 0u)
+                    {
+                        const float l = dnLum3((o == ivec2(0)) ? sunC.rgb : dnSrc(q, 2).rgb);
+                        s1 += l; s2 += l * l; nn += 1.0;
+                    }
+                }
+            if (k == 0u && nn > 0.0) sunC.a = max(sunC.a, max(s2 / nn - (s1 / nn) * (s1 / nn), 0.0) / sunLenc);
+        }
+        float r = dnSunBlurRadius(rpen, h.len);
+        if (sunMyoung) r = max(r, min(1.0, dp.sun1.x));
+        const bool want = dnSunPartial(sunC.rgb) || sunYoung || sunC.a > 1e-5;
+        runSunLoop = !dnSunRaw() && dp.sun1.x > 0.0 && want && r >= (stepK == 1 ? 0.5 : float(stepK));
+        sunO = sunC;
+        if (runSunLoop)
+        {
+            sunLc = dnLum3(sunC.rgb);
+            const float sunPhi = dp.dims.x < dp.dims.z ? 2.5 : 4.0;
+            sunSl = sunPhi * sqrt(max(sunC.a, 0.0)) + 1e-3;
+        }
+    }
+
+    // ---- Diffuse / specular channel setup ----
+#ifdef DN_COMBINED
+    const bool dbgEarly = (dbg == PDN_DBG_SKIN_RECOVERY || dbg == PDN_DBG_DROP || dbg == PDN_DBG_SURF);
+#else
+    const bool dbgEarly = (dbg == PDN_DBG_SKIN_RECOVERY || dbg == PDN_DBG_DROP);
+#endif
+    vec3 oD = cD.rgb, oS = cS.rgb;
+    float ovD = cD.a, ovS = cS.a;
+    const bool unkD = dnConf(g.lenD) < 1.0, unkS = dnConf(g.lenS) < 1.0;
+    bool fillD = !unkD;
+    bool runMainLoop = false;
+    bool diffOn = false, specOn = false, exactC = false, moverC = false, exC = false;
+    float lcD = 0.0, lcS = 0.0, baseD = 1.0, baseS = 1.0, yD = 0.0, yS = 0.0;
+    float phiD = 1.0, phiS = 1.0, lD = 0.0, lS = 0.0, lsD = 1.0, lsS = 1.0;
+    float pS = 32.0, pD = dp.prm1.y;
+    uint kStep = k;
+    if (!dbgEarly)
+    {
+        const vec2 gv = (k == 0u && !rawV) ? dnPrefilterVar(m, D) : vec2(cD.a, cS.a);
+        const uint convIt = dnConvIters();
+        diffOn = convIt == 0u || !pdnMetaConv(g.meta) || k < convIt;
+#ifdef DN_AGE_NARROW
+        // On dark diffuse GI surfaces (L < 0.005), 30-100% noise has variance <= 1e-6 and underflows FP16;
+        // never short-circuit A-trous filtering on non-black GI texels based on an absolute 1e-6 variance floor.
+        const float giLum0 = pdnLum(cD.rgb);
+        const bool idle = !(pdnMetaW(g.meta) > 0.0)
+                       || (giLum0 < 1e-5 && gv.x < 1e-8 && gv.y < 1e-6 && !unkD && !unkS)
+                       || (!diffOn && k >= pdnMetaSpecIt(g.meta));
+#else
+        const float radLumD = pdnLum(cD.rgb), radLumS = pdnLum(cS.rgb);
+        const bool darkRad = dnRadiance() && ((radLumD > 1e-5 && radLumD < 0.05) || (radLumS > 1e-5 && radLumS < 0.05));
+        const bool idle = !(pdnMetaW(g.meta) > 0.0) || (!darkRad && gv.x < 1e-6 && gv.y < 1e-6 && !unkD && !unkS)
+                       || (!diffOn && k >= pdnMetaSpecIt(g.meta));
+#endif
+        runMainLoop = !rawV && !idle;
+        if (runMainLoop)
+        {
+            lcD = g.lenD; lcS = g.lenS;
+            const uint motW = imageLoad(uDnMot, DN_MOT(m)).w;
+            exactC = dnExactMot(motW);
+            moverC = dnRadiance() && dnRecCd(g.rec) > 0u;
+            baseD = max(dp.prm0.x, 1.0);
+            baseS = max(mix(dp.prm1.w, dp.prm0.y, smoothstep(0.05, 0.6, g.rough)), 1.0);
+            yD = (unkD || exactC) ? 0.0 : dnYouthTo(lcD, baseD);
+            yS = (unkS || exactC) ? 0.0 : dnYouthTo(lcS, baseS);
+#ifdef DN_AGE_NARROW
+            lD = giLum0; lS = pdnLum(cS.rgb);
+#else
+            lD = radLumD; lS = radLumS;
+#endif
+#ifdef DN_AGE_NARROW
+            // Prevent FP16 variance underflow on dark diffuse GI surfaces (L < 0.05) from collapsing phiD
+            // to 1e-4 and locking noisy dark blotches as hard edges (depth/normal stops still guard geometry).
+            const float giDarkSd = (lD > 1e-5 && lD < 0.05) ? 0.18 * lD * (1.0 - lD / 0.05) : 0.0;
+            phiD = (dp.prm0.w * max(sqrt(max(gv.x, 0.0)), giDarkSd) + 2e-4) * (1.0 + 2.0 * yD);
+#else
+            const float radDarkSdD = (dnRadiance() && lD > 1e-5 && lD < 0.05) ? 0.15 * lD * (1.0 - lD / 0.05) : 0.0;
+            phiD = (dp.prm0.w * max(sqrt(max(gv.x, 0.0)), radDarkSdD) + 1e-4) * (1.0 + 2.0 * yD);
+#endif
+            const float radDarkSdS = (dnRadiance() && lS > 1e-5 && lS < 0.05) ? 0.15 * lS * (1.0 - lS / 0.05) : 0.0;
+            phiS = (dp.prm0.w * max(sqrt(max(gv.y, 0.0)), radDarkSdS) + 1e-4) * (1.0 + 2.0 * yS);
+            lsD = unkD ? 0.0 : 1.0; lsS = unkS ? 0.0 : 1.0;
+            specOn = k < pdnMetaSpecIt(g.meta);
+            pS = mix(256.0, 32.0, smoothstep(0.0, 0.6, g.rough));
+            pD = dp.prm1.y;
+            if (dnYoungBoost())
+            {
+                pD = mix(pD, min(pD, 8.0), yD);
+                if (!dnSpecularLobeGuard()) pS = mix(pS, min(pS, 8.0), yS);
+                if (k > 0u && max(yD, yS) >= 0.5) kStep = k + 1u;
+            }
+            exC = dnMoverExact() && (motW & PDN_MOT_EXACT_SET) != 0u;
+        }
+    }
+
+    vec3 sD = vec3(0.0), sS = vec3(0.0);
+    float wD = 0.0, wS = 0.0, vD = 0.0, vS = 0.0, nbD = 0.0;
+
+#ifndef DN_AGE_NARROW
+    // Single fused 5x5 neighborhood walk shared across Split, Sun, and Diffuse/Specular
+    // whenever main uses stepK (all k == 0 texels and all settled k > 0 texels).
+    const bool fuseMain = runMainLoop && (kStep == k);
+    if (runSplitLoop || runSunLoop || fuseMain)
+    {
+        vec4 spSum = vec4(0.0), spWs = vec4(0.0);
+        vec3 sunSum = vec3(0.0);
+        float sunWsum = 0.0, sunVsum = 0.0;
+        const bool sameNormPow = (pD == dp.prm1.y);
+        for (int j = -2; j <= 2; ++j)
+            for (int i = -2; i <= 2; ++i)
+            {
+                const ivec2 off = ivec2(i, j) * stepK;
+                const ivec2 q = m + off;
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, D))) continue;
+                const float h = kB3[i + 2] * kB3[j + 2];
+                if (off == ivec2(0))
+                {
+                    if (runSplitLoop)
+                    {
+                        for (uint s = 0u; s < PDN_SPLIT_MAX; ++s)
+                        {
+                            const float hc = spLsc[s] > 0.0 ? h : h * DN_UNKNOWN_W;
+                            spSum[s] += hc * spC[s]; spWs[s] += hc;
+                        }
+                    }
+                    if (runSunLoop && h > 1e-6)
+                    {
+                        sunSum += h * sunC.rgb;
+                        sunVsum += h * h * sunC.a;
+                        sunWsum += h;
+                    }
+                    if (fuseMain)
+                    {
+                        const float hd = unkD ? h * DN_UNKNOWN_W : h, hs = unkS ? h * DN_UNKNOWN_W : h;
+                        if (diffOn) { sD += hd * cD.rgb; vD += hd * hd * cD.a; wD += hd; }
+                        if (specOn) { sS += hs * cS.rgb; vS += hs * hs * cS.a; wS += hs; }
+                    }
+                    continue;
+                }
+                float qz; vec3 qn; float qrough;
+                dnTapSurf(q, par, qz, qn, qrough);
+                if (qz <= 0.0) continue;
+                const float predicted = dnSurfaceDepthAt(g, m, q);
+                if (dnShadowPlane() && !(predicted > 0.0)) continue;
+                const float dz = dnShadowPlane() ? predicted - g.z : dot(g.grad, vec2(off));
+                const float wz = exp(-abs(qz - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
+                const float nn = max(dot(g.n, qn), 0.0);
+                const float powBase = (runSplitLoop || (fuseMain && sameNormPow)) ? pow(nn, dp.prm1.y) : 0.0;
+
+                if (runSplitLoop)
+                {
+                    const float wg = h * wz * powBase;
+                    if (wg > 1e-6)
+                    {
+                        const uvec4 qs = DN_SPLIT_CUR(q);
+                        const vec4 qv = dnSrc(q, spL);
+                        for (uint s = 0u; s < PDN_SPLIT_MAX; ++s)
+                        {
+                            if (!spOn[s]) continue;
+                            const int jj = pdnSplitFind(qs.xy, spCid[s]);
+                            if (jj < 0) continue;
+                            const float v = qv[jj];
+                            const float w = wg * dnConf(dnSplitAges(q, par)[jj])
+                                          * exp(-spLsc[s] * abs(v - spC[s]) / spPhi[s]);
+                            if (w > 1e-6) { spSum[s] += w * v; spWs[s] += w; }
+                        }
+                    }
+                }
+
+                if (runSunLoop)
+                {
+                    const float nn2 = nn * nn;
+                    const float nn4 = nn2 * nn2;
+                    float wSun = h * wz * (nn4 * nn4);
+                    if (wSun > (sunYoung && !sunMyoung ? 1.25e-7 : 1e-6))
+                    {
+                        const vec4 vSun = dnSrc(q, 2);
+                        wSun *= exp(-abs(dnLum3(vSun.rgb) - sunLc) / sunSl);
+                        if (sunYoung && !sunMyoung)
+                            wSun *= clamp((dnAges(q, par).z / HT_REF_MS) / sunLenc, 1.0, 8.0);
+                        if (wSun > 1e-6)
+                        {
+                            sunSum += wSun * vSun.rgb;
+                            sunVsum += wSun * wSun * vSun.a;
+                            sunWsum += wSun;
+                        }
+                    }
+                }
+
+                if (fuseMain)
+                {
+                    bool mainOk = true;
+                    if (exC || exactC)
+                    {
+                        const uint mq = imageLoad(uDnMot, DN_MOT(q)).w;
+                        if (exC && (mq & PDN_MOT_EXACT_SET) == 0u) mainOk = false;
+                        if (exactC && !dnExactMot(mq)) mainOk = false;
+                    }
+                    if (mainOk && h * wz > 1e-7)
+                    {
+                        const float wnD = diffOn ? h * wz * (sameNormPow ? powBase : pow(nn, pD)) : 0.0;
+                        const bool doD = diffOn && wnD > (1e-6 / DN_HFIX_MAXW);
+                        const bool specGate = specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner)
+                                           && (!dnSpecularLobeGuard() || length(vec2(off)) <= pdnSpecRadius(g.rough, 0.0, g.z));
+                        const float wnS = specGate ? h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - qrough)) : 0.0;
+                        const bool doS = specGate && wnS > (1e-6 / DN_HFIX_MAXW);
+                        if (doD || doS)
+                        {
+                            const vec2 qAge = dnAges(q, par).xy / HT_REF_MS;
+                            if (doD)
+                            {
+                                const vec4 qD = dnSrc(q, 0);
+                                float w0 = wnD * dnConf(qAge.x) * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD);
+                                w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.x / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.x);
+                                if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(qAge.x) >= 1.0) nbD += w0; }
+                            }
+                            if (doS)
+                            {
+                                const vec4 qS = dnSrc(q, 1);
+                                float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
+                                w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.y / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.y);
+                                if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                            }
+                        }
+                    }
+                }
+            }
+        if (runSplitLoop)
+        {
+            for (uint s = 0u; s < PDN_SPLIT_MAX; ++s)
+                if (spOn[s] && spWs[s] > 0.0) spO[s] = spSum[s] / spWs[s];
+        }
+        if (runSunLoop && sunWsum > 1e-6)
+            sunO = vec4(sunSum / sunWsum, sunVsum / (sunWsum * sunWsum));
+    }
+#else
+    const bool fuseMain = false;
+#endif
+
+    // Finalize split and sun channel stores (independent layers from diffuse/specular).
+    if (splitActive && !splitDirectDone)
+    {
+        spO = clamp(spO, vec4(0.0), vec4(1.0));
+        spO = mix(spO, vec4(1.0), isnan(spO));
+        dnDst(m, spL, spO);
+        if (last)
+            DN_SPLIT_FINAL(uvec4(spCur.xy, pdnSplitPack4(uvec4(pdnSplitFinalPack(spO.x), pdnSplitFinalPack(spO.y),
+                                                               pdnSplitFinalPack(spO.z), pdnSplitFinalPack(spO.w)))));
+        spV = spO;
+    }
+#undef DN_SPLIT_CUR
+#undef DN_SPLIT_FINAL
+
+    if (sunActive)
+    {
+        sunO.rgb = pdnSunVis(sunO.rgb);
+        dnDst(m, 2, vec4(sunO.rgb, last ? g.z : min(max(sunO.a, 0.0), 60000.0)));
+    }
+
+    if (dbgEarly)
+    {
+        dnDst(m, 0, vec4(cD.rgb, last ? g.z : cD.a));
+        dnDst(m, 1, cS);
+        return;
+    }
+
+    if (runMainLoop)
+    {
+        if (!fuseMain)
+        {
+            const int step = 1 << int(min(kStep, 7u));
+#ifdef DN_AGE_NARROW
+            // GI denoiser: 3x3 B-spline on k = 0,1 and 5x5 on the final wide pass (k >= 2) so coarse
+            // dark-room GI blotches smooth across +-11 half-res texels while keeping k=0,1 tap cost low.
+            const int rad = (k >= 2u) ? 2 : 1;
+            const float kB3_3[3] = float[3](0.25, 0.5, 0.25);
+            for (int j = -rad; j <= rad; ++j)
+                for (int i = -rad; i <= rad; ++i)
+                {
+                    const ivec2 o = ivec2(i, j) * step;
+                    const ivec2 q = m + o;
+                    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, D))) continue;
+                    const float h = (rad == 2) ? (kB3[i + 2] * kB3[j + 2]) : (kB3_3[i + 1] * kB3_3[j + 1]);
+#else
+            for (int j = -2; j <= 2; ++j)
+                for (int i = -2; i <= 2; ++i)
+                {
+                    const ivec2 o = ivec2(i, j) * step;
+                    const ivec2 q = m + o;
+                    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, D))) continue;
+                    const float h = kB3[i + 2] * kB3[j + 2];
+#endif
+                    if (o == ivec2(0))
+                    {
+                        const float hd = unkD ? h * DN_UNKNOWN_W : h, hs = unkS ? h * DN_UNKNOWN_W : h;
+                        if (diffOn) { sD += hd * cD.rgb; vD += hd * hd * cD.a; wD += hd; }
+                        if (specOn) { sS += hs * cS.rgb; vS += hs * hs * cS.a; wS += hs; }
+                        continue;
+                    }
+                    float qz; vec3 qn; float qrough;
+                    dnTapSurf(q, par, qz, qn, qrough);
+                    if (qz <= 0.0) continue;
+                    if (exC || exactC)
+                    {
+                        const uint mq = imageLoad(uDnMot, DN_MOT(q)).w;
+                        if (exC && (mq & PDN_MOT_EXACT_SET) == 0u) continue;
+                        if (exactC && !dnExactMot(mq)) continue;
+                    }
+                    const float predicted = dnSurfaceDepthAt(g, m, q);
+                    if (dnShadowPlane() && !(predicted > 0.0)) continue;
+                    const float dz = dnShadowPlane() ? predicted - g.z : dot(g.grad, vec2(o));
+                    const float wz = exp(-abs(qz - (g.z + dz)) / (dp.prm1.x * (abs(dz) + 0.002 * g.z) + 1e-4));
+                    if (h * wz <= 1e-7) continue;
+                    const float nn = max(dot(g.n, qn), 0.0);
+                    const float wnD = h * wz * pow(nn, pD);
+                    const bool doD = diffOn && wnD > (1e-6 / DN_HFIX_MAXW);
+                    const bool specGate = specOn && (!dnExactSpecular() || dnSpecularOwner(q, par) == specularOwner)
+                                       && (!dnSpecularLobeGuard() || length(vec2(o)) <= pdnSpecRadius(g.rough, 0.0, g.z));
+#ifdef DN_AGE_NARROW
+                    const float wnS = specGate ? wnD : 0.0;
+#else
+                    const float wnS = specGate ? h * wz * pow(nn, pS) * exp(-8.0 * abs(g.rough - qrough)) : 0.0;
+#endif
+                    const bool doS = specGate && wnS > (1e-6 / DN_HFIX_MAXW);
+                    if (doD || doS)
+                    {
+                        const vec2 qAge = dnAges(q, par).xy / HT_REF_MS;
+                        if (doD)
+                        {
+                            const vec4 qD = dnSrc(q, 0);
+                            float w0 = wnD * dnConf(qAge.x) * exp(-lsD * abs(pdnLum(qD.rgb) - lD) / phiD);
+                            w0 *= (yD > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.x / max(lcD, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.x);
+                            if (w0 > 1e-6) { sD += w0 * qD.rgb; vD += w0 * w0 * qD.a; wD += w0; if (dnConf(qAge.x) >= 1.0) nbD += w0; }
+                        }
+                        if (doS)
+                        {
+                            const vec4 qS = dnSrc(q, 1);
+#ifdef DN_AGE_NARROW
+                            float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(qS.r - cS.r) / phiS);
+#else
+                            float w1 = wnS * dnConf(qAge.y) * exp(-lsS * abs(pdnLum(qS.rgb) - lS) / phiS);
+#endif
+                            w1 *= (yS > 0.0 && !moverC) ? (dnRadiance() ? 1.0 : clamp(qAge.y / max(lcS, 1.0), 1.0, DN_HFIX_MAXW)) : dnMaturity(qAge.y);
+                            if (w1 > 1e-6) { sS += w1 * qS.rgb; vS += w1 * w1 * qS.a; wS += w1; }
+                        }
+                    }
+                }
+        }
+        if (diffOn) { oD = sD / wD; ovD = vD / (wD * wD); }
+        fillD = fillD || nbD > 1e-4;
+        if (specOn && wS > 0.0) { oS = sS / wS; ovS = vS / (wS * wS); }
+        if (dnRadiance() && k == 0u && !pdnMetaConv(g.meta) && (g.meta & 0x400u) == 0u && !exactC && !moverC)
+        {
+            const bool fbD = diffOn && lcD < min(DN_RAD_FEED_LEN, baseD - 1.0);
+            const bool fbS = specOn && wS > 0.0 && lcS < min(DN_RAD_FEED_LEN, baseS - 1.0);
+            if ((fbD || fbS) && dnColourHist())
+            {
+                vec3 hd, hs; float hvd, hvs;
+                pdnUnpackHist(imageLoad(uDnHist, ivec3(m, DN_L(int(par)))), hd, hs, hvd, hvs);
+                imageStore(uDnHist, ivec3(m, DN_L(int(par))), pdnPackHist(fbD ? pdnSane(oD) : hd, fbS ? pdnSane(oS) : hs, hvd, hvs));
+            }
+        }
+    }
+    if (last)
+    {
+        // The consumer's view: depth in the diffuse alpha (its upsample), debug overrides.
+        if (dbg == PDN_DBG_LEN)
+        {
+            oD = vec3(g.lenD / max(dp.prm0.x, 1.0), g.lenS / max(dp.prm0.y, 1.0),
+                      float(pdnMetaSpecIt(g.meta)) / 7.0);
+            oS = vec3(0.0);
+        }
+        else if (dbg == PDN_DBG_VAR)
+        {
+            const vec2 gv = dnPrefilterVar(m, D);
+            oD = vec3(clamp(sqrt(max(gv.x, 0.0)) / max(pdnLum(cD.rgb), 1e-3), 0.0, 1.0),
+                      clamp(sqrt(max(gv.y, 0.0)) / max(pdnLum(cS.rgb), 1e-3), 0.0, 1.0), 0.0);
+            oS = vec3(0.0);
+        }
+        else if (dnSplitOn() && (dbg == PDN_DBG_SPLIT_ID || dbg == PDN_DBG_SPLIT_RATIO))   // (#869: the split lights)
+        {
+            oD = dnSplitDebug(dbg, m, spIds, spV);
+            oS = vec3(0.0);
+        }
+        if (dbg == PDN_DBG_MOVER_EXACT)   // (RenderVKShadowMoverMask 2: the mover-exact set)
+        {
+            const uint mw = imageLoad(uDnMot, DN_MOT(m)).w;
+            const uint cd = pdnMotMoverCd(mw);
+            oD = vec3((mw & PDN_MOT_EXACT_SET) != 0u ? 1.0 : 0.0, cd > 0u ? 1.0 : 0.0, float(cd) / 15.0);
+            oS = vec3(0.0);
+        }
+        if (dbg == PDN_DBG_EXACT_SPECULAR)
+        {
+            oD = vec3(specularOwner != 0u ? 1.0 : 0.0);
+            oS = vec3(0.0);
+        }
+        if (dbg == PDN_DBG_HISTORY_CAUSE)
+            oD = vec3((g.meta & 1u) != 0u ? 1.0 : 0.0,
+                       (g.meta & 2u) != 0u ? 1.0 : 0.0,
+                       (g.meta & 4u) != 0u ? 1.0 : 0.0);
+        // (DN_F_INFO) a texel still UNKNOWN (length 0 and no neighbour filled it this iteration)
+        // hands the consumer its depth NEGATED: its upsample down-weights that tap (deferPdnFetch);
+        // every other texel -- a history, a seeded or a filled estimate -- is an ordinary tap
+        dnDst(m, 0, vec4(pdnSane(oD), fillD ? g.z : -g.z));
+        dnDst(m, 1, vec4(pdnSane(oS), min(ovS, 60000.0)));
+        return;
+    }
+    dnDst(m, 0, vec4(pdnSane(oD), min(ovD, 60000.0)));
+    dnDst(m, 1, vec4(pdnSane(oS), min(ovS, 60000.0)));
+}

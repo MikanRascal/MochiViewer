@@ -1,0 +1,346 @@
+// Actual worker completion/payload/options/wake methods, actual response/status
+// and atomic reference counting. Viewer, scheduling and payload storage boundaries
+// are explicit doubles. No native transfer, viewer or production URL is exercised.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+// Boost ownership wrappers are unused here; actual atomic RefCounted below.
+namespace boost { struct noncopyable {}; }
+#include "httptextureretry.h"
+#include "llnetworkmetrics.h"
+#define CHECK(value) do { if (!(value)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#value); std::abort(); } } while(false)
+#define llassert(value) CHECK(value)
+#define llassert_always(value) CHECK(value)
+#define LL_PROFILE_ZONE_SCOPED
+#define LL_ENDL '\n'
+struct NullLog { template<class T> NullLog& operator<<(const T&) noexcept { return *this; } };
+#define LL_INFOS(...) NullLog{}
+#define LL_INFOS_ONCE(...) NullLog{}
+#define LL_WARNS(...) NullLog{}
+#define LL_DEBUGS(...) NullLog{}
+using S32=int32_t; using U32=uint32_t; using F32=float; using F64=double;
+using S32Bytes=int; using S32BytesImplicit=int; using LLAtomicS32=std::atomic<S32>;
+static bool denyAllocation=false, diagnosticFailure=false, wakeFailure=false;
+static int failAllocation=-1;
+void* operator new(size_t bytes)
+{
+    if (denyAllocation || failAllocation==0) throw std::bad_alloc();
+    if (failAllocation>0) --failAllocation;
+    if (void* allocation=std::malloc(bytes ? bytes:1)) return allocation;
+    throw std::bad_alloc();
+}
+void operator delete(void* allocation) noexcept { std::free(allocation); }
+void operator delete(void* allocation, size_t) noexcept { std::free(allocation); }
+static double clockSeconds=0;
+struct LLTimer { static F64 getTotalSeconds() {return clockSeconds;} static F64 getTotalTime(){return clockSeconds;} };
+static time_t curl_getdate(const char*,void*) {return -1;} // native date-parser boundary
+constexpr int HTTP_PARTIAL_CONTENT=206;
+struct LLSD {};
+// ACTUAL_REFCOUNT
+namespace LLCoreInt { RefCounted::~RefCounted() {} }
+namespace LLCore {
+using HttpTime=uint64_t; using HttpHandle=void*;
+// ACTUAL_HTTP_ERROR
+// ACTUAL_HTTP_STATUS
+}
+#define _LLCORE_HTTP_COMMON_H_
+#include "httpoptions.cpp"
+namespace LLCore {
+struct HttpHeaders {
+    using ptr_t=std::shared_ptr<HttpHeaders>;
+    std::string retryAfter;
+    const std::string* find(const char*) const {return retryAfter.empty()?nullptr:&retryAfter;}
+};
+struct BufferArray: LLCoreInt::RefCounted {
+    inline static unsigned destroyed=0;
+    size_t bytes;
+    explicit BufferArray(size_t size):RefCounted(true),bytes(size){}
+    ~BufferArray() override {++destroyed;}
+    size_t size() const {return bytes;}
+};
+}
+// ACTUAL_RESPONSE_HEADER
+// ACTUAL_RESPONSE_SOURCE
+static const std::string HTTP_IN_HEADER_RETRY_AFTER="retry-after";
+struct LLAdaptiveRetryPolicy {static bool getSecondsUntilRetryAfter(const std::string&,F32&);};
+// ACTUAL_RETRY_PARSER
+static F32 ll_frand(){return 0.5f;}
+static int gSavedSettings=0;
+template<class T> struct LLCachedControl {
+    T value;
+    LLCachedControl(int,const char*,T initial):value(initial) {if(diagnosticFailure)throw std::bad_alloc();}
+    operator T() const {return value;}
+};
+struct LLMutexLock {
+    int* depth;
+    explicit LLMutexLock(int* lock):depth(lock){++*depth;}
+    ~LLMutexLock(){--*depth;}
+};
+struct LLTextureInfoDetails {static constexpr int REQUEST_TYPE_HTTP=0;};
+struct TextureInfo {
+    template<class... T> void setRequestStartTime(T...){}
+    template<class... T> void setRequestType(T...){}
+    template<class... T> void setRequestSize(T...){}
+    template<class... T> void setRequestOffset(T...){}
+    template<class... T> void setRequestCompleteTimeAndLog(T...){}
+};
+struct Fetcher {
+    TextureInfo mTextureInfo;
+    LLCore::HttpOptions::ptr_t mHttpOptions=std::make_shared<LLCore::HttpOptions>();
+    LLCore::HttpOptions::ptr_t mHttpOptionsWithHeaders=std::make_shared<LLCore::HttpOptions>();
+    unsigned removed=0;
+    int bytes=0;
+    Fetcher() {
+        mHttpOptionsWithHeaders->setWantHeaders(true);
+        for (const auto& options:{mHttpOptions,mHttpOptionsWithHeaders}) {
+            options->setUseRetryAfter(true); options->setMinBackoff(1000000);options->setMaxBackoff(5000000);
+        }
+    }
+    void removeFromHTTPQueue(int,int count) {++removed;bytes+=count;}
+};
+struct MetricTime {double value() const{return 0;}};
+struct LLViewerTexture {unsigned getBoostLevel() const{return 0;}};
+struct LLViewerTextureManager {static void findTextures(int,std::vector<LLViewerTexture*>&){}};
+static std::array<int,8> gTotalTextureBytesPerBoostLevel{};
+struct LLViewerStatsRecorder {
+    static LLViewerStatsRecorder& instance(){static LLViewerStatsRecorder recorder;return recorder;}
+    void textureFetch(){if(diagnosticFailure)throw std::bad_alloc();}
+};
+struct Id {
+    unsigned value=0;
+    void setNull(){value=0;}
+    bool isNull() const{return value==0;}
+    bool operator!=(Id other)const{return value!=other.value;}
+};
+struct LLViewerRegion {Id id;Id getRegionID()const{return id;}};
+struct Agent {LLViewerRegion* region=nullptr;LLViewerRegion* getRegion(){return region;}} gAgent;
+struct Image {int getDataSize()const{return 8;}};
+struct ImagePointer {
+    Image* image=nullptr;
+    Image* operator->()const{return image;}
+    ImagePointer& operator=(Image* value){image=value;return *this;}
+};
+struct LLTextureFetchWorker {
+    enum Type {FTT_DEFAULT,FTT_SERVER_BAKE,FTT_MAP_TILE};
+    enum State {WAIT_HTTP_REQ,LOAD_FROM_NETWORK,INIT,DONE};
+    enum Cache {NOT_WRITE,CAN_WRITE};
+    int mWorkMutex=0,mID=1,mRequestedSize=64,mRequestedOffset=0,mHttpPolicyClass=1;
+    bool mHttpActive=true,slotOwned=true,mLoaded=false,mHaveAllData=false;
+    LLCore::HttpHandle mHttpHandle=this;
+    Type mFTType;
+    State mState=WAIT_HTTP_REQ;
+    MetricTime mMetricsStartTime;
+    Fetcher fetcher;
+    Fetcher* mFetcher=&fetcher;
+    LLCore::AssetTrial::TextureRetry mTextureRetry;
+    LLCore::HttpOptions::ptr_t mRetryOptions;
+    bool mHttpSemanticRetry=false,mCorruptCacheRetried=false,mDropUnsent=false,mHttpWakeDebt=false;
+    unsigned mOptionPrepareFailures=0;
+    F64 mOptionPrepareDue=0;
+    inline static std::atomic<unsigned> sHttpWakeDebts{0};
+    unsigned releases=0,wakes=0,doneCalls=0,workCalls=0,postAttempts=0;
+    LLCore::HttpStatus mGetStatus;
+    std::string mGetReason;
+    std::string mUrl="opaque";
+    bool mCanUseHTTP=true;
+    int mWriteToCacheState=CAN_WRITE,mRetryAttempt=0;
+    Id mLastRegionId{1};
+    LLViewerRegion* region=nullptr;
+    int mDecodedDiscard=-1,mCachedSize=10,mDecodeHandle=0;
+    bool mInLocalCache=false;
+    ImagePointer mFormattedImage;
+    LLCore::BufferArray* mHttpBufferArray=nullptr;
+    unsigned mHttpReplySize=0,mHttpReplyOffset=0;
+    explicit LLTextureFetchWorker(Type type=FTT_DEFAULT):mFTType(type),mTextureRetry(type==FTT_SERVER_BAKE){}
+    ~LLTextureFetchWorker(){if(mHttpBufferArray)mHttpBufferArray->release();CHECK(!mHttpWakeDebt);}
+    void releaseHttpSemaphore(){if(slotOwned){slotOwned=false;++releases;}}
+    void wakeWork(){++postAttempts;if(wakeFailure)throw std::bad_alloc();++wakes;}
+    void setState(State state){mState=state;}
+    void recordTextureDone(bool,int){if(diagnosticFailure)throw std::bad_alloc();++doneCalls;}
+    LLViewerRegion* getRegion(){return region;}
+    bool doWork(int){++workCalls;return false;} // outer worker scheduling boundary
+    int callbackHttpGet(LLCore::HttpResponse*,bool,bool);
+    void onCompleted(LLCore::HttpHandle,LLCore::HttpResponse*);
+    void retryHttpWake();
+    bool prepareHttpOptions(LLCore::HttpOptions::ptr_t&);
+    bool missingBranch(int cur_size) {
+        static const LLCore::HttpStatus http_not_found(404);
+        // ACTUAL_MISSING_BRANCH
+        return true;
+    }
+    bool busyBranch(int cur_size) {
+        (void)cur_size;
+        static const LLCore::HttpStatus http_service_unavail(503);
+        // ACTUAL_BUSY_BRANCH
+        return true;
+    }
+    bool corruptBranch() {
+        const S32 param=0;
+        // ACTUAL_CORRUPT_BRANCH
+        return true;
+    }
+    bool retryWaitBranch() {
+        // ACTUAL_WAIT_RETRY
+        return true;
+    }
+};
+// ACTUAL_OPTIONS_PREPARE
+// ACTUAL_WAKE_RETRY
+// ACTUAL_PAYLOAD_COMMIT
+// ACTUAL_WORKER_COMPLETION
+static LLCore::HttpResponse* response(unsigned status,size_t bytes=0,unsigned retries=0) {
+    auto* result=new LLCore::HttpResponse;
+    result->setStatus(LLCore::HttpStatus::fromCodeNoAlloc(status,status>=200&&status<=299?LLCore::HE_SUCCESS:LLCore::HE_REPLY_ERROR));
+    result->setRetries(retries,0);
+    if(bytes){auto* body=new LLCore::BufferArray(bytes);result->setBody(body);body->release();}
+    return result;
+}
+int main() {
+    // Required completion and payload commit must work with every heap allocation
+    // denied, optional diagnostics failing and the wake lane initially unavailable.
+    for(unsigned code:{200U,206U,404U,503U}) {
+        LLTextureFetchWorker worker;
+        auto* reply=response(code,code<300?17:0);
+        if(code==206)reply->setRange(7,17,128);
+        auto* body=reply->getBody();
+        const auto destroyed=LLCore::BufferArray::destroyed;
+        denyAllocation=diagnosticFailure=wakeFailure=true;
+        worker.onCompleted(worker.mHttpHandle,reply);
+        CHECK(reply->getRefCount()==1 && worker.releases==1 && worker.fetcher.removed==1);
+        CHECK(!worker.mHttpActive && worker.mLoaded && worker.mHttpWakeDebt);
+        CHECK(worker.postAttempts==1 && worker.wakes==0 && worker.mWorkMutex==0);
+        CHECK(worker.mHttpSemanticRetry==(code==503));
+        if(code<300) {
+            CHECK(worker.mHttpBufferArray==body && body->getRefCount()==2);
+            CHECK(worker.mRequestedSize==17 && worker.fetcher.bytes==17);
+            if(code==206)CHECK(worker.mHttpReplyOffset==7 && worker.mHttpReplySize==17);
+        }
+        worker.onCompleted(worker.mHttpHandle,reply); // duplicate/stale callback
+        CHECK(worker.fetcher.removed==1 && worker.releases==1 && worker.postAttempts==1);
+        worker.retryHttpWake();CHECK(worker.postAttempts==2 && worker.mHttpWakeDebt);
+        wakeFailure=false;worker.retryHttpWake();
+        CHECK(worker.wakes==1 && !worker.mHttpWakeDebt && worker.sHttpWakeDebts==0);
+        denyAllocation=diagnosticFailure=false;
+        reply->release(); // core response can die: body ownership already committed
+        if(code<300)CHECK(body->getRefCount()==1 && LLCore::BufferArray::destroyed==destroyed);
+    }
+    // No stale handle can charge a budget, release another slot or consume a result.
+    {
+        LLTextureFetchWorker worker;auto* reply=response(503);
+        worker.onCompleted(nullptr,reply);
+        CHECK(worker.mHttpActive && worker.mTextureRetry.remaining()==5 && worker.fetcher.removed==0);
+        reply->release();
+    }
+    for(bool bake:{false,true}) {
+        LLTextureFetchWorker worker(bake?LLTextureFetchWorker::FTT_SERVER_BAKE:LLTextureFetchWorker::FTT_DEFAULT);
+        const unsigned budget=bake?10:5;
+        auto* reply=response(503);
+        auto headers=std::make_shared<LLCore::HttpHeaders>();headers->retryAfter="999999";reply->setHeaders(headers);
+        for(unsigned attempt=0;attempt<budget;++attempt) {
+            worker.mHttpActive=worker.slotOwned=true;worker.mState=worker.WAIT_HTTP_REQ;worker.mLoaded=false;
+            worker.onCompleted(worker.mHttpHandle,reply);
+            CHECK(worker.mHttpSemanticRetry && worker.mTextureRetry.remaining()==budget-attempt-1);
+            CHECK(worker.mTextureRetry.delay(clockSeconds)==(bake?3600:5));
+            CHECK(!worker.retryWaitBranch() && worker.mState==worker.WAIT_HTTP_REQ);
+            clockSeconds+=worker.mTextureRetry.delay(clockSeconds);
+            CHECK(!worker.retryWaitBranch() && worker.mState==worker.LOAD_FROM_NETWORK && !worker.mHttpSemanticRetry);
+            LLCore::HttpOptions::ptr_t options;
+            CHECK(worker.prepareHttpOptions(options));
+            CHECK(options->getRetries()==std::min(5U,worker.mTextureRetry.remaining()));
+            CHECK(options->getWantHeaders()==bake && options->getUseRetryAfter());
+            CHECK(worker.fetcher.mHttpOptions->getRetries()==5); // templates immutable
+        }
+        worker.mHttpActive=worker.slotOwned=true;worker.mState=worker.WAIT_HTTP_REQ;
+        worker.onCompleted(worker.mHttpHandle,reply);
+        CHECK(!worker.mHttpSemanticRetry && worker.mRequestedSize==-1);
+        reply->release();
+    }
+    // Native retries already spent reduce this same logical budget; native final
+    // errors never authorize worker replay, including a core allocation failure.
+    for(unsigned type:{0U,2U,503U}) {
+        LLTextureFetchWorker worker;auto* reply=response(503,0,4);
+        if(type!=503)reply->setStatus(LLCore::HttpStatus::fromCodeNoAlloc(type,27));
+        worker.onCompleted(worker.mHttpHandle,reply);
+        CHECK(worker.mTextureRetry.remaining()==(type==503?0:1));
+        CHECK(worker.mHttpSemanticRetry==(type==503));
+        reply->release();
+    }
+    {
+        LLTextureFetchWorker worker;
+        auto original=worker.fetcher.mHttpOptions;
+        original->setAnonymous(true); original->setSSLVerifyPeer(true); original->setSSLVerifyHost(false);
+        original->setBlockPrivateAddresses(true); original->setMaxBodyBytes(1234);
+        original->setTimeout(55); original->setConnectTimeout(22); original->setTransferTimeout(66);
+        original->setFollowRedirects(false); original->setDNSCacheTimeout(99); original->setLastModified(42);
+        original->setPriority(LLCore::HttpOptions::Priority::Critical); original->setTrace(2);
+        worker.mTextureRetry.nativeRetries(1);
+        LLCore::HttpOptions::ptr_t prepared; CHECK(worker.prepareHttpOptions(prepared));
+        CHECK(prepared!=original && prepared->getRetries()==4 && original->getRetries()==5);
+        CHECK(prepared->getAnonymous() && prepared->getSSLVerifyPeer() && !prepared->getSSLVerifyHost());
+        CHECK(prepared->getBlockPrivateAddresses() && prepared->getMaxBodyBytes()==1234);
+        CHECK(prepared->getTimeout()==55 && prepared->getConnectTimeout()==22 && prepared->getTransferTimeout()==66);
+        CHECK(!prepared->getFollowRedirects() && prepared->getDNSCacheTimeout()==99 && prepared->getLastModified()==42);
+        CHECK(prepared->getPriority()==original->getPriority() && prepared->getTrace()==2);
+    }
+    // Per-operation immutable options fail before issue. Sweep both allocation
+    // positions of make_shared on implementations with separate control storage.
+    for(int fault=0;fault<2;++fault) {
+        LLTextureFetchWorker worker;worker.mTextureRetry.nativeRetries(4);
+        LLCore::HttpOptions::ptr_t options;
+        failAllocation=fault;
+        const bool ready=worker.prepareHttpOptions(options);
+        failAllocation=-1;
+        if(ready)CHECK(options->getRetries()==1);
+        else {
+            CHECK(!worker.mDropUnsent && worker.mOptionPrepareFailures==1);
+            clockSeconds+=0.25;
+            CHECK(worker.prepareHttpOptions(options) && options->getRetries()==1);
+        }
+    }
+    {
+        LLTextureFetchWorker worker;worker.mTextureRetry.nativeRetries(5);
+        LLCore::HttpOptions::ptr_t options;
+        denyAllocation=true;
+        CHECK(!worker.prepareHttpOptions(options) && worker.mOptionPrepareFailures==1);
+        CHECK(!worker.prepareHttpOptions(options) && worker.mOptionPrepareFailures==1); // due guard
+        clockSeconds+=0.25;CHECK(!worker.prepareHttpOptions(options));
+        clockSeconds+=0.25;CHECK(!worker.prepareHttpOptions(options));
+        CHECK(worker.mDropUnsent && worker.mOptionPrepareFailures==3 && worker.fetcher.removed==0);
+        denyAllocation=false;
+    }
+    LLViewerRegion same{{1}},changed{{2}},third{{3}},invalid{{0}};
+    for(auto* current:{&same,&invalid,static_cast<LLViewerRegion*>(nullptr)}) {
+        LLTextureFetchWorker worker;worker.mGetStatus=LLCore::HttpStatus(404);worker.region=current;
+        for(unsigned repeat=0;repeat<6;++repeat)CHECK(worker.missingBranch(0));
+        CHECK(worker.mRetryAttempt==0);
+    }
+    {
+        LLTextureFetchWorker worker;worker.mGetStatus=LLCore::HttpStatus(404);worker.region=&changed;
+        CHECK(worker.missingBranch(7) && worker.mRetryAttempt==0); // preserve partial data
+        CHECK(!worker.missingBranch(0) && worker.mRetryAttempt==1 && worker.mUrl.empty());
+        worker.mUrl="opaque";worker.region=&third;
+        CHECK(worker.missingBranch(0) && worker.mRetryAttempt==1); // only one valid reroute
+        CHECK(!worker.corruptBranch() && worker.mCorruptCacheRetried && worker.workCalls==1);
+        CHECK(worker.corruptBranch() && worker.workCalls==1); // independent corrupt-cache once
+    }
+    {
+        LLTextureFetchWorker worker;worker.mGetStatus=LLCore::HttpStatus(503);worker.region=&changed;
+        CHECK(worker.busyBranch(0) && worker.mRetryAttempt==0); // no second 503 reroute owner
+    }
+    {
+        LLTextureFetchWorker worker;worker.mGetStatus=LLCore::HttpStatus(404);gAgent.region=&changed;
+        CHECK(!worker.missingBranch(0));gAgent.region=nullptr; // valid agent fallback retained
+    }
+    CHECK(LLTextureFetchWorker::sHttpWakeDebts==0);
+    std::puts("PASS actual texture completion/body/refcounts: heap-disabled commit, stale/duplicate defense, wake-only retry; shared native/semantic budget, options OOM, bounded valid404 and independent corrupt-cache once");
+}

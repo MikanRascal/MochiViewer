@@ -1,0 +1,209 @@
+// Exact production launch primitive + real Boost dispatch/yield. The viewer's
+// instance registry and exception sink are local doubles; no viewer objects.
+#include <boost/function.hpp>
+#include <boost/fiber/all.hpp>
+#include <boost/fiber/protected_fixedsize_stack.hpp>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <map>
+#include <memory>
+#include <new>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+static long failAt = -1;
+static long allocations = 0;
+static bool armed = false;
+static bool registryUnavailable = false;
+static bool stackConstructorFault = false;
+static bool stackAllocationFault = false;
+static unsigned bodyEntered = 0;
+static unsigned failures = 0;
+#if defined(__GNUC__)
+#define NOINLINE __attribute__((noinline))
+#else
+#define NOINLINE
+#endif
+NOINLINE void* operator new(std::size_t size)
+{
+    if (armed && allocations++ == failAt)
+    {
+        failAt = -1;
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+static std::ostringstream logSink;
+#define LL_INFOS(...) logSink
+#define LL_WARNS(...) logSink
+#define LL_ERRS(...) logSink
+#define LL_ENDL '\n'
+#define LOG_UNHANDLED_EXCEPTION(...) do {} while (0)
+#define STRINGIZE(...) ([&] { std::ostringstream out; out << __VA_ARGS__; return out.str(); }())
+using F64 = double;
+struct LLTimer { static double getTotalSeconds() { return 0; } };
+struct LLContinueError : std::exception {};
+// Fault only the stack allocator boundary; successful allocation/deallocation
+// and all fiber dispatch/yield still use the repository's real Boost library.
+class FaultStack
+{
+public:
+    explicit FaultStack(std::size_t size) : mActual(size)
+    {
+        if (stackConstructorFault) throw std::bad_alloc();
+    }
+    boost::context::stack_context allocate()
+    {
+        if (stackAllocationFault) throw std::bad_alloc();
+        return mActual.allocate();
+    }
+    void deallocate(boost::context::stack_context& context) noexcept { mActual.deallocate(context); }
+private:
+    boost::fibers::protected_fixedsize_stack mActual;
+};
+template<class T, class Key> class LLInstanceTracker
+{
+public:
+    static inline std::map<Key, T*> registry;
+    explicit LLInstanceTracker(const Key& key) : mKey(key)
+    {
+        if (registryUnavailable) throw std::runtime_error("fake unavailable registry");
+        registry.emplace(mKey, static_cast<T*>(this));
+    }
+    ~LLInstanceTracker() { registry.erase(mKey); }
+    static T* getInstance(const Key& key)
+    {
+        auto found = registry.find(key);
+        return found == registry.end() ? nullptr : found->second;
+    }
+private:
+    Key mKey;
+};
+class LLCoros
+{
+public:
+    using callable_t = boost::function<void()>;
+    /* PRODUCTION_LAUNCH_API */
+    bool deleted = false;
+    bool wasDeleted() const { return deleted; }
+    unsigned mStackSize = 128 * 1024;
+    /* PRODUCTION_CORODATA */
+    boost::fibers::fiber_specific_ptr<CoroData> mCurrent{[](CoroData*) {}};
+    std::exception_ptr exception;
+    void saveException(const std::string&, std::exception_ptr value) { exception = value; }
+    static LLCoros& instance() { return *active; }
+    static inline LLCoros* active = nullptr;
+    struct Stop : std::exception {};
+    std::string generateDistinctName(const std::string&) const;
+    LaunchResult tryLaunchImpl(std::string_view, const callable_t&) noexcept;
+    void runCallable(const std::string&, const callable_t&);
+};
+/* PRODUCTION_CORODATA_CTOR */
+/* PRODUCTION_DISTINCT_NAME */
+/* PRODUCTION_TRY_LAUNCH */
+/* PRODUCTION_BODY_WRAPPER */
+
+static void check(bool condition, const char* label)
+{
+    if (!condition) { ++failures; std::fprintf(stderr, "FAIL %s\n", label); }
+}
+struct AllocatingCallable
+{
+    std::string payload = std::string(512, 'x');
+    void operator()() const { ++bodyEntered; }
+};
+struct BadCopy
+{
+    BadCopy() = default;
+    BadCopy(const BadCopy&) { throw std::runtime_error("fake copy unavailable"); }
+    void operator()() const { ++bodyEntered; }
+};
+int main()
+{
+    boost::this_fiber::yield(); // scheduler bootstrap is outside the tested API
+    LLCoros coros; LLCoros::active = &coros;
+    const std::string prefix(150, 'p');
+    AllocatingCallable body;
+    armed = true; allocations = 0; failAt = -1;
+    auto okay = coros.tryLaunch(prefix, body);
+    armed = false;
+    const auto startupAllocations = allocations;
+    check(okay.status == LLCoros::LaunchStatus::Started && bodyEntered == 1, "normal immediate dispatch");
+    check(okay.name == prefix, "prepared output identity");
+    check(startupAllocations > 5, "multiple startup allocation boundaries exercised");
+    check(LLCoros::CoroData::registry.empty(), "normal registry retirement");
+    unsigned notStarted = 0;
+    for (long index = 0; index < startupAllocations; ++index)
+    {
+        bodyEntered = 0; allocations = 0; failAt = index; armed = true;
+        const auto result = coros.tryLaunch(prefix, body);
+        armed = false; failAt = -1;
+        if (result.status == LLCoros::LaunchStatus::NotStartedAllocation)
+        {
+            ++notStarted;
+            check(bodyEntered == 0 && result.name.empty(), "allocation failure never entered body, no output name");
+        }
+        else check(result.status == LLCoros::LaunchStatus::Started && bodyEntered == 1,
+                   "failure after entry can never authorize replay");
+        check(LLCoros::CoroData::registry.empty(), "failed registration/constructor unwinds identity");
+    }
+    check(notStarted > 5, "startup copy/fiber/registration allocation failures observed");
+    bodyEntered = 0;
+    stackConstructorFault = true;
+    auto stackCtor = coros.tryLaunch(prefix, body);
+    stackConstructorFault = false;
+    check(stackCtor.status == LLCoros::LaunchStatus::NotStartedAllocation && bodyEntered == 0,
+          "stack allocator construction failure cannot enter body");
+    stackAllocationFault = true;
+    auto stackAlloc = coros.tryLaunch(prefix, body);
+    stackAllocationFault = false;
+    check(stackAlloc.status == LLCoros::LaunchStatus::NotStartedAllocation && bodyEntered == 0,
+          "stack mmap boundary allocation failure cannot enter body");
+    registryUnavailable = true;
+    auto unavailable = coros.tryLaunch(prefix, body);
+    registryUnavailable = false;
+    check(unavailable.status == LLCoros::LaunchStatus::Unavailable && bodyEntered == 0 && unavailable.name.empty(),
+          "entry registration unavailable is not retryable allocation");
+    check(coros.tryLaunch(prefix, BadCopy{}).status == LLCoros::LaunchStatus::Unavailable, "callable copy failure");
+    check(coros.tryLaunch("", [] {}).status == LLCoros::LaunchStatus::Unavailable, "empty prefix");
+    coros.deleted = true;
+    check(coros.tryLaunch(prefix, body).status == LLCoros::LaunchStatus::Unavailable, "deleted singleton");
+    coros.deleted = false;
+
+    unsigned phase = 0;
+    std::string identity;
+    auto yielded = coros.tryLaunch(prefix, [owned = std::string(1024, 'y'), &coros, &phase, &identity]
+    {
+        ++phase;
+        identity = coros.mCurrent.get()->mName;
+        boost::this_fiber::yield();
+        if (owned.size() != 1024 || coros.mCurrent.get()->mName != identity) ++failures;
+        ++phase;
+    });
+    check(yielded.status == LLCoros::LaunchStatus::Started && phase == 1, "dispatch returns on actual yield");
+    check(yielded.name == identity, "output name remains correct after yielding");
+    boost::this_fiber::yield();
+    check(phase == 2 && LLCoros::CoroData::registry.empty(), "identity/callable outlive caller temporaries");
+    auto late = coros.tryLaunch(prefix, [] { throw std::bad_alloc(); });
+    check(late.status == LLCoros::LaunchStatus::Started && coros.exception != nullptr, "late body failure is Started, exception retained");
+    coros.exception = nullptr;
+    auto stopped = coros.tryLaunch(prefix, [] { throw LLCoros::Stop(); });
+    check(stopped.status == LLCoros::LaunchStatus::Started && !coros.exception, "original Stop handling retained");
+    auto continued = coros.tryLaunch(prefix, [] { throw LLContinueError(); });
+    check(continued.status == LLCoros::LaunchStatus::Started && !coros.exception, "original ContinueError handling retained");
+    auto empty = coros.tryLaunch(prefix, LLCoros::callable_t{});
+    check(empty.status == LLCoros::LaunchStatus::Started && coros.exception, "empty callable preserves body-wrapper exception semantics");
+    std::printf("real Boost dispatch/yield: %ld startup allocation sites, %u NotStartedAllocation, stack constructor/allocator faults, %u failures\n",
+                startupAllocations, notStarted, failures);
+    return failures ? 1 : 0;
+}

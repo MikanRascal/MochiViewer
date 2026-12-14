@@ -1,0 +1,224 @@
+// Actual manager header, initialization and pool constructor, inert coroutines.
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <array>
+#include <chrono>
+#include <algorithm>
+#include <deque>
+#include <exception>
+#include <sstream>
+#include <utility>
+#include <cstdlib>
+#include <new>
+
+static int allocationsUntilFailure = -1;
+void* operator new(std::size_t size)
+{
+    if (allocationsUntilFailure == 0)
+    {
+        allocationsUntilFailure = -1;
+        throw std::bad_alloc();
+    }
+    if (allocationsUntilFailure > 0) --allocationsUntilFailure;
+    if (void* value = std::malloc(size ? size : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+using U32 = unsigned;
+using S32 = int;
+namespace boost
+{
+struct noncopyable {};
+template<class T> using function = std::function<T>;
+template<class... T> int bind(T&&...) { return 0; }
+namespace fibers
+{
+struct mutex { void lock() {} void unlock() {} };
+struct condition_variable
+{
+    void notify_all() {}
+    template<class Lock, class Predicate> void wait(Lock&, Predicate predicate) { assert(predicate()); }
+};
+
+enum class channel_op_status { success, timeout, closed };
+template<class T> struct buffered_channel
+{
+    bool closed = false;
+    explicit buffered_channel(std::size_t) {}
+    void close() { closed = true; }
+    template<class Duration> channel_op_status pop_wait_for(T&, Duration)
+    {
+        // Fixture runs retained worker entries only after their owner failed or
+        // closed. No production operation is ever executed by this host.
+        assert(closed);
+        return channel_op_status::closed;
+    }
+};
+}
+}
+namespace boost { namespace this_fiber { inline void yield() { assert(false); } } }
+
+namespace LLCore { struct HttpRequest { using policy_t = unsigned; static constexpr policy_t DEFAULT_POLICY_ID = 0; }; }
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    inline static std::vector<unsigned> policies;
+    HttpCoroutineAdapter(const std::string&, unsigned policy) { policies.push_back(policy); }
+};
+}
+struct LLUUID
+{
+    static const LLUUID null;
+    std::string asString() const { return "fixture"; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+template<class T> struct LLSingleton { static T& instance() { static T singleton; return singleton; } };
+#define LLSINGLETON(T) public: T()
+struct LLSD { const LLSD& operator[](const char*) const { return *this; } std::string asString() const { return "running"; } bool isString() const { return true; } const std::string& asStringRef() const { static const std::string running="running";return running; } };
+std::ostream& operator<<(std::ostream& stream, const LLSD& value) { return stream << value.asString(); }
+using LLTempBoundListener = int;
+struct LLEventPump { struct DupListenerName {}; template<class T> int listen(const std::string&, T) { return 0; } };
+struct LLEventPumps { static LLEventPumps& instance() { static LLEventPumps pumps; return pumps; } LLEventPump obtain(const char*) { return {}; } };
+struct LLCoros
+{
+    struct Stop : std::exception {};
+    struct TempStatus { explicit TempStatus(const char*) {} };
+    enum class LaunchStatus { Started, NotStartedAllocation, Unavailable };
+    struct LaunchResult { LaunchStatus status; std::string name; };
+    std::array<std::function<void()>, 64> entries;
+    unsigned count = 0, failAt = 64;
+    static LLCoros& instance() { static LLCoros coros; return coros; }
+    template<class T> LaunchResult tryLaunch(const char*, T fn)
+    {
+        if (count == failAt) return {LaunchStatus::NotStartedAllocation, {}};
+        assert(count < entries.size());
+        try
+        {
+            std::function<void()> prepared(std::move(fn));
+            entries[count] = std::move(prepared);
+            ++count;
+        }
+        catch (const std::bad_alloc&) { return {LaunchStatus::NotStartedAllocation, {}}; }
+        return {LaunchStatus::Started, {}};
+    }
+    void drainClosed()
+    {
+        for (unsigned i = 0; i < count; ++i)
+        {
+            auto fn = std::move(entries[i]);
+            fn();
+        }
+        count = 0;
+        failAt = 64;
+    }
+};
+namespace LLError { struct LLUserWarningMsg { static void showOutOfMemory() { assert(false); } }; }
+#define llassert_always(test) assert(test)
+#define llassert(test) assert(test)
+#define LL_ERRS_IF(test, ...) if (test) std::cerr
+#define LL_ERRS(...) std::cerr
+#define LL_WARNS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+#define LL_DEBUGS(...) std::ostringstream()
+#define LL_DEBUGS_ONCE(...) std::ostringstream()
+#define LOG_UNHANDLED_EXCEPTION(...) ((void)0)
+@HEADER@
+@POOLCLASS@
+@DEFAULTS@
+@METHODS@
+
+int main()
+{
+    auto& manager = LLCoprocedureManager::instance();
+    auto& policies = LLCoreHttpUtil::HttpCoroutineAdapter::policies;
+    assert(manager.getBulkPolicy() == LLCore::HttpRequest::DEFAULT_POLICY_ID);
+    manager.setPropertyMethods([](const std::string& key) { return key == "PoolSizeAIS" ? 20U : 0U; }, {}, 19);
+    assert(manager.getBulkPolicy() == 19);
+    assert(policies.size() == 21 && policies[0] == 0);
+    for (std::size_t i = 1; i < policies.size(); ++i) assert(policies[i] == 19);
+    constexpr std::size_t CORO_QUEUE_SIZE = 2048;
+    // The actual experience-cache initialization expression, with its original timing.
+    @EXPCACHE@
+    assert(policies.size() == 26);
+    for (std::size_t i = 21; i < policies.size(); ++i) assert(policies[i] == 19);
+    manager.initializePool("Other"); // preexisting default API still compiles
+    assert(policies.size() == 31);
+    for (std::size_t i = 26; i < policies.size(); ++i) assert(policies[i] == 0);
+    manager.close();
+    LLCoros::instance().drainClosed();
+
+    auto& scheduler = LLCoros::instance();
+    for (unsigned failAt = 0; failAt < 5; ++failAt)
+    {
+        // Actual constructor launches earlier workers, then fails. Their
+        // deferred entries run after complete owner destruction below.
+        scheduler.failAt = failAt;
+        bool failed = false;
+        try { LLCoprocedurePool pool("fixture", 5, 256, 19); }
+        catch (const std::bad_alloc&) { failed = true; }
+        assert(failed && scheduler.count == failAt);
+        scheduler.drainClosed();
+    }
+    // Settings cannot allocate an unbounded number of worker adapters.
+    {
+        LLCoprocedureManager bounded;
+        bounded.mPropertyQueryFn = [](const std::string&) { return 1000000U; };
+        bounded.initializePool("AIS", 256, 19);
+        assert(bounded.mPoolMap.empty() && !scheduler.count);
+    }
+    bool sawRefusal = false, sawRecovery = false, sawMapFailureAfterLaunch = false;
+    policies.clear();
+    policies.reserve(1024);
+    const std::string name = "Other";
+    for (int fault = 0; fault < 100; ++fault)
+    {
+        {
+            LLCoprocedureManager attempt;
+            allocationsUntilFailure = fault;
+            attempt.initializePool(name, 256, 19);
+            allocationsUntilFailure = -1;
+            sawRefusal |= attempt.mPoolMap.empty();
+            sawRecovery |= !attempt.mPoolMap.empty();
+            sawMapFailureAfterLaunch |= attempt.mPoolMap.empty() && scheduler.count == 5;
+        }
+        // Actual destructor and failed constructor have closed all queues.
+        // Invoke every retained real worker body after its pool is destroyed.
+        scheduler.drainClosed();
+    }
+    assert(sawRefusal && sawRecovery && sawMapFailureAfterLaunch);
+    {
+        LLCoprocedureManager attempt;
+        scheduler.failAt = 0;
+        attempt.initializePool(name, 256, 19);
+        auto* descriptor = attempt.findPoolDescriptor(name);
+        assert(descriptor && descriptor->attempts == 1 && attempt.mPoolMap.empty());
+        // Automatic retries are paced, capped at three and contain no work.
+        assert(attempt.startPool(*descriptor) == LLAdmission::Code::AllocationDeferred);
+        assert(descriptor->attempts == 1);
+        descriptor->retryAt = {};
+        assert(attempt.startPool(*descriptor) == LLAdmission::Code::AllocationDeferred);
+        descriptor->retryAt = {};
+        assert(attempt.startPool(*descriptor) == LLAdmission::Code::Unavailable);
+        const auto adapters = policies.size();
+        descriptor->retryAt = {};
+        assert(attempt.startPool(*descriptor) == LLAdmission::Code::Unavailable && policies.size() == adapters);
+        scheduler.failAt = 64;
+        attempt.initializePool(name, 256, 19); // explicit source resume
+        assert(attempt.mPoolMap.size() == 1 && descriptor->attempts == 1);
+        attempt.close();
+        assert(attempt.startPool(*descriptor) == LLAdmission::Code::Closed);
+    }
+    scheduler.drainClosed();
+    std::cout << "actual pool startup: policy propagation, partial launch rollback, post-owner worker lifetime and worker cap PASS\n";
+}

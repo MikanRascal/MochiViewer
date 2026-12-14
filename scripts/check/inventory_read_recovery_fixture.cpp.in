@@ -1,0 +1,279 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <list>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+static bool denyAllocation=false;static int faultAt=-1;
+void* operator new(std::size_t size){if(faultAt==0){faultAt=-1;throw std::bad_alloc();}if(faultAt>0)--faultAt;if(denyAllocation)throw std::bad_alloc();if(auto* p=std::malloc(size?size:1))return p;throw std::bad_alloc();}
+void operator delete(void* p)noexcept{std::free(p);}
+void operator delete(void* p,std::size_t)noexcept{std::free(p);}
+using U8=unsigned char;using U32=std::uint32_t;using U64=std::uint64_t;using S32=int;using F64=double;using F32=float;
+struct LLUUID {
+    U32 n=0; unsigned char padding[12]{};
+    LLUUID(U32 value=0):n(value){}
+    static const LLUUID null;
+    std::string asString()const{return {};}
+    bool isNull()const{return !n;}bool notNull()const{return n!=0;}void setNull(){n=0;}
+    bool operator==(LLUUID v)const{return n==v.n;}bool operator!=(LLUUID v)const{return n!=v.n;}bool operator<(LLUUID v)const{return n<v.n;}
+};const LLUUID LLUUID::null{};
+static_assert(sizeof(LLUUID)==16);
+using uuid_vec_t=std::vector<LLUUID>;using uuid_set_t=std::set<LLUUID>;
+@ADMISSION@
+@INTENT@
+struct LLTimer {static inline F64 now=0; static F64 getTotalSeconds(){now+=.000001;return now;}void reset(){}F32 getElapsedTimeF32()const{return 0;}};
+using LLFrameTimer=LLTimer;
+struct Log{template<class T>Log& operator<<(const T&){return *this;}};
+#define LL_WARNS(...) Log{}
+#define LL_ENDL 0
+struct LLApp{static inline bool exiting=false;static bool isExiting(){return exiting;}};
+static bool gDisconnected=false;
+struct Idle{bool fail=false;unsigned calls=0;void addFunction(void(*)(void*),void*){++calls;if(fail)throw std::bad_alloc();}void deleteFunction(void(*)(void*),void*){}}gIdleCallbacks;
+namespace boost{
+    template<class F>using function=std::function<F>;
+    template<class K,class V>using unordered_flat_map=std::map<K,V>;
+    namespace signals2{struct connection{};template<class F>struct signal{};}
+}
+template<class T>struct LLSingleton{static inline T* current=nullptr;static T& instance(){assert(current);return *current;}};
+#define LLSINGLETON(T) public: T()
+class LLSD{
+    std::map<std::string,LLSD> members;
+    std::vector<LLSD> rows;
+    LLUUID id;
+public:
+    using Integer=int;using Boolean=bool;
+    LLSD& operator=(int){return *this;} LLSD& operator=(const std::string&){return *this;}
+    LLSD& operator[](const char* key){return members[key];}
+    const LLSD& operator[](const char* key)const{auto i=members.find(key);static const LLSD empty;return i==members.end()?empty:i->second;}
+    LLSD& operator=(LLUUID value){id=value;return *this;}
+    LLUUID asUUID()const{return id;}
+    size_t size()const{return rows.size();}
+    auto beginArray()const{return rows.begin();}auto endArray()const{return rows.end();}
+    void append(const LLSD& value){rows.push_back(value);}
+};
+struct LLViewerInventoryCategory{
+    enum EFetchType{FETCH_NONE,FETCH_NORMAL,FETCH_RECURSIVE,FETCH_FAILED};
+    static constexpr S32 VERSION_UNKNOWN=-1;
+    LLInventoryCategoryReadIntent mReadAdmission;
+    LLUUID id,parent;int version=42;EFetchType fetching=FETCH_NONE;
+    LLUUID getUUID()const{return id;}LLUUID getParentUUID()const{return parent;}LLUUID getOwnerID()const{return {2};}
+    S32 getPreferredType()const{return 0;}S32 getVersion()const{return version;}S32 getDescendentCount()const{return 2;}S32 getViewerDescendentCount()const{return 2;}
+    EFetchType getFetching()const{return fetching;}void setFetching(EFetchType v){fetching=v;}
+};
+struct LLViewerInventoryItem{
+    LLInventoryReadIntent mReadAdmission;LLUUID id,parent;bool finished=false;
+    struct Permissions{LLUUID getOwner()const{return {2};}};Permissions getPermissions()const{return {};}
+    LLUUID getUUID()const{return id;}LLUUID getParentUUID()const{return parent;}bool isFinished()const{return finished;}
+};
+struct LLInventoryModel{
+    using cat_array_t=std::vector<std::shared_ptr<LLViewerInventoryCategory>>;
+    using item_array_t=std::vector<std::shared_ptr<LLViewerInventoryItem>>;
+    std::map<LLUUID,std::shared_ptr<LLViewerInventoryCategory>> cats;
+    std::map<LLUUID,std::shared_ptr<LLViewerInventoryItem>> items;
+    std::map<LLUUID,std::pair<cat_array_t,item_array_t>> children;
+    U64 generation=1;unsigned visits=0;
+    LLViewerInventoryCategory* getCategory(LLUUID id)const{auto i=cats.find(id);return i==cats.end()?nullptr:i->second.get();}
+    LLViewerInventoryItem* getItem(LLUUID id)const{auto i=items.find(id);return i==items.end()?nullptr:i->second.get();}
+    U64 getStructureGeneration()const{return generation;}
+    LLUUID getRootFolderID()const{return {1};}LLUUID getLibraryRootFolderID()const{return {};}
+    LLUUID findCategoryUUIDForType(int)const{return {999};}
+    void getDirectDescendentsOf(LLUUID id,cat_array_t*& c,item_array_t*& i){++visits;auto found=children.find(id);c=found==children.end()?nullptr:&found->second.first;i=found==children.end()?nullptr:&found->second.second;}
+    void addCategory(U32 id,U32 parent,int version=42){auto value=std::make_shared<LLViewerInventoryCategory>();value->id={id};value->parent={parent};value->version=version;cats[{id}]=value;if(parent)children[{parent}].first.push_back(value);++generation;}
+    void addItem(U32 id,U32 parent){auto value=std::make_shared<LLViewerInventoryItem>();value->id={id};value->parent={parent};items[{id}]=value;children[{parent}].second.push_back(value);++generation;}
+    void handleResponses(bool){}void notifyObservers(){}
+    unsigned submits=0;bool accept=false;
+    struct Request;
+    std::vector<std::shared_ptr<Request>> held;
+    int requestPost(bool,const std::string&,const LLSD&,const std::shared_ptr<Request>&,const char*);
+}gInventory;
+namespace LLCore{using HttpHandle=int;struct HttpHandler{using ptr_t=std::shared_ptr<LLInventoryModel::Request>;};}
+constexpr int LLCORE_HTTP_HANDLE_INVALID=0;
+struct LLInventoryModel::Request{virtual ~Request()=default;};
+static const LLUUID ALEXANDRIA_LINDEN_ID{5};
+namespace LLFolderType{constexpr int FT_CURRENT_OUTFIT=1,FT_MARKETPLACE_LISTINGS=2;}
+struct Settings {U32 getU32(const char*)const{return 0;}}gSavedSettings;
+struct LLInventoryPanel{static constexpr const char* DEFAULT_SORT_ORDER="sort";};
+struct LLViewerRegion{bool capabilitiesReceived()const{return true;}std::string getCapability(const char*)const{return "inert-cap";}};
+struct Agent{LLViewerRegion* getRegion()const{static LLViewerRegion region;return &region;}LLUUID getID()const{return {2};}}gAgent;
+#define LL_RECORD_BLOCK_TIME(...) (void)0
+template<class T>struct LLCachedControl{T value;LLCachedControl(const Settings&,const char*,T v):value(v){}operator T()const{return value;}T operator()()const{return value;}};
+template<class T>T llclamp(T v,T a,T b){return std::clamp(v,a,b);}
+template<class T>T llmax(T a,T b){return std::max(a,b);}
+struct AISAPI{
+    static bool isAvailable(){return false;}
+    enum{LIBRARY,INVENTORY};using completion_t=std::function<void(const LLUUID&)>;
+    static inline LLAdmission::Code next=LLAdmission::Code::Busy;
+    static inline completion_t held;
+    static inline bool immediate=false;
+    static LLAdmission FetchOrphans(const completion_t& cb){return FetchCategoryChildren({},0,false,cb,0);}
+    static LLAdmission FetchItem(LLUUID id,int type,const completion_t& cb){return FetchCategoryChildren(id,type,false,cb,0);}
+    static LLAdmission FetchCategorySubset(LLUUID id,const uuid_vec_t&,int type,bool,const completion_t& cb,int){return FetchCategoryChildren(id,type,false,cb,0);}
+    static LLAdmission FetchCategoryChildren(LLUUID id,int,bool,const completion_t& cb,int){
+        if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);
+        if(immediate)cb(id);else held=cb;
+        return LLAdmission::admitted();
+    }
+};
+@DECLARATIONS@
+@LEASE@
+struct BGFolderHttpHandler:LLInventoryModel::Request{
+    std::shared_ptr<LLInventoryModelBackgroundFetch::ReadLease> lease;
+    BGFolderHttpHandler(const LLSD&,const uuid_vec_t&,std::shared_ptr<LLInventoryModelBackgroundFetch::ReadLease> value):lease(std::move(value)){}
+};
+struct BGItemHttpHandler:LLInventoryModel::Request{
+    std::shared_ptr<LLInventoryModelBackgroundFetch::ReadLease> lease;
+    BGItemHttpHandler(const LLSD&,std::shared_ptr<LLInventoryModelBackgroundFetch::ReadLease> value):lease(std::move(value)){}
+};
+int LLInventoryModel::requestPost(bool,const std::string&,const LLSD&,const std::shared_ptr<Request>& value,const char*){
+    ++submits;if(!accept)return 0;held.push_back(value);return 1;
+}
+@METHODS@
+LLInventoryModelBackgroundFetch::LLInventoryModelBackgroundFetch(){
+    static U32 epoch=0;mReadOwnerEpoch=++epoch;
+    mRecursiveInventoryFetchStarted=mRecursiveLibraryFetchStarted=mRecursiveMarketplaceFetchStarted=mAllRecursiveFoldersFetched=false;
+    mBackgroundFetchActive=mFolderFetchActive=false;mFetchCount=mLastFetchCount=mFetchFolderCount=0;mMinTimeBetweenFetches=0;
+    LLSingleton::current=this;
+}
+LLInventoryModelBackgroundFetch::~LLInventoryModelBackgroundFetch(){mReadLifetime.reset();}
+void LLInventoryModelBackgroundFetch::backgroundFetchCB(void*){}
+void LLInventoryModelBackgroundFetch::bulkFetchViaAis(){}
+bool LLInventoryModelBackgroundFetch::isBulkFetchProcessingComplete()const{return !mReadRecoveryNeeded&&mFetchFolderQueue.empty()&&mFetchItemQueue.empty()&&!mFetchCount;}
+void LLInventoryModelBackgroundFetch::setAllFoldersFetched(){}
+static void reset(){AISAPI::held={};gInventory.held.clear();gInventory=LLInventoryModel();gInventory.addCategory(1,0);gIdleCallbacks.fail=false;}
+static void finishWalk(LLInventoryModelBackgroundFetch& source){for(unsigned i=0;i<100&&source.mReadRecoveryNeeded;++i)source.recoverModelReads();assert(!source.mReadRecoveryNeeded);}
+int main(){
+    using BG=LLInventoryModelBackgroundFetch;using Cat=LLViewerInventoryCategory;using Code=LLAdmission::Code;
+    reset();
+    { // Queue-full known demand remains solely in the existing model.
+        gInventory.addCategory(2,1,-1);BG source;
+        for(unsigned i=0;i<BG::MAX_FETCH_QUEUED;++i)assert(source.mFetchFolderQueue.emplace_back(LLUUID{10000+i},BG::FT_DEFAULT));
+        assert(!source.queueRead(false,{2},BG::FT_FORCED));
+        auto* intent=source.readIntent({2},true);assert(intent->needed&&!intent->queued&&source.mReadRecoveryNeeded);
+        source.mFetchFolderQueue.clear();finishWalk(source);
+        assert(intent->queued&&source.mFetchFolderQueue.size()==1&&source.mForceFetchSet.size()==1);
+        // Unknown IDs require caller retention; no hidden overflow list/model placeholder.
+        for(unsigned i=0;i<BG::MAX_FETCH_QUEUED;++i)assert(source.mFetchItemQueue.emplace_back(LLUUID{20000+i},BG::FT_DEFAULT,false));
+        assert(source.requestItemFetch({70000}).code()==Code::Busy);assert(!gInventory.getItem({70000}));
+        source.mFetchItemQueue.clear();assert(source.requestItemFetch({70000}).accepted());
+        assert(source.mFetchItemQueue.size()==1);
+        // A new owner never mistakes an old owner's queued bit for retained work.
+        BG next;assert(!next.readIntent({2},true)->queued);
+    }
+    reset();
+    { // Three allocation failures pause this rederivable source, explicit action resumes it.
+        gInventory.addCategory(2,1,-1);BG source;
+        for(int i=0;i<3;++i){denyAllocation=true;assert(!source.queueRead(false,{2},BG::FT_FORCED));denyAllocation=false;}
+        assert(source.readIntent({2},true)->paused&&source.mFetchFolderQueue.empty());
+        source.scheduleFolderFetch({2},true);
+        assert(source.mFetchFolderQueue.size()==1&&!source.readIntent({2},true)->paused);
+        source.mReadDriverRegistered=false;gIdleCallbacks.fail=true;
+        for(int i=0;i<3;++i)assert(!source.ensureReadDriver());
+        assert(source.mReadDriverPaused);gIdleCallbacks.fail=false;source.scheduleFolderFetch({2},true);assert(source.mReadDriverRegistered);
+    }
+    reset();
+    { // Wide recursion takes bounded slices, without retaining a traversal stack/list.
+        for(U32 i=2;i<602;++i)gInventory.addCategory(i,1,-1);
+        BG source;source.deferDescendantReads({1});unsigned before=gInventory.visits;
+        denyAllocation=true;source.recoverModelReads();denyAllocation=false;
+        assert(gInventory.visits-before<=256);
+        finishWalk(source);assert(source.mFetchFolderQueue.size()==600);
+        for(U32 i=2;i<602;++i)assert(source.readIntent({i},true)->needed&&source.readIntent({i},true)->queued);
+    }
+    reset();
+    { // Atomic force is newer than an accepted older read; old abandonment preserves it.
+        gInventory.addCategory(2,1);BG source;
+        assert(source.queueRead(false,{2},BG::FT_DEFAULT));
+        BG::FetchQueueInfo original=source.modelReadInfo(source.mFetchFolderQueue.front());
+        U32 serial=source.readIntent({2},true)->generation;
+        std::function<void(const LLUUID&)> old;
+        {BG::PendingRead pending(source,true);assert(pending.add({2},gInventory.getCategory({2}),Cat::FETCH_NORMAL));
+         old=pending.once([](const LLUUID&){});pending.commit();source.consumeRead(original,serial);source.mFetchFolderQueue.pop_front();}
+        gInventory.getCategory({2})->fetching=Cat::FETCH_NONE; // timer expired, gate still owns read
+        assert(source.requestFolderResync({2}).accepted());assert(source.folderReadInFlight(source.mFetchFolderQueue.front()));
+        U32 fresh=source.readIntent({2},true)->generation;old={};
+        assert(!source.folderReadInFlight(source.mFetchFolderQueue.front()));
+        assert(source.mFetchFolderQueue.size()==1&&source.readIntent({2},true)->queued&&source.readIntent({2},true)->generation==fresh);
+    }
+    for(bool immediate:{false,true}){
+        reset();gInventory.addCategory(2,1);for(U32 i=10;i<18;++i)gInventory.addItem(i,2);
+        BG source;for(U32 i=10;i<18;++i)source.scheduleItemFetch({i},true);
+        AISAPI::next=Code::Busy;source.coalesceItemFetchesViaAis(20);
+        assert(source.mFetchItemQueue.size()==8&&source.mFetchCount==0&&source.mForceFetchSet.size()==8);
+        for(U32 i=10;i<18;++i)assert(source.readIntent({i},false)->coalescedToken==0);
+        AISAPI::next=Code::Accepted;AISAPI::immediate=immediate;source.coalesceItemFetchesViaAis(20);
+        if(immediate){assert(source.mFetchItemQueue.empty()&&source.mFetchCount==0);continue;}
+        assert(source.mFetchCount==1&&source.mFetchItemQueue.size()==8);
+        source.scheduleItemFetch({10},true); // new force after dispatch must not be covered by old folder response
+        AISAPI::held({2});AISAPI::held({2});AISAPI::held={};
+        assert(source.mFetchCount==0&&source.mFetchItemQueue.size()==1&&source.mFetchItemQueue.front().mUUID==LLUUID{10});
+        assert(source.readIntent({10},false)->needed&&source.readIntent({10},false)->single);
+        assert(source.mForceFetchSet.size()==1);
+    }
+    AISAPI::immediate=false;
+    reset();gInventory.addCategory(2,1);for(U32 i=10;i<18;++i)gInventory.addItem(i,2);
+    {BG source;for(U32 i=10;i<18;++i)source.scheduleItemFetch({i},true);AISAPI::next=Code::Accepted;
+     source.coalesceItemFetchesViaAis(20);denyAllocation=true;AISAPI::held={};denyAllocation=false;
+     assert(source.mFetchCount==0&&source.mFetchItemQueue.size()==8);
+     for(U32 i=10;i<18;++i)assert(source.readIntent({i},false)->single&&!source.readIntent({i},false)->coalescedToken);}
+    reset();gInventory.addCategory(2,1);
+    {BG source;LLSD body,row;row["folder_id"]=LLUUID{2};body["folders"].append(row);
+     source.scheduleFolderFetch({2},true);auto info=source.mFetchFolderQueue.front();source.retainPoppedRead(info);source.mFetchFolderQueue.pop_front();
+     assert(!source.postLegacyRead("cap",body,{},true,"fixture"));
+     assert(source.mFetchCount==0&&source.readIntent({2},true)->needed&&!source.readIntent({2},true)->queued);
+     finishWalk(source);assert(source.mFetchFolderQueue.size()==1);
+     source.mFetchFolderQueue.clear();source.readIntent({2},true)->queued=false;
+     gInventory.accept=true;assert(source.postLegacyRead("cap",body,{},true,"fixture"));
+     assert(source.mFetchCount==1&&!source.readIntent({2},true)->needed);
+     assert(source.requestFolderResync({2}).accepted());assert(source.folderReadInFlight(source.mFetchFolderQueue.front()));
+     auto request=std::dynamic_pointer_cast<BGFolderHttpHandler>(gInventory.held.front());
+     request->lease->complete();request->lease->complete();gInventory.held.clear();request.reset();
+     assert(source.mFetchCount==0&&source.mFetchFolderQueue.size()==1&&source.readIntent({2},true)->needed);
+     source.mFetchCount=12;assert(!source.reserveLegacyRead(body,true,{}));source.mFetchCount=0;
+     LLSD oversized;for(int i=0;i<11;++i)oversized["folders"].append(row);
+     assert(!source.reserveLegacyRead(oversized,true,{}));assert(source.mFetchCount==0);
+    }
+    reset();gInventory.addCategory(2,1);gInventory.addItem(10,2);
+    { // Actual legacy batch assembly pops only into retained model state on local refusal.
+      BG source;source.scheduleFolderFetch({2},true);source.scheduleItemFetch({10},true);
+      source.bulkFetch();assert(gInventory.submits==2&&source.mFetchCount==0);
+      assert(source.mFetchFolderQueue.empty()&&source.mFetchItemQueue.empty());
+      assert(source.readIntent({2},true)->needed&&source.readIntent({10},false)->needed);
+      finishWalk(source);assert(source.mFetchFolderQueue.size()==1&&source.mFetchItemQueue.size()==1);
+      gInventory.accept=true;source.bulkFetch();assert(source.mFetchCount==2);
+      assert(!source.readIntent({2},true)->needed&&!source.readIntent({10},false)->needed);
+      gInventory.held.clear();assert(source.mFetchCount==0);
+    }
+    reset();gInventory.addCategory(2,1);for(U32 i=10;i<610;++i)gInventory.addCategory(i,2);
+    { // Actual AIS subset dispatch never scans a whole wide cached folder in one step.
+      BG source;BG::FetchQueueInfo info({2},BG::FT_CONTENT_RECURSIVE);
+      assert(source.bulkFetchViaAis(info).code()==Code::Busy);assert(source.mSubsetCursor==256);
+      assert(source.bulkFetchViaAis(info).code()==Code::Busy);assert(source.mSubsetCursor==512);
+      assert(source.bulkFetchViaAis(info).accepted());assert(source.mSubsetCursor==0);
+    }
+    reset();gInventory.addCategory(2,1);
+    {BG source;gInventory.accept=true;LLSD body,row;row["folder_id"]=LLUUID{2};body["folders"].append(row);
+     for(int i=0;i<3;++i){assert(source.postLegacyRead("cap",body,{},true,"fixture"));gInventory.held.clear();}
+     assert(source.readIntent({2},true)->paused&&source.readIntent({2},true)->needed);
+     assert(!source.postLegacyRead("cap",body,{},true,"fixture"));assert(source.mFetchCount==0);
+     source.scheduleFolderFetch({2},true);assert(!source.readIntent({2},true)->paused);
+    }
+    for(int fault=0;fault<80;++fault){
+      reset();for(U32 i=2;i<12;++i)gInventory.addCategory(i,1,-1);
+      BG source;for(U32 i=2;i<12;++i)source.scheduleFolderFetch({i},true);
+      faultAt=fault;source.backgroundFetch();faultAt=-1;
+      assert(source.mFetchCount==0&&source.mFetchFolderQueue.size()<=BG::MAX_FETCH_QUEUED);
+      for(U32 i=2;i<12;++i)assert(source.readIntent({i},true)->needed);
+    }
+    reset();std::puts("actual read recovery/legacy/coalescer contract PASS");
+}

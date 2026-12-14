@@ -1,0 +1,128 @@
+// Actual bridge confirmation source and actual child producer. Avatar, UI,
+// model, clock and message I/O are inert boundaries; no live attachment writes.
+@CHILD@
+struct Settings {} gSavedSettings;
+template<class T> struct LLCachedControl
+{ T value; LLCachedControl(Settings&, const char*, T initial) : value(initial) {} operator T() const { return value; } };
+struct rlv_handler_t { static bool isEnabled() { return RlvActions::enabled; } };
+constexpr int RLV_LOCK_ADD = 1;
+bool canWear = true;
+bool rlvPredCanWearItem(LLInventoryItem*, int) { return canWear; }
+struct Avatar
+{
+    bool valid = true, room = true;
+    std::set<LLUUID> worn;
+    std::map<int, LLViewerJointAttachment*> mAttachmentPoints{{3, &point}};
+    bool isWearingAttachment(const LLUUID& id) const { return worn.count(id); }
+    bool canAttachMoreObjects() const { return room; }
+    int getMaxAttachments() const { return 38; }
+} avatar;
+Avatar* gAgentAvatarp = &avatar;
+bool isAgentAvatarValid() { return avatar.valid; }
+std::string llformat(const char*, int value) { return std::to_string(value); }
+struct Idle
+{
+    void (*callback)(void*) = nullptr;
+    void addFunction(void (*value)(void*), void*) { callback = value; }
+    void deleteFunction(void (*)(void*), void*) { callback = nullptr; }
+} gIdleCallbacks;
+#define private public
+@METHODS@
+#undef private
+using Source = LLAttachmentRezAdmission;
+void resetRez()
+{
+    resetAttachmentData();
+    Source::alive() = true;
+    for (auto& record : Source::records()) record = {};
+    Source::registered() = false; gIdleCallbacks = {};
+    avatar = {}; avatar.mAttachmentPoints = {{3, &point}};
+    point.objects = 1; canWear = true;
+    LLNotificationsUtil::autoYes = LLNotificationsUtil::throwAfter = false;
+}
+void tick() { LLTimer::now += 0.2; Source::pump(nullptr); }
+int main()
+{
+    auto& manager = LLAttachmentsMgr::instance();
+    auto& queue = manager.mPendingAttachments;
+    resetRez(); assert(try_rez_attachment(LLUUID(1), nullptr, false).accepted());
+    assert(queue.size() == 1 && !attachment_rez_has_admission(1));
+    assert(try_rez_attachment(LLUUID(1), nullptr, false).accepted() && queue.size() == 1);
+    resetRez();
+    assert(try_rez_attachment(LLUUID(1), &point, true).code() == LLAdmission::Code::Busy);
+    assert(attachment_rez_waiting_for_user(1) && queue.empty());
+    const auto token = Source::find(1)->token;
+    const auto questions = LLNotificationsUtil::calls;
+    assert(!try_rez_attachment(LLUUID(1), &point, true).accepted());
+    assert(LLNotificationsUtil::calls == questions);
+    Source::respond(token, true);
+    assert(attachment_rez_has_admission(1) && queue.size() == 1);
+    gInventory.items.erase(LLUUID(1));
+    assert(try_rez_attachment(LLUUID(1), &point, true).accepted());
+    assert(!attachment_rez_has_admission(1));
+    Source::respond(token, true); tick(); assert(queue.size() == 1);
+    resetRez(); assert(!try_rez_attachment(LLUUID(1), &point, true).accepted());
+    const auto cancelled = Source::find(1)->token; Source::respond(cancelled, false);
+    assert(try_rez_attachment(LLUUID(1), &point, true).code() == LLAdmission::Code::Closed && queue.empty());
+    assert(!try_rez_attachment(LLUUID(1), &point, true).accepted());
+    const auto reopened = Source::find(1)->token;
+    Source::respond(cancelled, true); assert(queue.empty());
+    Source::respond(reopened, true); assert(queue.size() == 1);
+    resetRez();
+    for (unsigned id = 1; id <= queue.CAPACITY; ++id) assert(manager.tryAddAttachmentRequest(id, 0, true).accepted());
+    assert(!try_rez_attachment(LLUUID(257), &point, true).accepted());
+    const auto waiting = Source::find(257)->token; Source::respond(waiting, true);
+    assert(!attachment_rez_has_admission(257) && Source::pending(257));
+    manager.onAttachmentArrived(1); tick();
+    assert(attachment_rez_has_admission(257));
+    assert(try_rez_attachment(LLUUID(257), &point, true).accepted() && queue.size() == queue.CAPACITY);
+    resetRez(); LLNotificationsUtil::autoYes = LLNotificationsUtil::throwAfter = true;
+    // Callback runs and queues the write, then the UI boundary throws. Returning
+    // AllocationDeferred here would incorrectly authorize another submission.
+    assert(try_rez_attachment(LLUUID(1), &point, true).accepted() && queue.size() == 1);
+    resetRez(); LLNotificationsUtil::autoYes = LLNotificationsUtil::throwAfter = true;
+    rez_attachment(gInventory.getItem(1), &point, true);
+    assert(queue.size() == 1 && !Source::pending(1));
+    resetRez(); gInventory.items[2].linked = 1;
+    assert(!try_rez_attachment(LLUUID(2), &point, true).accepted());
+    const auto aliasToken = Source::find(2)->token; Source::respond(aliasToken, true);
+    gInventory.items.erase(2); // consume the exact original alias even after its model row vanishes
+    assert(attachment_rez_has_admission(2));
+    assert(try_rez_attachment(LLUUID(2), &point, true).accepted() && queue.size() == 1);
+    Source::respond(aliasToken, true); tick(); assert(queue.size() == 1);
+    resetRez();
+    LLSD confirm, answer("yes"); confirm["payload"]["item_id"] = LLUUID(1);
+    confirm["payload"]["attachment_point"] = 3; confirm["payload"]["is_add"] = true;
+    assert(!confirm_attachment_rez(confirm, answer)); assert(queue.size() == 1);
+    assert(!confirm_attachment_rez(confirm, answer)); assert(queue.size() == 1);
+    resetRez(); avatar.room = false; confirm_attachment_rez(confirm, answer); assert(queue.empty());
+    resetRez();
+    for (unsigned id = 1; id <= queue.CAPACITY; ++id) assert(manager.tryAddAttachmentRequest(id,0,true).accepted());
+    confirm["payload"]["item_id"] = LLUUID(257);
+    confirm_attachment_rez(confirm, answer); assert(Source::pending(257) && !Source::admitted(257));
+    manager.onAttachmentArrived(1); tick(); assert(queue.size() == queue.CAPACITY && !Source::pending(257));
+    for (long failure = 0; failure < 25; ++failure)
+    {
+        resetRez(); allocations = 0; failAt = failure;
+        const auto result = try_rez_attachment(LLUUID(1), &point, true); failAt = -1;
+        assert(!result.accepted() && queue.empty());
+        if (result.code() == LLAdmission::Code::AllocationDeferred) assert(!Source::pending(1));
+    }
+    resetRez();
+    for (unsigned id = 1; id <= Source::CAPACITY; ++id)
+        assert(!try_rez_attachment(LLUUID(id), &point, true).accepted());
+    const auto before = LLNotificationsUtil::calls;
+    assert(!try_rez_attachment(LLUUID(100), &point, true).accepted());
+    assert(LLNotificationsUtil::calls == before && !Source::pending(100));
+    resetRez(); RlvActions::enabled = true; canWear = false;
+    assert(try_rez_attachment(LLUUID(1), nullptr, false).code() == LLAdmission::Code::Unsupported && queue.empty());
+    resetRez(); avatar.worn.insert(1);
+    assert(try_rez_attachment(LLUUID(1), nullptr, false).accepted() && queue.empty());
+    resetRez();
+    for (unsigned id = 1; id <= queue.CAPACITY; ++id) assert(manager.tryAddAttachmentRequest(id, 0, true).accepted());
+    rez_attachment(gInventory.getItem(257), nullptr, false);
+    assert(Source::pending(257)); manager.onAttachmentArrived(1); tick();
+    assert(!Source::pending(257) && queue.size() == queue.CAPACITY);
+    resetRez();
+    std::cout << "actual typed rez+child producer passed; inert avatar/UI/message boundaries, no live writes\n";
+}

@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// vkclean — DEFERRED STATIC WEATHER COMPUTE PASS (g_weather_gbuf):
+// Applies static world & terrain weatherSurface() (wet film, puddles, ripples, run-off,
+// rivulets, persistent snow cover + relief, weather debug overlays) to the deferred G-buffer
+// in a single 8x8 compute pass right after recordGbufferScope, ONLY when static weather is
+// active (wet0 > 0 || snow0 > 0 || occl/snow-depth/shelter debug).
+//
+// Mono + layered stereo exact: dispatched with z = mViewCount (CLEAN_VIEW = gl_WorkGroupID.z).
+// Avatar, worn-rigid-attachment, moving-object, and snow-surface-mesh pixels already ran their
+// own rest-pose / object-frame weather (or are snow mesh itself) and tagged G1.z by +-2.0
+// (|G1.z| > 1.5); this pass untags G1.z and skips static weather on those pixels.
+//
+// Descriptor sets:
+//   set 0: draw set 0 (binding 9 = ssr frame info, binding 36 = draw_views, binding 49 = uWeatherOccl[10])
+//   set 1: G-buffer storage images + depth
+//     binding 0: uG0 (rgba8 UNORM view of sRGB G0 — manual sRGB decode/encode)
+//     binding 1: uG1 (rgba16f)
+//     binding 2: uG2 (rgba8)
+//     binding 3: uG3 (r11f_g11f_b10f)
+//     binding 4: uDepth (sampler2DArray, DEPTH_READ_ONLY_OPTIMAL)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define CLEAN_VIEW gl_WorkGroupID.z
+#define CLEAN_EXTERNAL_DRAW_PUSH
+layout(push_constant) uniform WeatherGbufPush {
+    uint view;       // deferViewIdx (mono) or mDeferEyeBase (stereo)
+    uint width;
+    uint height;
+    uint flags;      // bit 0: stereo (use pc.u_inv_view_proj); else inv_vp_rel
+    mat4 inv_vp_rel; // mono: inverse(jittered view_proj_rel)
+} g_draw_push;       // 80 B
+
+#include "clean_frame_info.glsl"
+#include "clean_draw_view.glsl"
+#include "clean_surface_lit.glsl"
+#include "clean_gbuffer.glsl"
+
+#define WX_STATIC_DEFERRED
+#define WX_INST_EXTERNAL
+#define WX_INST_COUNT() 0u
+#define WX_INST_MODEL(i) mat4(1.0)
+#define WX_INST_SKIN(i) 0xFFFFFFFFu
+vec2 g_wx_frag_coord = vec2(0.0);
+#define WX_FRAG_COORD g_wx_frag_coord
+#include "clean_weather_surface.glsl"
+
+layout(set = 1, binding = 0, rgba8)          uniform image2DArray uG0;
+layout(set = 1, binding = 1, rgba16f)        uniform image2DArray uG1;
+layout(set = 1, binding = 2, rgba8)          uniform image2DArray uG2;
+layout(set = 1, binding = 3, r11f_g11f_b10f) uniform image2DArray uG3;
+layout(set = 1, binding = 4)                 uniform sampler2DArray uDepth;
+
+vec3 wxSrgbToLinear(vec3 c)
+{
+    return mix(c * (1.0 / 12.92),
+               pow(max((c + 0.055) * (1.0 / 1.055), vec3(0.0)), vec3(2.4)),
+               greaterThan(c, vec3(0.04045)));
+}
+
+vec3 wxLinearToSrgb(vec3 c)
+{
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    return mix(c * 12.92,
+               1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055,
+               greaterThan(c, vec3(0.0031308)));
+}
+
+void main()
+{
+    const uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= g_draw_push.width || px.y >= g_draw_push.height) return;
+
+    const ivec3 tc = ivec3(int(px.x), int(px.y), int(CLEAN_VIEW));
+    vec4 g1 = imageLoad(uG1, tc);
+    // Tagged avatar / worn-attached / moving-object / snow-mesh pixel: restore G1.z and skip.
+    if (abs(g1.z) > 1.5)
+    {
+        g1.z -= (g1.z >= 0.0 ? 2.0 : -2.0);
+        imageStore(uG1, tc, g1);
+        return;
+    }
+
+    const vec4 g2 = imageLoad(uG2, tc);
+    const uint mb = uint(g2.w * 255.0 + 0.5);
+    const uint model = mb & 3u;
+    if (model != SURF_PBR && model != SURF_LEGACY) return;
+
+    const float depth = texelFetch(uDepth, tc, 0).r;
+    if (!(depth > 0.0)) return;
+
+    const vec2 uv = (vec2(px) + 0.5) / vec2(float(g_draw_push.width), float(g_draw_push.height));
+    const mat4 invVP = ((g_draw_push.flags & 1u) != 0u) ? pc.u_inv_view_proj : g_draw_push.inv_vp_rel;
+    const vec4 h = invVP * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    if (abs(h.w) < 1e-20) return;
+    const vec3 P = pc.u_cam_time.xyz + h.xyz / h.w;
+
+    const vec4 g0raw = imageLoad(uG0, tc);
+    const vec4 g0 = vec4(wxSrgbToLinear(g0raw.rgb), g0raw.a);
+    const vec4 g3 = imageLoad(uG3, tc);
+
+    float glow;
+    bool noFade;
+    SurfaceLit s = gbufferUnpack(g0, g1, g2, g3, glow, noFade);
+    const uint overlay = (mb >> GB_OV_SHIFT) & 7u;
+    const vec3 dbgColor = (overlay >= GB_OV_DBG_RAW) ? g3.rgb : vec3(0.0);
+    const float oldGloss = s.gloss;
+
+    g_wx_frag_coord = vec2(px) + vec2(0.5);
+    weatherSurface(s, P);
+    if (s.model == SURF_LEGACY && s.gloss != oldGloss)
+        s.glossW = s.gloss;
+
+    vec4 o0, o1, o2, o3;
+    gbufferPack(s, glow, noFade, overlay, dbgColor, o0, o1, o2, o3);
+    imageStore(uG0, tc, vec4(wxLinearToSrgb(o0.rgb), o0.a));
+    imageStore(uG1, tc, o1);
+    imageStore(uG2, tc, o2);
+    imageStore(uG3, tc, o3);
+}

@@ -1,0 +1,52 @@
+// Exact production caller branch and actual selection receiver. Marketplace
+// admission is an inert all-or-nothing boundary; real root has its own fixture.
+@BRIDGE@
+Code marketReply = Code::Accepted;
+unsigned marketCalls = 0;
+std::vector<LLUUID> retainedSelection;
+LLPointer<LLInventoryCallback> retainedCallback;
+size_t retainedGraph = 0;
+bool mutateClipboard = false;
+LLAdmission try_move_items_to_marketplacelistings(const std::vector<LLUUID>& ids,
+    const LLUUID&, bool, bool, const LLPointer<LLInventoryCallback>& callback, size_t bytes)
+{
+    ++marketCalls;
+    if (callback && !bytes) return LLAdmission::refused(Code::TooLarge);
+    if (marketReply != Code::Accepted) return LLAdmission::refused(marketReply);
+    retainedSelection = ids; retainedCallback = callback; retainedGraph = bytes;
+    if (mutateClipboard) ++LLClipboard::instance().generation;
+    return LLAdmission::admitted();
+}
+@METHODS@
+int main()
+{
+    reset(); LLInventoryPanel panel; LLHandle<LLInventoryPanel> handle; handle.value = &panel;
+    LLPointer<LLInventoryCallback> callback = new LLPasteIntoFolderCallback(handle);
+    const std::vector<LLUUID> selection{1,700,2};
+    marketReply = Code::Busy;
+    clipboardMarket(selection,900,callback,LLClipboard::instance().getGeneration());
+    assert(marketCalls == 1 && retainedSelection.empty() && LLClipboard::instance().cut);
+    assert(callback->calls == 0 && selectionChanges == 0);
+    marketReply = Code::AllocationDeferred;
+    clipboardMarket(selection,900,callback,LLClipboard::instance().getGeneration());
+    assert(marketCalls == 2 && retainedSelection.empty() && LLClipboard::instance().cut);
+    marketReply = Code::Accepted;
+    clipboardMarket(selection,900,callback,LLClipboard::instance().getGeneration());
+    assert(marketCalls == 3 && retainedSelection == selection && retainedCallback.get() == callback.get());
+    assert(retainedGraph >= sizeof(LLPasteIntoFolderCallback) + Source::MAX_IDS*sizeof(LLUUID));
+    assert(!LLClipboard::instance().cut && callback->calls == 0 && selectionChanges == 0);
+    retainedCallback = {}; retainedSelection.clear();
+    LLClipboard::instance().cut = true; mutateClipboard = true;
+    clipboardMarket(selection,900,callback,LLClipboard::instance().getGeneration());
+    assert(LLClipboard::instance().cut); // a newer clipboard is never cleared
+    mutateClipboard = false;
+    LLPointer<LLInventoryCallback> opaque = new LLInventoryCallback;
+    const auto before = retainedCallback;
+    clipboardMarket(selection,900,opaque,LLClipboard::instance().getGeneration());
+    assert(opaque->calls == 0 && LLClipboard::instance().cut && retainedCallback.get() == before.get());
+    auto selectionReceiver = dynamic_cast<LLPasteIntoFolderCallback*>(callback.get());
+    for (size_t i = 0; i < Source::MAX_IDS + 10; ++i) selectionReceiver->fire(1);
+    assert(selectionReceiver->mChangedIds.size() == Source::MAX_IDS);
+    assert(selectionReceiver->mChangedIds.capacity() <= Source::MAX_IDS * 2);
+    std::cout << "actual marketplace caller/receiver passed; inert root boundary\n";
+}

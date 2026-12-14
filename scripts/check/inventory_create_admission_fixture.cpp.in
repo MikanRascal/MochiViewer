@@ -1,0 +1,103 @@
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+using U32=unsigned;using U8=unsigned char;using S8=signed char;
+static int fault=-1;
+void*operator new(size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+struct LLUUID{int value=0;static const LLUUID null;bool isNull()const{return !value;}};const LLUUID LLUUID::null{};using LLTransactionID=LLUUID;
+@ADMISSION@
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}bool isNull()const{return !*this;}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLInventoryCallbackManager{std::map<U32,LLPointer<LLInventoryCallback>>mMap;U32 mLastCallback=0;U32 registerCB(LLPointer<LLInventoryCallback>);void unregisterCB(U32);void fire(U32,const LLUUID&);}gInventoryCallbacks;
+@REGISTER@
+@UNREGISTER@
+@FIRE@
+struct LLApp{static bool isExiting(){return false;}};static bool gDisconnected=false;
+struct NullLog{template<class T>NullLog&operator<<(T){return*this;}};
+#define LL_WARNS(...) NullLog()
+#define LL_ENDL 0
+struct LLLocalizedInventoryItemsDictionary{std::map<std::string,std::string>mInventoryItemsDict;static LLLocalizedInventoryItemsDictionary*getInstance(){static LLLocalizedInventoryItemsDictionary s;return&s;}};
+namespace LLAssetType{enum EType{AT_SETTINGS=1,AT_CLOTHING=2};}
+namespace LLInventoryType{enum EType{IT_SETTINGS=1,IT_WEARABLE=2};}
+namespace LLWearableType{enum EType{WT_SHIRT=7};}
+namespace LLSettingsType{enum type_e{ST_SKY=4};}
+struct LLSD{static LLSD emptyMap(){return{};}static LLSD emptyArray(){return{};}LLSD&operator[](const char*){return*this;}void append(const LLSD&){} };
+struct LLPermissions{void init(LLUUID,LLUUID,LLUUID,LLUUID){}void initMasks(unsigned,unsigned,unsigned,unsigned,unsigned){}};
+constexpr unsigned PERM_ALL=0xffffffff,PERM_NONE=0;[[maybe_unused]] static LLUUID gAgentID{8};struct LLSaleInfo{};
+struct LLViewerInventoryItem{template<class...Args>explicit LLViewerInventoryItem(Args...){ }LLSD asLLSD()const{return{};}};
+void doInventoryCb(LLPointer<LLInventoryCallback> cb,const LLUUID&id){if(cb)cb->fire(id);}
+struct AISAPI{
+using completion_t=std::function<void(const LLUUID&)>;static inline bool available=false;static inline LLAdmission::Code next=LLAdmission::Code::Busy;static inline completion_t held;
+static bool isAvailable(){return available;}
+static LLAdmission CreateInventory(LLUUID,const LLSD&,const completion_t&cb,size_t retainedCallbackBytes=0){if(retainedCallbackBytes>16*1024*1024)return LLAdmission::refused(LLAdmission::Code::TooLarge);if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);held=cb;return LLAdmission::admitted();}
+};
+enum{_PREHASH_CreateInventoryItem,_PREHASH_AgentData,_PREHASH_AgentID,_PREHASH_SessionID,_PREHASH_InventoryBlock,_PREHASH_CallbackID,_PREHASH_FolderID,_PREHASH_TransactionID,_PREHASH_NextOwnerMask,_PREHASH_Type,_PREHASH_InvType,_PREHASH_WearableType,_PREHASH_Name,_PREHASH_Description};
+struct Message{
+std::map<int,LLUUID>ids;std::map<int,unsigned>numbers;std::map<int,std::string>texts;
+void newMessageFast(int){ids.clear();numbers.clear();texts.clear();}void nextBlock(int){}
+void addUUIDFast(int key,LLUUID id){ids[key]=id;}void addU32Fast(int key,unsigned n){numbers[key]=n;}void addS8Fast(int key,signed char n){numbers[key]=n;}void addU8Fast(int key,unsigned char n){numbers[key]=n;}void addStringFast(int key,const std::string&s){texts[key]=s;}
+}message;
+using LLMessageSystem=Message;static auto*gMessageSystem=&message;
+struct Agent{bool region=true,throwSend=false;int reliableResult=1;unsigned sends=0,offered=0;void*getRegion(){return region?this:nullptr;}void sendReliableMessage(){++sends;++offered;if(throwSend)throw std::bad_alloc();if(reliableResult<=0)return;}}gAgent;
+@PROTOTYPES@
+namespace {
+@CREDIT@
+@CREATE@
+@WEARABLE@
+@SETTINGS@
+struct Source:LLInventoryCallback{unsigned calls=0;void fire(const LLUUID&)override{++calls;}};
+int main()
+{
+    LLPointer<LLInventoryCallback> cb=new Source;auto*source=static_cast<Source*>(cb.get());
+    const std::string name="localized",desc(128,'d');LLLocalizedInventoryItemsDictionary::getInstance()->mInventoryItemsDict["server"]=name;
+    auto create=[&]{return create_inventory_settings({8},{9},{10},{11},name,desc,LLSettingsType::ST_SKY,0x123,cb);};
+    for(int i=0;i<40;++i)
+    {
+        auto sends=gAgent.sends;fault=i;auto result=create();fault=-1;
+        if(result.accepted()){assert(gAgent.sends==sends+1);gInventoryCallbacks.mMap.clear();}
+        else assert(result.code()==LLAdmission::Code::AllocationDeferred&&gAgent.sends==sends);
+        assert(!create_quota().count&&!create_quota().bytes&&gInventoryCallbacks.mMap.empty()&&!source->calls&&cb.use_count()==1);
+    }
+    assert(create().accepted());
+    assert(message.ids[_PREHASH_AgentID].value==8&&message.ids[_PREHASH_SessionID].value==9&&message.ids[_PREHASH_FolderID].value==10&&message.ids[_PREHASH_TransactionID].value==11);
+    assert(message.texts[_PREHASH_Name]=="server"&&message.texts[_PREHASH_Description]==desc&&message.numbers[_PREHASH_WearableType]==4&&message.numbers[_PREHASH_NextOwnerMask]==0x123);
+    for(unsigned i=1;i<256;++i)assert(create().accepted());
+    auto sends=gAgent.sends;assert(create().code()==LLAdmission::Code::Busy&&gAgent.sends==sends&&!source->calls&&create_quota().count==256);
+    auto id=gInventoryCallbacks.mMap.begin()->first;gInventoryCallbacks.fire(id,{99});gInventoryCallbacks.fire(id,{99});assert(source->calls==1&&create_quota().count==255);
+    assert(create().accepted());gInventoryCallbacks.mMap.clear();assert(!create_quota().count);
+    gAgent.throwSend=true;sends=gAgent.sends;assert(create().accepted()&&gAgent.sends==sends+1&&gInventoryCallbacks.mMap.size()==1);gAgent.throwSend=false;gInventoryCallbacks.mMap.clear();
+    // Deep transport returned0 AFTER owner offer; void wrapper cannot prove
+    // non-submission. The application must remain Accepted and retain credit.
+    gAgent.reliableResult=0;sends=gAgent.sends;auto offered=gAgent.offered;
+    assert(create().accepted()&&gAgent.sends==sends+1&&gAgent.offered==offered+1);
+    assert(gInventoryCallbacks.mMap.size()==1&&create_quota().count==1&&source->calls==1);
+    gAgent.reliableResult=1;gInventoryCallbacks.mMap.clear();
+    // A declared graph lease consumes bytes independently of metadata/count.
+    struct HeavySource:Source{std::shared_ptr<std::string>payload;explicit HeavySource(const std::shared_ptr<std::string>&p):payload(p){}};
+    auto graph=std::make_shared<std::string>(8*1024*1024,'g');
+    LLPointer<LLInventoryCallback> heavyCallback=new HeavySource(graph);
+    const size_t graphBytes=graph->capacity()+1;
+    auto heavy=[&]{return create_inventory_settings({8},{9},{10},{11},name,desc,LLSettingsType::ST_SKY,0x123,heavyCallback,graphBytes);};
+    assert(heavy().accepted()&&create_quota().bytes>graphBytes);
+    sends=gAgent.sends;assert(heavy().code()==LLAdmission::Code::Busy&&gAgent.sends==sends&&create_quota().count==1);
+    gInventoryCallbacks.mMap.clear();assert(!create_quota().bytes&&graph->size()==8*1024*1024&&heavyCallback.use_count()==1);
+    assert(create_inventory_wearable({8},{9},{10},{11},name,desc,LLAssetType::AT_CLOTHING,LLWearableType::WT_SHIRT,7,cb,16*1024*1024).code()==LLAdmission::Code::TooLarge);
+    gDisconnected=true;assert(create().code()==LLAdmission::Code::Closed);gDisconnected=false;gAgent.region=false;assert(create().code()==LLAdmission::Code::Unavailable);gAgent.region=true;
+    assert(create_inventory_wearable({8},{9},{10},{11},name,desc,LLAssetType::AT_CLOTHING,LLWearableType::WT_SHIRT,7,cb).accepted());assert(message.numbers[_PREHASH_WearableType]==7);gInventoryCallbacks.mMap.clear();
+#ifdef USE_AIS_FOR_NC
+    AISAPI::available=true;
+    for(auto code:{LLAdmission::Code::Busy,LLAdmission::Code::Closed,LLAdmission::Code::AllocationDeferred,LLAdmission::Code::Unavailable})
+    {AISAPI::next=code;sends=gAgent.sends;assert(create().code()==code&&gAgent.sends==sends&&cb.use_count()==1&&source->calls==1);}
+    AISAPI::next=LLAdmission::Code::Accepted;
+    assert(create_inventory_settings({8},{9},{10},{11},name,desc,LLSettingsType::ST_SKY,0x123,cb,16*1024*1024+1).code()==LLAdmission::Code::TooLarge);
+    assert(create().accepted()&&AISAPI::held);AISAPI::held({99});AISAPI::held={};assert(source->calls==2);
+#endif
+    assert(cb.use_count()==1&&!create_quota().count);
+    std::cout<<"actual create producer and typed settings/wearable wrappers PASS\n";
+}

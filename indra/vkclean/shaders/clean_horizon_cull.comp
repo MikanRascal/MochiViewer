@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// vkclean - GPU compute cull for distant horizon regions (Layer 1 terrain + Layer 2 meshes).
+// Dispatched as 1 workgroup (256 threads) over up to 256 active resident regions.
+
+#include "clean_horizon_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer Regions     { HorizonRegionGpu  regions[]; };
+layout(set = 0, binding = 1) writeonly buffer TerrCmds    { HorizonDrawCmd    terr_cmds[]; };
+layout(set = 0, binding = 2) coherent  buffer Counters    { uint              counts[]; }; // [0] terrain, [1] mesh, [2] foliage
+layout(set = 0, binding = 3) writeonly buffer MeshCmds    { HorizonDrawCmd    mesh_cmds[]; };
+layout(set = 0, binding = 4) writeonly buffer FoliageCmds { HorizonFoliageCmd fol_cmds[]; };
+
+layout(push_constant) uniform HorizonCullPush {
+    vec4 planes[6];       // ax+by+cz+d >= 0 inside
+    vec4 cam_origin_cnt;  // xyz cam_origin, w = uintBitsToFloat(region_count)
+    vec4 dist_params;     // x = live_far, y = horizon_far, z = lod0_dist, w = lod1_dist
+} pc;
+
+bool boxOutsideFrustum(vec3 bmin, vec3 bmax)
+{
+    for (int i = 0; i < 6; ++i)
+    {
+        const vec4 p = pc.planes[i];
+        const vec3 pv = vec3(p.x >= 0.0 ? bmax.x : bmin.x,
+                             p.y >= 0.0 ? bmax.y : bmin.y,
+                             p.z >= 0.0 ? bmax.z : bmin.z);
+        if (dot(p.xyz, pv) + p.w < 0.0)
+            return true;
+    }
+    return false;
+}
+
+void main()
+{
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint count = floatBitsToUint(pc.cam_origin_cnt.w);
+    if (idx >= count) return;
+
+    const HorizonRegionGpu r = regions[idx];
+    if ((r.flags & HRZN_FLAG_TERRAIN) == 0u) return;
+
+    const vec3 bmin = r.aabb_min.xyz;
+    const vec3 bmax = r.aabb_max.xyz;
+    if (boxOutsideFrustum(bmin, bmax)) return;
+
+    const vec3 cam = pc.cam_origin_cnt.xyz;
+    const vec3 nearest = clamp(cam, bmin, bmax);
+    const float min_dist = length(nearest - cam);
+    if (min_dist > pc.dist_params.y) return;
+
+    // Also skip a region whose farthest corner is completely inside the inner live exclusion sphere.
+    const vec3 farthest = vec3(abs(bmin.x - cam.x) > abs(bmax.x - cam.x) ? bmin.x : bmax.x,
+                               abs(bmin.y - cam.y) > abs(bmax.y - cam.y) ? bmin.y : bmax.y,
+                               abs(bmin.z - cam.z) > abs(bmax.z - cam.z) ? bmin.z : bmax.z);
+    const float band = clamp(pc.dist_params.x * 0.15, 8.0, 24.0);
+    if (length(farthest - cam) < pc.dist_params.x - band) return;
+
+    uint first_idx = HRZN_TERR_LOD2_FIRST_IDX;
+    uint idx_count = HRZN_TERR_LOD2_IDX_COUNT;
+    if (min_dist < pc.dist_params.z)
+    {
+        first_idx = HRZN_TERR_LOD0_FIRST_IDX;
+        idx_count = HRZN_TERR_LOD0_IDX_COUNT;
+    }
+    else if (min_dist < pc.dist_params.w)
+    {
+        first_idx = HRZN_TERR_LOD1_FIRST_IDX;
+        idx_count = HRZN_TERR_LOD1_IDX_COUNT;
+    }
+
+    const uint slot = atomicAdd(counts[0], 1u);
+    if (slot < 256u)
+    {
+        HorizonDrawCmd cmd;
+        cmd.indexCount    = idx_count;
+        cmd.instanceCount = 1u;
+        cmd.firstIndex    = first_idx;
+        cmd.vertexOffset  = 0;
+        cmd.firstInstance = idx;
+        terr_cmds[slot] = cmd;
+    }
+
+    // Layer 2 static architecture proxy mesh (LOD0 < 650 m, LOD1 < 1500 m, LOD2 >= 1500 m).
+    if ((r.flags & HRZN_FLAG_MESH) != 0u)
+    {
+        uint lod = 2u;
+        if (min_dist < 650.0)       lod = 0u;
+        else if (min_dist < 1500.0) lod = 1u;
+        // Fallback to any populated LOD if the chosen one has 0 indices.
+        if (r.lod_idx_count[lod] == 0u)
+        {
+            for (uint l = 0u; l < 3u; ++l)
+                if (r.lod_idx_count[l] > 0u) { lod = l; break; }
+        }
+        const uint mcnt = r.lod_idx_count[lod];
+        if (mcnt > 0u)
+        {
+            const uint mslot = atomicAdd(counts[1], 1u);
+            if (mslot < 256u)
+            {
+                HorizonDrawCmd mcmd;
+                mcmd.indexCount    = mcnt;
+                mcmd.instanceCount = 1u;
+                mcmd.firstIndex    = r.lod_idx_first[lod];
+                mcmd.vertexOffset  = int(r.lod_vert_base[lod]);
+                mcmd.firstInstance = idx;
+                mesh_cmds[mslot] = mcmd;
+            }
+        }
+    }
+
+    // Layer 2 foliage impostors (18 vertices = 3 crossed vertical quads per clustered canopy).
+    if ((r.flags & HRZN_FLAG_FOLIAGE) != 0u && r.lod_idx_count.w > 0u)
+    {
+        const uint fslot = atomicAdd(counts[2], 1u);
+        if (fslot < 256u)
+        {
+            HorizonFoliageCmd fcmd;
+            fcmd.vertexCount   = r.lod_idx_count.w * 18u;
+            fcmd.instanceCount = 1u;
+            fcmd.firstVertex   = 0u;
+            fcmd.firstInstance = idx;
+            fol_cmds[fslot] = fcmd;
+        }
+    }
+}

@@ -1,0 +1,311 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// vkclean -- GPU PATCH CULLER for the wave water grid (clean_water_waves.vert, RenderVKWaterCull).
+//
+// Partitions the L x N x N clipmap grid into 8x8-quad patches (at most 9 x 16 x 16 = 2304 patches
+// at N = 128, or 9 x 8 x 8 = 576 at N = 64) in exact far-to-near painter's order (outermost ring
+// first, rows ordered by ssr.sea[6].xy). Each surviving patch is drawn as one instanced indexed
+// draw of 81 shared vertices (384 uint16 indices, directional index slice dirIdx * 384).
+//
+// Single 256-thread workgroup, dispatched (1, 1, 1) right before pass 2b. Compacted via an 8-step
+// shared-memory inclusive scan (~2 KiB LDS) that preserves exact far-to-near patch order.
+//
+// Culling stages (all conservative):
+//   1. Ring-hole cull (always on, mono & stereo): drops patches strictly inside the finer ring.
+//   2. Dry-land cull (flags bit 1): inner non-horizon patches strictly inside the interior of
+//      sea_field where every covered texel has depth < -(runup + 2 m) and shore < -16 m.
+//   3. Frustum AABB cull (flags bit 0, mono only): conservative wave + bore + geomorph + horizon
+//      + dh_range bounds tested against all 6 Vulkan reversed-Z clip planes.
+//   4. Hi-Z occlusion cull (flags bit 2, mono only): exact clean_occl.comp reversed-Z min-depth
+//      pyramid test against this frame's pass-1 Hi-Z (when available).
+
+layout(local_size_x = 256) in;
+
+#define CLEAN_FRAME_INFO_BINDING 0
+#include "clean_frame_info.glsl"
+
+layout(std430, set = 0, binding = 1) readonly  buffer SeaFieldBuf  { uvec2 sea_field[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer SeaPatchList { uint  sea_patches[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer SeaCullCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+} sea_cmd;
+layout(set = 0, binding = 4) uniform sampler2DArray uHiz;
+
+layout(push_constant) uniform Push {
+    mat4  vp;         // camera-relative main view-projection (maps world - origin -> clip)
+    vec4  origin;     // .xyz camera-relative origin (drawPush.origin)
+    vec2  hiz_size;   // depth-buffer size in pixels (mDepthW, mDepthH)
+    vec2  dh_range;   // (minDh, maxDh) over published sea_field
+    uint  hiz_mips;   // Hi-Z mip count
+    uint  flags;      // bit 0 = frustum, bit 1 = dry-land, bit 2 = Hi-Z
+} pc;                 // 104 B (<= 128 B)
+
+shared uint s_a[256];
+shared uint s_b[256];
+shared uint s_total;
+shared vec4 s_wavePad;   // (padXY, padZLo, padZHi, 0)
+
+vec2 pushHorizon(vec2 xy, vec2 cam, float reach)
+{
+    const vec2 d = xy - cam;
+    return cam + d * (reach / max(max(abs(d.x), abs(d.y)), 1.0));
+}
+
+bool patchVisible(int r, int px, int py, int N, int L, int pSide, float s0, vec2 cam)
+{
+    const float s = s0 * exp2(float(r));
+    const vec2 cL = floor(cam / (2.0 * s)) * (2.0 * s);
+    const float half_n = float(N / 2);
+    const ivec2 g0 = ivec2(px * 8, py * 8);
+    const vec2 pMin = cL + (vec2(g0) - half_n) * s;
+    const vec2 pMax = pMin + vec2(8.0 * s);
+
+    // 1. Exact ring-hole cull: strictly inside the finer ring's footprint -> covered by ring r - 1.
+    if (r > 0)
+    {
+        const vec2 cF = floor(cam / s) * s;
+        const float hF = float(N / 4) * s;
+        if (all(greaterThanEqual(pMin, cF - hF)) && all(lessThanEqual(pMax, cF + hF)))
+            return false;
+    }
+
+    const bool isOuter = (r == L - 1);
+    const bool bLoX = (px == 0), bHiX = (px == pSide - 1);
+    const bool bLoY = (py == 0), bHiY = (py == pSide - 1);
+    const bool isHorizon = isOuter && (bLoX || bHiX || bLoY || bHiY);
+
+    // 2. Conservative dry-land cull + sea_field overlap check (for dh_range).
+    bool overlapsField = false;
+    if (ssr.sea[4].y > 0.5)
+    {
+        const int res = int(ssr.sea[4].x + 0.5);
+        const vec2 fieldOrig = ssr.sea[3].xy;
+        const float invTexel = ssr.sea[3].z;
+        const vec2 gLo = (pMin - vec2(s) - fieldOrig) * invTexel - 0.5;
+        const vec2 gHi = (pMax + vec2(s) - fieldOrig) * invTexel - 0.5;
+        const ivec2 tMin = ivec2(floor(gLo));
+        const ivec2 tMax = ivec2(floor(gHi)) + ivec2(1);
+
+        if (tMax.x >= 0 && tMax.y >= 0 && tMin.x < res && tMin.y < res)
+        {
+            overlapsField = true;
+            // Strictly inside the unblended interior [8, res - 10] (outside the 8-texel open-sea fade),
+            // small enough to check every texel, not a horizon border patch, and camera above water.
+            const float waterZ = ssr.water[3].w;
+            const ivec2 span = tMax - tMin;
+            if ((pc.flags & 2u) != 0u && !isHorizon
+                && ssr.cam_origin.z >= waterZ - 1.0
+                && tMin.x >= 8 && tMin.y >= 8 && tMax.x <= res - 10 && tMax.y <= res - 10
+                && span.x <= 8 && span.y <= 8)
+            {
+                const uint fieldBase = uint(ssr.sea[4].z + 0.5);
+                const float dryThresh = -(ssr.sea[2].y + 2.0);
+                bool allDry = true;
+                for (int ty = tMin.y; ty <= tMax.y && allDry; ++ty)
+                {
+                    const uint rowOff = fieldBase + uint(ty * res);
+                    for (int tx = tMin.x; tx <= tMax.x; ++tx)
+                    {
+                        const vec2 ds = unpackHalf2x16(sea_field[rowOff + uint(tx)].x);
+                        if (ds.x >= dryThresh || ds.y >= -16.0)
+                        {
+                            allDry = false;
+                            break;
+                        }
+                    }
+                }
+                if (allDry) return false;
+            }
+        }
+    }
+
+    // Stereo (or frustum + Hi-Z disabled): keep every surviving patch.
+    if ((pc.flags & (1u | 4u)) == 0u) return true;
+
+    // 3. Conservative world AABB (waves + bore + geomorph + horizon push + region dh).
+    vec2 xyMin = pMin;
+    vec2 xyMax = pMax;
+    if (isHorizon)
+    {
+        const float reach = ssr.sea[5].w;
+        const vec2 c00 = (bLoX || bLoY) ? pushHorizon(vec2(pMin.x, pMin.y), cam, reach) : vec2(pMin.x, pMin.y);
+        const vec2 c10 = (bHiX || bLoY) ? pushHorizon(vec2(pMax.x, pMin.y), cam, reach) : vec2(pMax.x, pMin.y);
+        const vec2 c01 = (bLoX || bHiY) ? pushHorizon(vec2(pMin.x, pMax.y), cam, reach) : vec2(pMin.x, pMax.y);
+        const vec2 c11 = (bHiX || bHiY) ? pushHorizon(vec2(pMax.x, pMax.y), cam, reach) : vec2(pMax.x, pMax.y);
+        xyMin = min(min(c00, c10), min(c01, c11));
+        xyMax = max(max(c00, c10), max(c01, c11));
+        if (bLoX) xyMin.x = min(xyMin.x, cam.x - reach);
+        if (bHiX) xyMax.x = max(xyMax.x, cam.x + reach);
+        if (bLoY) xyMin.y = min(xyMin.y, cam.y - reach);
+        if (bHiY) xyMax.y = max(xyMax.y, cam.y + reach);
+    }
+
+    const float padXY = s_wavePad.x + (isOuter ? 0.0 : s);
+    xyMin -= vec2(padXY);
+    xyMax += vec2(padXY);
+
+    const float waterZ = ssr.water[3].w;
+    const float dhLo = overlapsField ? pc.dh_range.x : 0.0;
+    const float dhHi = overlapsField ? pc.dh_range.y : 0.0;
+    const float zMin = waterZ + dhLo - s_wavePad.y;
+    const float zMax = waterZ + dhHi + s_wavePad.z;
+
+    const vec3 bMin = vec3(xyMin, zMin) - pc.origin.xyz;
+    const vec3 bMax = vec3(xyMax, zMax) - pc.origin.xyz;
+
+    uint outMask = 0x3Fu;
+    bool anyBehindNear = false;
+    vec2 ndcMin = vec2(1e30), ndcMax = vec2(-1e30);
+    float zNearMax = -1e30;
+    for (int i = 0; i < 8; ++i)
+    {
+        const vec3 c = vec3((i & 1) != 0 ? bMax.x : bMin.x,
+                            (i & 2) != 0 ? bMax.y : bMin.y,
+                            (i & 4) != 0 ? bMax.z : bMin.z);
+        const vec4 p = pc.vp * vec4(c, 1.0);
+        uint m = 0u;
+        if (p.x < -p.w) m |= 1u;
+        if (p.x >  p.w) m |= 2u;
+        if (p.y < -p.w) m |= 4u;
+        if (p.y >  p.w) m |= 8u;
+        if (p.z <  0.0) m |= 16u;
+        if (p.z >  p.w) m |= 32u;
+        outMask &= m;
+        if (p.w <= 1e-3)
+        {
+            anyBehindNear = true;
+        }
+        else
+        {
+            const vec3 ndc = p.xyz / p.w;
+            ndcMin = min(ndcMin, ndc.xy);
+            ndcMax = max(ndcMax, ndc.xy);
+            zNearMax = max(zNearMax, ndc.z);
+        }
+    }
+    if ((pc.flags & 1u) != 0u && outMask != 0u) return false;
+
+    // 4. Conservative Hi-Z occlusion cull (reversed-Z min-depth pyramid, matches clean_occl.comp).
+    if ((pc.flags & 4u) != 0u && !anyBehindNear && zNearMax < 1.0 && pc.hiz_mips > 0u)
+    {
+        if (ndcMax.x >= -1.0 && ndcMax.y >= -1.0 && ndcMin.x <= 1.0 && ndcMin.y <= 1.0)
+        {
+            const vec2 size = pc.hiz_size;
+            const vec2 pmin = clamp((ndcMin * 0.5 + 0.5) * size, vec2(0.0), size - 1.0);
+            const vec2 pmax = clamp((ndcMax * 0.5 + 0.5) * size, vec2(0.0), size - 1.0);
+            const float ext = max(pmax.x - pmin.x, pmax.y - pmin.y) + 1.0;
+            const int levels = int(pc.hiz_mips);
+            const int mip = clamp(int(ceil(log2(max(ext, 1.0)))) - 1, 0, levels - 1);
+            const ivec2 lsize = textureSize(uHiz, mip).xy;
+            const float scale = 1.0 / float(1 << (mip + 1));
+            const ivec2 t0 = clamp(ivec2(floor(pmin * scale)) - 1, ivec2(0), lsize - 1);
+            const ivec2 t1 = clamp(ivec2(floor(pmax * scale)) + 1, ivec2(0), lsize - 1);
+            float far_depth = 1.0;
+            for (int y = t0.y; y <= t1.y; ++y)
+                for (int x = t0.x; x <= t1.x; ++x)
+                    far_depth = min(far_depth, texelFetch(uHiz, ivec3(x, y, 0), mip).r);
+            if (zNearMax + 1e-5 < far_depth) return false;
+        }
+    }
+
+    return true;
+}
+
+void main()
+{
+    const uint lid = gl_LocalInvocationID.x;
+
+    // Compute wave displacement upper bounds once per dispatch.
+    if (lid == 0u)
+    {
+        s_total = 0u;
+        float maxWaveZ = 0.0, maxWaveXY = 0.0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const float aMax = 1.6 * abs(ssr.sea_wave[2 * i].z);
+            const float qMax = 2.5 * abs(ssr.sea_wave[2 * i + 1].x);
+            maxWaveZ  += aMax;
+            maxWaveXY += aMax * qMax;
+        }
+        const float hs = ssr.sea[1].w;
+        const float runup = ssr.sea[2].y;
+        const float maxBoreZ = max(runup, 0.6 * hs + 0.05) * ssr.sea[2].x;
+        const float padXY  = max(maxWaveXY, hs * 2.5) + 1.0;
+        const float padZLo = max(maxWaveZ,  hs * 2.5) + 0.5;
+        const float padZHi = max(maxWaveZ,  hs * 2.5) + maxBoreZ + 0.5;
+        s_wavePad = vec4(padXY, padZLo, padZHi, 0.0);
+    }
+    barrier();
+
+    const int N = int(ssr.sea[5].x + 0.5);
+    const int L = int(ssr.sea[5].y + 0.5);
+    const float s0 = ssr.sea[5].z;
+    const vec2 fwd = ssr.sea[6].xy;
+    uint dirIdx;
+    if (abs(fwd.x) >= abs(fwd.y)) dirIdx = fwd.x > 0.0 ? 0u : 1u;
+    else                          dirIdx = fwd.y > 0.0 ? 2u : 3u;
+
+    const int pSide = N >> 3;
+    const int patchesPerRing = pSide * pSide;
+    const int totalPatches = (N >= 8 && L > 0) ? min(L * patchesPerRing, 2304) : 0;
+    const vec2 cam = ssr.cam_origin.xy;
+
+    for (uint base = 0u; base < uint(totalPatches); base += 256u)
+    {
+        const uint idx = base + lid;
+        uint keep = 0u;
+        uint packed = 0u;
+        if (idx < uint(totalPatches))
+        {
+            const int r = L - 1 - int(idx) / patchesPerRing;
+            const int rem = int(idx) % patchesPerRing;
+            const int pRow = rem / pSide;
+            const int pCol = rem % pSide;
+            int px, py;
+            if      (dirIdx == 0u) { px = pSide - 1 - pRow; py = pCol; }
+            else if (dirIdx == 1u) { px = pRow;             py = pCol; }
+            else if (dirIdx == 2u) { px = pCol;             py = pSide - 1 - pRow; }
+            else                   { px = pCol;             py = pRow; }
+            if (patchVisible(r, px, py, N, L, pSide, s0, cam))
+            {
+                keep = 1u;
+                packed = uint(r) | (uint(px) << 4u) | (uint(py) << 12u);
+            }
+        }
+
+        // 8-step ping-pong inclusive scan over 256 lanes (exact far-to-near order, no subgroup assumptions).
+        s_a[lid] = keep;
+        barrier();
+        s_b[lid] = s_a[lid] + (lid >=   1u ? s_a[lid -   1u] : 0u); barrier();
+        s_a[lid] = s_b[lid] + (lid >=   2u ? s_b[lid -   2u] : 0u); barrier();
+        s_b[lid] = s_a[lid] + (lid >=   4u ? s_a[lid -   4u] : 0u); barrier();
+        s_a[lid] = s_b[lid] + (lid >=   8u ? s_b[lid -   8u] : 0u); barrier();
+        s_b[lid] = s_a[lid] + (lid >=  16u ? s_a[lid -  16u] : 0u); barrier();
+        s_a[lid] = s_b[lid] + (lid >=  32u ? s_b[lid -  32u] : 0u); barrier();
+        s_b[lid] = s_a[lid] + (lid >=  64u ? s_a[lid -  64u] : 0u); barrier();
+        s_a[lid] = s_b[lid] + (lid >= 128u ? s_b[lid - 128u] : 0u); barrier();
+
+        const uint batchBase = s_total;
+        if (keep != 0u)
+        {
+            const uint excl = lid > 0u ? s_a[lid - 1u] : 0u;
+            sea_patches[batchBase + excl] = packed;
+        }
+        barrier();
+        if (lid == 255u) s_total = batchBase + s_a[255u];
+        barrier();
+    }
+
+    if (lid == 0u)
+    {
+        sea_cmd.indexCount    = 384u;
+        sea_cmd.instanceCount = s_total;
+        sea_cmd.firstIndex    = dirIdx * 384u;
+        sea_cmd.vertexOffset  = 0;
+        sea_cmd.firstInstance = 0u;
+    }
+}

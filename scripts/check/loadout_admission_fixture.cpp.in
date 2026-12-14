@@ -1,0 +1,142 @@
+#include <cassert>
+#include <memory>
+#include <iostream>
+#include <boost/function.hpp>
+#include <functional>
+#include <map>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct LLUUID
+{
+    int value = 0;
+    static const LLUUID null;
+    bool notNull() const { return value != 0; }
+    bool isNull() const { return !notNull(); }
+    std::string asString() const { return std::to_string(value); }
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator!=(const LLUUID& other) const { return !(*this == other); }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+using U64 = unsigned long long;
+using inventory_func_type = boost::function<void(const LLUUID&)>;
+struct LLApp { static bool isExiting() { return false; } };
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+namespace LLFolderType { enum EType { FT_NONE, FT_TRASH }; }
+struct Agent { LLUUID getSessionID() const { return {1}; } } gAgent;
+struct Settings { void setString(const char*, const std::string&) {} } gSavedPerAccountSettings;
+const char* kFolderNames[] = {"one", "two", "three"};
+const char* kFolderSettings[] = {"one", "two", "three"};
+unsigned notices = 0;
+bool inventory_operation_admitted(const LLAdmission& result)
+{
+    if (!result.accepted()) ++notices;
+    return result.accepted();
+}
+struct Inventory
+{
+    bool busy = false;
+    unsigned calls = 0;
+    std::vector<std::function<void(const LLUUID&)>> pending;
+    LLUUID getRootFolderID() const { return {1}; }
+    const void* getCategory(LLUUID) const { return nullptr; }
+    LLUUID findCategoryUUIDForType(LLFolderType::EType) const { return {2}; }
+    bool isObjectDescendentOf(LLUUID, LLUUID) const { return false; }
+    LLAdmission createNewCategory(const LLUUID&, LLFolderType::EType,
+        const std::string&, const std::function<void(const LLUUID&)>& callback)
+    {
+        ++calls;
+        if (busy) return LLAdmission::refused(LLAdmission::Code::Busy);
+        pending.push_back(callback);
+        return LLAdmission::admitted({9});
+    }
+    void complete()
+    {
+        auto callbacks = std::move(pending);
+        pending.clear();
+        for (const auto& callback : callbacks) callback({9});
+    }
+} gInventory;
+class GMDXLoadouts
+{
+public:
+    enum EFolder { LOADOUTS, EQUIPMENT, OUTDATED, FOLDER_COUNT };
+    static bool instanceExists() { return true; }
+    static GMDXLoadouts& instance() { static GMDXLoadouts value; return value; }
+    LLUUID folders[FOLDER_COUNT]{};
+    LLUUID folder(EFolder f) const { return folders[f]; }
+    LLUUID findFolder(const LLUUID&, const std::string&) const { return {}; }
+    void bump() {}
+    LLAdmission tryWithFolder(EFolder, const std::function<void(const LLUUID&)>&, size_t = 0);
+    void withFolder(EFolder, std::function<void(const LLUUID&)>, size_t = 0);
+    static void withSubfolder(const LLUUID&, const std::string&,
+        std::function<void(const LLUUID&)>, size_t = 0);
+    std::vector<std::function<void(const LLUUID&)>> mFolderWaiters[FOLDER_COUNT];
+    size_t mFolderWaiterBytes[FOLDER_COUNT]{};
+    std::shared_ptr<char> mFolderLifetime = std::make_shared<char>();
+    struct FolderFlight { U64 serial = 0; bool pending = false, unknown = false; LLUUID confirmed, session; };
+    FolderFlight mFolderFlight[FOLDER_COUNT]{};
+};
+@METHODS@
+struct ThrowCopy
+{
+    static bool fail;
+    int* rejected;
+    explicit ThrowCopy(int& count) : rejected(&count) {}
+    ThrowCopy(const ThrowCopy& other) : rejected(other.rejected)
+    { if (fail) throw std::bad_alloc(); }
+    void operator()(const LLUUID& id) const { if (id.isNull()) ++*rejected; }
+};
+bool ThrowCopy::fail = false;
+int main()
+{
+    auto& value = GMDXLoadouts::instance();
+    int success = 0, rejected = 0;
+    const auto callback = [&](const LLUUID& id) { if (id.notNull()) ++success; else ++rejected; };
+    for (unsigned i = 0; i < 32; ++i) value.withFolder(GMDXLoadouts::LOADOUTS, callback);
+    assert(gInventory.calls == 1 && success == 0);
+    value.withFolder(GMDXLoadouts::LOADOUTS, callback);
+    assert(rejected == 1 && gInventory.calls == 1);
+    gInventory.complete();
+    assert(success == 32 && value.mFolderWaiterBytes[0] == 0);
+    gInventory.busy = true;
+    value.withFolder(GMDXLoadouts::LOADOUTS, callback);
+    assert(rejected == 2 && value.mFolderWaiters[0].empty());
+    gInventory.busy = false;
+    value.withFolder(GMDXLoadouts::LOADOUTS, callback, 8 * 1024 * 1024);
+    assert(rejected == 3 && value.mFolderWaiters[0].empty());
+    std::function<void(const LLUUID&)> throwing = ThrowCopy(rejected);
+    ThrowCopy::fail = true;
+    value.withFolder(GMDXLoadouts::LOADOUTS, std::move(throwing));
+    ThrowCopy::fail = false;
+    assert(rejected == 4 && value.mFolderWaiters[0].empty());
+    for (int i = 0; i < 64; ++i) GMDXLoadouts::withSubfolder({i + 1}, "child", callback);
+    GMDXLoadouts::withSubfolder({100}, "child", callback);
+    assert(rejected == 5);
+    gInventory.complete();
+    assert(success == 96);
+    for (int i = 0; i < 32; ++i) GMDXLoadouts::withSubfolder({100}, "child", callback);
+    GMDXLoadouts::withSubfolder({100}, "child", callback);
+    assert(rejected == 6);
+    gInventory.complete();
+    assert(success == 128);
+    gInventory.busy = true;
+    GMDXLoadouts::withSubfolder({100}, "child", callback);
+    assert(rejected == 7);
+    gInventory.busy = false;
+    GMDXLoadouts::withSubfolder({100}, "child", callback, 8 * 1024 * 1024);
+    assert(rejected == 8);
+    throwing = ThrowCopy(rejected);
+    ThrowCopy::fail = true;
+    GMDXLoadouts::withSubfolder({100}, "child", std::move(throwing));
+    ThrowCopy::fail = false;
+    assert(rejected == 9);
+    GMDXLoadouts::withSubfolder({100}, "child", callback);
+    gInventory.complete();
+    assert(success == 129 && notices == 9);
+}

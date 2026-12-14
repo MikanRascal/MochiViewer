@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<floater
+ legacy_header_height="18"
+ can_resize="false"
+ can_minimize="true"
+ can_close="true"
+ height="332"
+ layout="topleft"
+ min_height="56"
+ min_width="340"
+ name="horizon_inspector"
+ save_rect="false"
+ save_visibility="false"
+ single_instance="true"
+ title="Horizon Proxies (Experimental)"
+ width="404">
+    <text
+     follows="left|top|right"
+     font="SansSerifSmall"
+     height="18"
+     layout="topleft"
+     left="10"
+     name="horizon_compact_text"
+     top="26"
+     width="308">
+        Horizon off
+    </text>
+    <button
+     follows="right|top"
+     height="20"
+     label="Details"
+     layout="topleft"
+     left="324"
+     name="horizon_expand_btn"
+     top="24"
+     width="70" />
+    <panel
+     follows="left|top"
+     height="282"
+     layout="topleft"
+     left="0"
+     name="horizon_detail_panel"
+     top="50"
+     visible="true"
+     width="404">
+        <text
+         follows="left|top"
+         font="SansSerifSmall"
+         height="16"
+         layout="topleft"
+         left="10"
+         name="horizon_region_text"
+         top="4"
+         width="384">
+            Region: -
+        </text>
+        <progress_bar
+         follows="left|top"
+         height="10"
+         layout="topleft"
+         left="10"
+         name="horizon_chunk_bar"
+         top="22"
+         width="384" />
+        <text
+         follows="left|top"
+         font="SansSerifSmall"
+         height="16"
+         layout="topleft"
+         left="10"
+         name="horizon_status_text"
+         top="36"
+         width="384">
+            Connected sims: 0/0 done
+        </text>
+        <text
+         follows="left|top"
+         font="SansSerifSmall"
+         height="16"
+         layout="topleft"
+         left="10"
+         name="horizon_coverage_text"
+         top="54"
+         width="384">
+            Resident: 0/256
+        </text>
+        <text
+         follows="left|top"
+         font="SansSerifSmall"
+         height="16"
+         layout="topleft"
+         left="10"
+         name="horizon_geom_text"
+         top="72"
+         width="384">
+            LOD0 Triangles: 0
+        </text>
+        <text
+         follows="left|top"
+         font="SansSerifSmall"
+         height="16"
+         layout="topleft"
+         left="10"
+         name="horizon_mem_text"
+         top="90"
+         width="384">
+            VRAM: 0.0 MB
+        </text>
+        <check_box
+         control_name="RenderVKHorizonLOD"
+         follows="left|top"
+         height="16"
+         label="Distant region proxies (experimental)"
+         layout="topleft"
+         left="10"
+         name="horizon_enable_chk"
+         top="114"
+         width="270" />
+        <slider
+         control_name="RenderVKHorizonDistance"
+         decimal_digits="0"
+         enabled_control="RenderVKHorizonLOD"
+         follows="left|top"
+         height="16"
+         increment="256"
+         label="Proxy distance:"
+         label_width="96"
+         layout="topleft"
+         left="10"
+         max_val="4096"
+         min_val="512"
+         name="horizon_dist_slider"
+         top="136"
+         width="352" />
+        <text
+         follows="left|top"
+         height="16"
+         layout="topleft"
+         left="366"
+         name="horizon_dist_unit"
+         top="136"
+         width="28">
+            m
+        </text>
+        <slider
+         control_name="RenderVKHorizonVramMB"
+         decimal_digits="0"
+         enabled_control="RenderVKHorizonLOD"
+         follows="left|top"
+         height="16"
+         increment="32"
+         label="Proxy VRAM:"
+         label_width="96"
+         layout="topleft"
+         left="10"
+         max_val="512"
+         min_val="0"
+         name="horizon_vram_slider"
+         tool_tip="Video memory budget for distant proxy meshes and foliage in megabytes (0 = Automatic scaling from GPU video memory)."
+         top="158"
+         width="352" />
+        <text
+         follows="left|top"
+         height="16"
+         layout="topleft"
+         left="366"
+         name="horizon_vram_unit"
+         top="158"
+         width="34">
+            Auto
+        </text>
+        <check_box
+         control_name="RenderVKHorizonTextures"
+         enabled_control="RenderVKHorizonLOD"
+         follows="left|top"
+         height="16"
+         label="Compressed proxy textures"
+         layout="topleft"
+         left="10"
+         name="horizon_tex_chk"
+         top="182"
+         width="194" />
+        <check_box
+         control_name="RenderVKHorizonFoliage"
+         enabled_control="RenderVKHorizonLOD"
+         follows="left|top"
+         height="16"
+         label="Foliage impostors"
+         layout="topleft"
+         left="210"
+         name="horizon_fol_chk"
+         top="182"
+         width="180" />
+        <check_box
+         control_name="RenderVKHorizonAdaptiveFog"
+         follows="left|top"
+         height="16"
+         label="Adaptive horizon fog (experimental)"
+         layout="topleft"
+         left="10"
+         name="horizon_fog_chk"
+         top="204"
+         width="270" />
+        <button
+         follows="left|top"
+         height="24"
+         label="Clear Horizon Cache"
+         layout="topleft"
+         left="10"
+         name="horizon_clear_btn"
+         tool_tip="Deletes all cached distant region proxies from disk and resets resident horizon slots."
+         top="232"
+         width="160" />
+    </panel>
+</floater>

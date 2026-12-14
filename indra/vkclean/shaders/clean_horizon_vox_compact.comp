@@ -1,0 +1,500 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+// vkclean - GPU authored-triangle baker, chunk material palette collector, and foliage
+// canopy sampler for distant horizon regions.
+
+layout(local_size_x = 64) in;
+
+#include "clean_qvertex.glsl"
+
+struct Instance {
+    mat4 model_matrix;
+    vec4 aabb_min;
+    vec4 aabb_max;
+    vec4 tint;
+    mat4 uv_matrix;
+    uint lod_group_id;
+    uint material_id;
+    uint flags;
+    uint skin_id;
+    vec4 spin_axis;
+    vec4 spin_pivot;
+};
+
+struct Material {
+    uvec2 base_color_handle;
+    uvec2 normal_handle;
+    uvec2 mr_handle;
+    uvec2 emissive_handle;
+    vec4  base_color_factor;
+    vec4  emissive_factor;
+    vec4  spec_color_gloss;
+    float metallic_factor;
+    float roughness_factor;
+    float alpha_cutoff;
+    uint  flags;
+};
+
+struct HarvestJob {
+    uint inst_id;
+    uint first_index;
+    uint tri_count;
+    int  base_vertex;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// 72-byte packed authored triangle = 3 x HorizonVertex (24 B each), std430-exact (no vec4 padding).
+struct BakedTri {
+    uint w[18];
+};
+
+// 16-byte chunk material palette entry (64-entry open-addressed table).
+struct ChunkTileEntry {
+    uint key;
+    uint tex_handle;
+    uint tint_rgba8;
+    uint is_gltf;
+};
+
+// 32-byte raw foliage canopy sample.
+struct FoliageSample {
+    vec4 center_kind;    // xyz region-local center, w = uintBitsToFloat(kind)
+    vec4 half_ext_color; // xyz half-extents, w = uintBitsToFloat(srgb_rgba8)
+};
+
+layout(std430, set = 0, binding = 0)  readonly buffer Instances { Instance instances[]; };
+layout(std430, set = 0, binding = 1)  readonly buffer Materials { Material materials[]; };
+layout(std430, set = 0, binding = 39) readonly buffer QvWords   { uint     qv_words[]; };
+layout(set = 1, binding = 0)          uniform  sampler2D uTextures[];
+
+layout(std430, set = 2, binding = 0) readonly  buffer Jobs           { HarvestJob     jobs[]; };
+layout(std430, set = 2, binding = 1) readonly  buffer JobCount       { uint           job_count[]; };
+layout(std430, set = 2, binding = 2) readonly  buffer IboWords       { uint           ibo_words[]; };
+layout(std430, set = 2, binding = 3) writeonly buffer OutTris        { BakedTri       out_tris[]; };
+layout(std430, set = 2, binding = 4) coherent  buffer OutCount       { uint           out_count[]; }; // [0] tris, [1] white, [2] tiles, [3] foliage
+layout(std430, set = 2, binding = 5) coherent  buffer TileEntries    { ChunkTileEntry tile_entries[]; };
+layout(std430, set = 2, binding = 7) writeonly buffer FoliageSamples { FoliageSample  foliage_samples[]; };
+
+layout(push_constant) uniform HorizonHarvestPush {
+    vec4  region_origin_zbase; // xy = region_origin_agent, z = mesh_z_base, w = bitcast(max_tris)
+    vec4  chunk_bounds;        // xy = chunk_min.xy, zw = chunk_max.xy
+    uvec4 params;              // x = max_jobs, y = ibo_words_cap, z = vbo_words_cap, w = 0
+} pc;
+
+shared uint s_tile_slot;
+shared float s_whole_alpha;
+shared uint s_skip_mesh;
+shared uint s_placeholder;
+
+uint encodeOct8(vec3 n)
+{
+    const float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 e = (l1 > 1e-6) ? (n.xy / l1) : vec2(0.0);
+    if (n.z < 0.0)
+    {
+        e = (1.0 - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);
+    }
+    const int ix = clamp(int(round(e.x * 127.0)), -127, 127);
+    const int iy = clamp(int(round(e.y * 127.0)), -127, 127);
+    return (uint(ix) & 0xFFu) | ((uint(iy) & 0xFFu) << 8u);
+}
+
+uint packRgbe(vec3 c)
+{
+    const float m = max(max(c.r, c.g), c.b);
+    if (m < 1e-4) return 0u;
+    const float e = ceil(log2(m));
+    const float scale = exp2(-e) * 255.0;
+    const uint r = min(uint(c.r * scale + 0.5), 255u);
+    const uint g = min(uint(c.g * scale + 0.5), 255u);
+    const uint b = min(uint(c.b * scale + 0.5), 255u);
+    const uint eu = uint(clamp(int(e) + 128, 1, 255));
+    return r | (g << 8u) | (b << 16u) | (eu << 24u);
+}
+
+uint packRgba8(vec4 c)
+{
+    const uint r = uint(clamp(round(c.r * 255.0), 0.0, 255.0));
+    const uint g = uint(clamp(round(c.g * 255.0), 0.0, 255.0));
+    const uint b = uint(clamp(round(c.b * 255.0), 0.0, 255.0));
+    const uint a = uint(clamp(round(c.a * 255.0), 0.0, 255.0));
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+void packHorizonVert(vec3 reg_pos, float z_base, float z_span, vec3 nrm, vec3 srgb_col, float ao, vec3 emis, vec2 uv, uint tile_id, out uint outW[6])
+{
+    const uint px = uint(clamp(round((reg_pos.x / 256.0) * 65535.0), 0.0, 65535.0));
+    const uint py = uint(clamp(round((reg_pos.y / 256.0) * 65535.0), 0.0, 65535.0));
+    const uint pz = uint(clamp(round(((reg_pos.z - z_base) / z_span) * 65535.0), 0.0, 65535.0));
+    const uint oct = encodeOct8(nrm);
+    const uint r = uint(clamp(round(srgb_col.r * 255.0), 0.0, 255.0));
+    const uint g = uint(clamp(round(srgb_col.g * 255.0), 0.0, 255.0));
+    const uint b = uint(clamp(round(srgb_col.b * 255.0), 0.0, 255.0));
+    const uint a8 = uint(clamp(round(ao * 255.0), 0.0, 255.0));
+    const int iu = clamp(int(round(uv.x * 512.0)), -32767, 32767);
+    const int iv = clamp(int(round(uv.y * 512.0)), -32767, 32767);
+    outW[0] = px | (py << 16u);
+    outW[1] = pz | (oct << 16u);
+    outW[2] = r | (g << 8u) | (b << 16u) | (a8 << 24u);
+    outW[3] = packRgbe(emis);
+    outW[4] = (uint(iu) & 0xFFFFu) | ((uint(iv) & 0xFFFFu) << 16u);
+    outW[5] = (tile_id & 0xFFu);
+}
+
+void main()
+{
+    const uint jIdx = gl_WorkGroupID.x;
+    const uint rawJobs = job_count[0];
+    if (jIdx == 0u && gl_LocalInvocationID.x == 0u)
+        out_count[4] = rawJobs;
+    const uint nJobs = min(rawJobs, pc.params.x);
+    if (jIdx >= nJobs) return;
+
+    const HarvestJob job = jobs[jIdx];
+    const Instance inst = instances[job.inst_id];
+    const Material mat  = materials[inst.material_id];
+
+    const vec4 tint       = mat.base_color_factor * inst.tint;
+    const bool hasBaseTex = (mat.flags & 1u) != 0u;
+    const bool isGltf     = (mat.flags & 64u) != 0u;
+    const bool hasEmisTex = isGltf && ((mat.flags & 8u) != 0u);
+    const bool isBlend    = (inst.flags & 2u) != 0u;
+    const bool isMask     = (inst.flags & 4u) != 0u;
+    const bool isFullbrt  = (inst.flags & 16u) != 0u;
+    const bool isVeg      = (inst.flags & 32768u) != 0u;
+
+    const vec2 regOrig    = pc.region_origin_zbase.xy;
+    const float zBase     = pc.region_origin_zbase.z;
+    const float zSpan     = (pc.params.w != 0u) ? float(pc.params.w) : 512.0;
+
+    if (gl_LocalInvocationID.x == 0u)
+    {
+        s_tile_slot = 255u;
+        s_whole_alpha = tint.a;
+        s_skip_mesh = 0u;
+        s_placeholder = 0u;
+
+        // Detect Mochi's 1x1 (<= 4x4) unloaded white streaming placeholder textures so
+        // streaming alpha-blend trees never bake as solid opaque white boxes.
+        if (hasBaseTex)
+        {
+            const ivec2 tsz = textureSize(uTextures[nonuniformEXT(mat.base_color_handle.x)], 0);
+            if (tsz.x <= 4 && tsz.y <= 4)
+                s_placeholder = 1u;
+        }
+
+        if ((isBlend || isMask || isVeg) && (!hasBaseTex || s_placeholder != 0u))
+        {
+            s_skip_mesh = 1u;
+            atomicAdd(out_count[1], min(job.tri_count, 128u));
+        }
+        else
+        {
+            if (hasBaseTex && (isBlend || isMask || isVeg))
+            {
+                s_whole_alpha = tint.a * textureLod(uTextures[nonuniformEXT(mat.base_color_handle.x)], vec2(0.5), 8.0).a;
+            }
+            if (isVeg)
+            {
+                s_skip_mesh = 1u;
+            }
+
+            // Compute world-space AABB once for both foliage classification and tile-slot priority.
+            const vec3 lmin = inst.aabb_min.xyz;
+            const vec3 lmax = inst.aabb_max.xyz;
+            vec3 wmin = vec3( 1e30);
+            vec3 wmax = vec3(-1e30);
+            for (int i = 0; i < 8; ++i)
+            {
+                const vec3 corner = vec3(((i & 1) != 0) ? lmax.x : lmin.x,
+                                         ((i & 2) != 0) ? lmax.y : lmin.y,
+                                         ((i & 4) != 0) ? lmax.z : lmin.z);
+                const vec3 wp = (inst.model_matrix * vec4(corner, 1.0)).xyz;
+                wmin = min(wmin, wp);
+                wmax = max(wmax, wp);
+            }
+            const vec3 ext = wmax - wmin;
+            const float minXY = min(ext.x, ext.y);
+            const float maxXY = max(ext.x, ext.y);
+            const float maxDim = max(maxXY, ext.z);
+
+            // Route foliage canopies (Linden trees, volumetric alpha trees, and thin crossed 2D
+            // leaf sheets) into FoliageSamples while keeping houses/shops that share a single
+            // RGBA texture atlas across opaque brick/wood walls and transparent window cutouts.
+            if (hasBaseTex && (isVeg || isBlend || isMask))
+            {
+                const float maxW  = isVeg ? 40.0 : 16.0;
+                const float maxH  = isVeg ? 48.0 : 22.0;
+                const bool volBounds  = (minXY >= 0.65 && ext.z >= 1.6 && maxXY <= maxW && ext.z <= maxH)
+                                     && (isVeg || (minXY >= maxXY * 0.42));
+                const bool cardBounds = (!volBounds && maxXY >= 1.2 && maxXY <= 9.5 && ext.z >= 1.8 && ext.z <= 16.0 && minXY <= 1.25);
+                if (volBounds || cardBounds)
+                {
+                    vec3 sumCol = vec3(0.0);
+                    float sumW = 0.0;
+                    float minA = 1.0;
+                    float maxA = 0.0;
+                    uint cutTaps = 0u;
+                    uint glassTaps = 0u;
+                    const uint th = mat.base_color_handle.x;
+                    for (int sy = 0; sy < 5; ++sy)
+                    {
+                        for (int sx = 0; sx < 5; ++sx)
+                        {
+                            const vec2 suv = vec2(0.04 + float(sx) * 0.23, 0.04 + float(sy) * 0.23);
+                            const vec4 ts = textureLod(uTextures[nonuniformEXT(th)], suv, 0.5);
+                            const float a = ts.a * tint.a;
+                            minA = min(minA, a);
+                            maxA = max(maxA, a);
+                            if (a < 0.22) ++cutTaps;
+                            else if (a <= 0.78) ++glassTaps;
+                            const float w = smoothstep(0.15, 0.50, a);
+                            sumCol += ts.rgb * w;
+                            sumW += w;
+                        }
+                    }
+                    const bool hasCutout = isVeg || (cutTaps >= 6u && glassTaps <= cutTaps + 2u && maxA > 0.45 && (maxA - minA) >= 0.30);
+                    if (hasCutout && sumW >= 1.2)
+                    {
+                        const vec3 tLin = sumCol / sumW;
+                        vec3 srgb;
+                        if (isGltf)
+                            srgb = pow(clamp(tint.rgb * tLin, 0.0, 1.0), vec3(1.0 / 2.2));
+                        else
+                            srgb = clamp(pow(clamp(tLin, 0.0, 1.0), vec3(1.0 / 2.2)) * tint.rgb, 0.0, 1.0);
+
+                        // Non-isVeg meshes must match botanical leaf hues (green/olive/pine, high-cutout
+                        // autumn maple, or sakura blossom) so warm brown/tan/brick/wood buildings with
+                        // transparent window cutouts are never misclassified as trees.
+                        const float maxC = max(srgb.r, max(srgb.g, srgb.b));
+                        const float minC = min(srgb.r, min(srgb.g, srgb.b));
+                        const float sat  = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
+                        const bool greenLeaf  = (srgb.g >= srgb.r * 0.90) && (srgb.g > srgb.b * 1.14) && (sat >= 0.14);
+                        const bool mapleLeaf  = (cutTaps >= 9u) && (sat >= 0.34) && (srgb.r > srgb.g * 1.05) && (srgb.g > srgb.b * 1.25) && (maxXY <= 13.0);
+                        const bool sakuraLeaf = (cutTaps >= 8u) && (srgb.r > 0.50) && (srgb.b > 0.38) && (srgb.r > srgb.g * 1.10) && (srgb.b >= srgb.g * 0.82) && (maxXY <= 14.0);
+                        const bool botanicalHue = greenLeaf || mapleLeaf || sakuraLeaf;
+                        const bool looksLikeFoliage = isVeg || ((volBounds || cardBounds) && botanicalHue);
+                        if (looksLikeFoliage)
+                        {
+                            s_skip_mesh = 1u;
+                            const vec3 cen = (wmin + wmax) * 0.5;
+                            const vec3 rcen = vec3(cen.xy - regOrig, cen.z);
+                            if (rcen.x >= 0.0 && rcen.x <= 256.0 && rcen.y >= 0.0 && rcen.y <= 256.0 &&
+                                rcen.z >= zBase && rcen.z <= zBase + zSpan)
+                            {
+                                const vec3 halfExt = cardBounds
+                                    ? vec3(maxXY * 0.5, maxXY * 0.5, ext.z * 0.5)
+                                    : (ext * 0.5);
+                                uint kind = 0u; // broadleaf crown
+                                if (ext.z > 1.45 * maxXY)      kind = 1u; // conifer / pine
+                                else if (ext.z < 0.65 * maxXY) kind = 2u; // bush / hedge
+                                const uint fdst = atomicAdd(out_count[3], 1u);
+                                if (fdst < 512u)
+                                {
+                                    FoliageSample fs;
+                                    fs.center_kind    = vec4(rcen, uintBitsToFloat(kind));
+                                    fs.half_ext_color = vec4(halfExt, uintBitsToFloat(packRgba8(vec4(srgb, 1.0))));
+                                    foliage_samples[fdst] = fs;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Register this job's material into the 64-entry chunk tile palette for BC1 atlas baking.
+            // Gate at maxDim >= 2.0 m so modular wall panels, buildings, roads, and billboards claim tiles.
+            if (s_skip_mesh == 0u && hasBaseTex && s_placeholder == 0u && maxDim >= 2.0)
+            {
+                const uint th = mat.base_color_handle.x;
+                const uint tintPacked = packRgba8(vec4(clamp(tint.rgb, 0.0, 1.0), 1.0));
+                uint key = (th * 0x9E3779B9u) ^ (tintPacked * 0x85EBCA6Bu) ^ (isGltf ? 0x27D4EB2Du : 0u);
+                key ^= key >> 16u;
+                if (key == 0u) key = 1u;
+
+                const uint start = key & 63u;
+                for (uint probe = 0u; probe < 16u; ++probe)
+                {
+                    const uint slot = (start + probe) & 63u;
+                    const uint prev = atomicCompSwap(tile_entries[slot].key, 0u, key);
+                    if (prev == 0u)
+                    {
+                        tile_entries[slot].tex_handle = th;
+                        tile_entries[slot].tint_rgba8 = tintPacked;
+                        tile_entries[slot].is_gltf    = (isGltf ? 1u : 0u) | ((isBlend || isMask) ? 2u : 0u);
+                        atomicAdd(out_count[2], 1u);
+                        s_tile_slot = slot;
+                        break;
+                    }
+                    else if (prev == key)
+                    {
+                        s_tile_slot = slot;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    if (s_skip_mesh != 0u) return;
+
+    const uint baseV = uint(max(job.base_vertex, int(QV_HEADER_VERTS)));
+    if ((baseV * QV_WORDS) >= pc.params.z) return;
+    const QvHeader qh = QV_LOAD_HEADER(qv_words, baseV);
+
+    const mat3 m3 = mat3(inst.model_matrix);
+    const bool flipWinding = (determinant(m3) < 0.0);
+    const mat3 nrmMat = inverse(transpose(m3));
+    const uint maxTris = floatBitsToUint(pc.region_origin_zbase.w);
+    const uint tileSlot = s_tile_slot;
+    const float wholeA = s_whole_alpha;
+    // Instance-uniform integer UV shift so adjacent triangles of the same quad/road never
+    // disagree across integer boundaries and weld identically before simplification.
+    const vec2 uvBase = floor((inst.uv_matrix * vec4(0.5, 0.5, 0.0, 1.0)).xy);
+
+    for (uint t = gl_LocalInvocationID.x; t < job.tri_count; t += 64u)
+    {
+        const uint ib0 = job.first_index + t * 3u;
+        if (((ib0 + 2u) >> 1u) >= pc.params.y) continue;
+
+        const uint li0 = QV_INDEX16(ibo_words, ib0 + 0u);
+        uint li1 = QV_INDEX16(ibo_words, ib0 + 1u);
+        uint li2 = QV_INDEX16(ibo_words, ib0 + 2u);
+        if (li0 == li1 || li1 == li2 || li2 == li0) continue;
+        if (flipWinding)
+        {
+            const uint tmp = li1;
+            li1 = li2;
+            li2 = tmp;
+        }
+
+        const uint vi[3] = uint[3](baseV + li0, baseV + li1, baseV + li2);
+        if ((vi[0] + 1u) * QV_WORDS > pc.params.z ||
+            (vi[1] + 1u) * QV_WORDS > pc.params.z ||
+            (vi[2] + 1u) * QV_WORDS > pc.params.z)
+            continue;
+
+        vec3 wp[3];
+        vec3 wn[3];
+        vec2 uv[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            const uint wo = vi[k] * QV_WORDS;
+            const uint w0 = qv_words[wo + 0u];
+            const uint w1 = qv_words[wo + 1u];
+            const uint w2 = qv_words[wo + 2u];
+            const uint w3 = qv_words[wo + 3u];
+            const vec3 lp = qvPos(qh, w0, w1);
+            const vec2 lu = qvUV(qh, w2);
+            const vec3 ln = qvNormal(w3);
+            wp[k] = (inst.model_matrix * vec4(lp, 1.0)).xyz;
+            const vec3 tn = nrmMat * ln;
+            wn[k] = (dot(tn, tn) > 1e-8) ? normalize(tn) : vec3(0.0, 0.0, 1.0);
+            uv[k] = (inst.uv_matrix * vec4(lu, 0.0, 1.0)).xy;
+        }
+
+        // Skip only truly degenerate zero-area triangles; sculpted Linden roads (32x32 = 2048 tris
+        // over 10x8 m = 0.039 m^2/tri) and subdivided flat slabs rely on meshopt to decimate them.
+        const vec3 faceCross = cross(wp[1] - wp[0], wp[2] - wp[0]);
+        const float area2 = length(faceCross);
+        if (area2 < 1e-4) continue;
+        const vec3 faceN = faceCross / area2;
+
+        vec3 rp[3];
+        bool inZ = false;
+        for (int k = 0; k < 3; ++k)
+        {
+            rp[k] = vec3(wp[k].xy - regOrig, wp[k].z);
+            if (rp[k].z >= zBase && rp[k].z <= zBase + zSpan) inZ = true;
+        }
+        if (!inZ) continue;
+        const vec2 rcen = (rp[0].xy + rp[1].xy + rp[2].xy) * (1.0 / 3.0);
+        if (rcen.x < -8.0 || rcen.x > 264.0 || rcen.y < -8.0 || rcen.y > 264.0)
+            continue;
+
+        const vec2 uvC = (uv[0] + uv[1] + uv[2]) * (1.0 / 3.0);
+        vec4 texC = vec4(1.0);
+        vec4 texV[3] = vec4[3](vec4(1.0), vec4(1.0), vec4(1.0));
+        float coreA = tint.a;
+        if (hasBaseTex)
+        {
+            const uint th = mat.base_color_handle.x;
+            texC    = textureLod(uTextures[nonuniformEXT(th)], uvC,   2.5);
+            texV[0] = textureLod(uTextures[nonuniformEXT(th)], uv[0], 3.0);
+            texV[1] = textureLod(uTextures[nonuniformEXT(th)], uv[1], 3.0);
+            texV[2] = textureLod(uTextures[nonuniformEXT(th)], uv[2], 3.0);
+            if (isBlend || isMask)
+            {
+                // Sample 50% interior points so alpha-feathered road shoulders (alpha = 0 only
+                // along outer UV edges u=0/1) survive intact while translucent window glass and
+                // transparent cutout margins are rejected.
+                const float a0 = textureLod(uTextures[nonuniformEXT(th)], mix(uvC, uv[0], 0.5), 2.5).a;
+                const float a1 = textureLod(uTextures[nonuniformEXT(th)], mix(uvC, uv[1], 0.5), 2.5).a;
+                const float a2 = textureLod(uTextures[nonuniformEXT(th)], mix(uvC, uv[2], 0.5), 2.5).a;
+                coreA = tint.a * (0.40 * texC.a + 0.20 * (a0 + a1 + a2));
+            }
+        }
+
+        const float centA = tint.a * texC.a;
+        if (coreA < 0.15) continue;
+        if (isBlend || isMask)
+        {
+            // Foliage canopies already set s_skip_mesh = 1u above; for architectural meshes,
+            // tinted glass facades, curved alpha-edged roads, signs, and court decals, keep
+            // triangles with substantive interior opacity and drop clear cutout margins.
+            const float needA = isMask ? clamp(mat.alpha_cutoff, 0.30, 0.68) : 0.36;
+            if (coreA < needA || centA < 0.30) continue;
+        }
+
+        const bool likelyUnloadedWhite = (s_placeholder != 0u) || (!hasBaseTex && all(greaterThan(tint.rgb, vec3(0.92))));
+
+        vec3 emisC = vec3(0.0);
+        if (isGltf)
+        {
+            emisC = mat.emissive_factor.rgb;
+            if (hasEmisTex)
+                emisC *= textureLod(uTextures[nonuniformEXT(mat.emissive_handle.x)], uvC, 2.0).rgb;
+        }
+
+        BakedTri bt;
+        for (int k = 0; k < 3; ++k)
+        {
+            // On alpha-bordered roads/signs where a corner UV sits on an unbled transparent border
+            // (e.g. RGBA = 1,1,1,0), fall back to the opaque centroid sample instead of white border RGB.
+            const vec3 tLin = ((isBlend || isMask) && texV[k].a < 0.25) ? texC.rgb : texV[k].rgb;
+            vec3 srgb;
+            if (isGltf)
+                srgb = pow(clamp(tint.rgb * tLin, 0.0, 1.0), vec3(1.0 / 2.2));
+            else
+                srgb = clamp(pow(clamp(tLin, 0.0, 1.0), vec3(1.0 / 2.2)) * tint.rgb, 0.0, 1.0);
+
+            vec3 emis = emisC;
+            if (isFullbrt)
+                emis = max(emis, min(pow(srgb, vec3(2.2)) * 0.40, vec3(0.50)));
+
+            const vec3 n = (dot(wn[k], wn[k]) > 0.5) ? wn[k] : faceN;
+            const float ao = clamp(0.82 + 0.18 * n.z, 0.65, 1.0);
+            uint vw[6];
+            packHorizonVert(rp[k], zBase, zSpan, n, srgb, ao, emis, uv[k] - uvBase, tileSlot, vw);
+            bt.w[k * 6 + 0] = vw[0];
+            bt.w[k * 6 + 1] = vw[1];
+            bt.w[k * 6 + 2] = vw[2];
+            bt.w[k * 6 + 3] = vw[3];
+            bt.w[k * 6 + 4] = vw[4];
+            bt.w[k * 6 + 5] = vw[5];
+        }
+
+        const uint dst = atomicAdd(out_count[0], 1u);
+        if (likelyUnloadedWhite)
+            atomicAdd(out_count[1], 1u);
+        if (dst < maxTris)
+        {
+            out_tris[dst] = bt;
+        }
+    }
+}

@@ -1,0 +1,109 @@
+#include "ssnewuimenunav.h"
+#include <cassert>
+#include <iostream>
+#include <string>
+#include <vector>
+// The Menu's actual key and text methods (ssnewuimenus.cpp, pasted in at ACTUAL_METHODS) over a stub
+// of its state: what each key does is ssmenu::key's (test_newui_menu_nav.cpp); here, that the
+// methods route every key and letter to it and to the right action.
+using KEY=int;using MASK=int;using llwchar=char32_t;using F64=double;using LLWString=std::u32string;
+constexpr KEY KEY_F10=100,KEY_ESCAPE=101,KEY_LEFT=102,KEY_RIGHT=103,KEY_TAB=104,KEY_RETURN=105,KEY_UP=106,KEY_DOWN=107,KEY_PAGE_UP=108,KEY_PAGE_DOWN=109,KEY_A=110;
+constexpr MASK MASK_NONE=0,MASK_SHIFT=1,MASK_ALT=2,MASK_CONTROL=4;
+constexpr size_t kMaxRows=18;
+struct Model {void DirtyVariable(const char*){}};
+struct Row {std::string label,hint;bool off=false,sep=false,branch=false;};
+struct LeftItem {ssmenu::LeftRow row;std::string label,id;};
+struct Item {ssmenu::ItemRow row;};
+struct Main {std::vector<LeftItem> left;std::vector<Item> items;ssmenu::Nav nav;ssmenu::Layout layout;bool keyboard=false;std::string typed;F64 typedAt=0;int paneLeft=-1,depth=0;};
+struct Level {int page=1;};
+struct State {
+ bool browsing=true,changed=false;unsigned actionsSerial=0;int selected=0;size_t offset=0;std::vector<Level> stack={Level()};
+ std::vector<Row> rows,all;Model model;Main main;
+};
+State* gState=nullptr;int toggled=0,scrolled=0,shownAt=-1,pickedItem=-1,pickedLeft=-1,backs=0,published=0;std::string pinned;
+struct SLKeyCommands {static SLKeyCommands& instance(){static SLKeyCommands k;return k;}bool matches(const char*,KEY key,MASK mask){return key==KEY_F10 && mask==MASK_NONE;}};
+struct SSNewUI {static bool dead;static bool abandoned(){return dead;}static SSNewUI& instance(){static SSNewUI ui;return ui;}void toggleMenu(){++toggled;}};bool SSNewUI::dead=false;
+enum EStartupState {STATE_LOGIN_WAIT=1,STATE_STARTED=2};
+struct LLStartUp {static EStartupState state;static EStartupState getStartupState(){return state;}};EStartupState LLStartUp::state=STATE_STARTED;
+struct SSNewUIMenus {static SSNewUIMenus& instance(){static SSNewUIMenus ui;return ui;}void close(){gState->stack.clear();}bool handleKey(KEY,MASK);bool handleText(llwchar);};
+struct LLTimer {static double now;static double getTotalSeconds(){return now;}};double LLTimer::now=2;
+std::string wstring_to_utf8str(const LLWString& text){std::string result;for(auto c:text)result+=char(c);return result;}
+ssmenu::Shape shape(const Main& m)
+{
+ ssmenu::Shape sh;
+ for(const auto& e:m.left){sh.left.push_back(ssmenu::selectable(e.row.kind));sh.leftOpens.push_back(ssmenu::opens(e.row.kind));}
+ for(const auto& i:m.items)sh.items.push_back(!i.row.off);
+ sh.col=m.layout.col;sh.depth=m.depth;return sh;
+}
+void publishMain(State*){++published;}
+void showLeft(State* s,int i){s->main.nav.left=i;s->main.paneLeft=i;shownAt=i;}
+void pickItem(State*,int i){pickedItem=i;}
+void pickLeftRow(State*,int i){pickedLeft=i;}
+void backMain(State* s){++backs;s->main.depth=0;}
+void scrollMain(State*,float d){scrolled+=d>0?1:-1;}
+void pinSelected(State* s){if(s->main.nav.inRight)pinned=s->main.items[size_t(s->main.nav.item)].row.id;}
+void build(State*){}void place(State*){}void pick(int){}bool actionKey(State*,KEY){return false;}
+// ACTUAL_METHODS
+int main(){
+ State state;gState=&state;auto& ui=SSNewUIMenus::instance();Main& m=state.main;
+ // Board 3's left column, World's 30 items in two columns of 15.
+ for(const auto& r:ssmenu::leftColumn({true,true,true,true,true,true,true},true))
+  m.left.push_back({r,r.kind==ssmenu::Left::Menu?"Menu "+std::to_string(r.menu):"Row",""});
+ m.left[5].label="World";m.left[0].label="Settings";
+ for(int i=0;i<30;++i){Item it;it.row.label="Item "+std::to_string(i);it.row.id="menu:/World/"+std::to_string(i);m.items.push_back(it);}
+ m.items[3].row.label="Mini-map";m.items[20].row.label="Weather...";m.items[1].row.off=true;
+ m.layout=ssmenu::layout(std::vector<bool>(30,false),15);
+ m.nav.left=5;m.paneLeft=5;
+ // F10 toggles through the rebindable command; Alt+F10 is the classic Save Replay's, not the Menu's.
+ assert(ui.handleKey(KEY_F10,MASK_NONE)&&toggled==1);
+ assert(ui.handleKey(KEY_F10,MASK_ALT)&&toggled==1&&m.keyboard);
+ // Down on the left: the next menu shows at once.
+ ui.handleKey(KEY_DOWN,MASK_NONE);assert(shownAt==6&&m.nav.left==6&&!m.nav.inRight);
+ // Right goes into the items, over a greyed one.
+ ui.handleKey(KEY_RIGHT,MASK_NONE);assert(m.nav.inRight&&m.nav.item==0);
+ ui.handleKey(KEY_DOWN,MASK_NONE);assert(m.nav.item==2);
+ // Right again: the second column, at the same height.
+ ui.handleKey(KEY_RIGHT,MASK_NONE);assert(m.nav.item==17);
+ // Shift+Enter pins, Enter runs.
+ ui.handleKey(KEY_RETURN,MASK_SHIFT);assert(pinned=="menu:/World/17"&&pickedItem==-1);
+ ui.handleKey(KEY_RETURN,MASK_NONE);assert(pickedItem==17);
+ // Page Down / Up scroll the columns; Tab goes back to the left column.
+ ui.handleKey(KEY_PAGE_DOWN,MASK_NONE);ui.handleKey(KEY_PAGE_UP,MASK_NONE);ui.handleKey(KEY_PAGE_DOWN,MASK_NONE);assert(scrolled==1);
+ ui.handleKey(KEY_LEFT,MASK_NONE);assert(m.nav.item==2);
+ ui.handleKey(KEY_TAB,MASK_NONE);assert(!m.nav.inRight);
+ // Typing: in the left column a row that opens shows; Enter on a row that runs runs it.
+ assert(ui.handleText(U'W'));assert(shownAt==5&&m.nav.left==5);
+ LLTimer::now=10;ui.handleText(U's');assert(m.nav.left==0);
+ ui.handleKey(KEY_RETURN,MASK_NONE);assert(pickedLeft==0);
+ // In the items: the first that starts with what was typed (one second between letters at most).
+ m.nav.inRight=true;m.nav.item=0;LLTimer::now=20;
+ ui.handleText(U'm');ui.handleText(U'i');assert(m.nav.item==3);
+ LLTimer::now=30;ui.handleText(U'W');assert(m.nav.item==20);
+ // Other keys never reach chat or the avatar while the Menu is open.
+ assert(ui.handleKey(KEY_A,MASK_NONE));
+ // Esc: back out of a submenu, then closes.
+ m.depth=1;ui.handleKey(KEY_ESCAPE,MASK_NONE);assert(backs==1&&!state.stack.empty());
+ ui.handleKey(KEY_ESCAPE,MASK_NONE);assert(state.stack.empty());
+ assert(!ui.handleKey(KEY_DOWN,MASK_NONE)); // closed: the key is the world's again
+ // An item's right-click menu (showActions): its own keys stay, any other closes it and goes on
+ // (Ctrl+C on the selection, the key that opens People) -- the browsed Menu above keeps every key.
+ state.browsing=false;state.actionsSerial=1;state.stack={Level()};
+ assert(ui.handleKey(KEY_DOWN,MASK_NONE)&&ui.handleKey(KEY_PAGE_DOWN,MASK_NONE)&&!state.stack.empty());
+ assert(!ui.handleKey(KEY_A,MASK_NONE)&&state.stack.empty());
+ state.stack={Level()};assert(!ui.handleKey(KEY_A,MASK_CONTROL)&&state.stack.empty());
+ state.stack={Level()};assert(!ui.handleKey(KEY_DOWN,MASK_ALT)&&state.stack.empty());
+ state.stack={Level()};ui.handleKey(KEY_ESCAPE,MASK_NONE);assert(state.stack.empty());
+ state.browsing=true;state.actionsSerial=0;
+ // After the RmlUi host was abandoned (final A-I3): F10, the menu keys and letters are the classic ones
+ // (no RmlUi call), even with the Menu's state still there.
+ SSNewUI::dead=true;state.stack={Level()};const int before=toggled;
+ assert(!ui.handleKey(KEY_F10,MASK_NONE)&&toggled==before);
+ assert(!ui.handleKey(KEY_DOWN,MASK_NONE)&&!ui.handleText(U'W'));
+ SSNewUI::dead=false;
+ // #703 Before login nothing of the new interface shows: F10 is the classic key there (the Menu does not open).
+ LLStartUp::state=STATE_LOGIN_WAIT;state.stack.clear();const int atLogin=toggled; // (the Menu cannot be open then)
+ assert(!ui.handleKey(KEY_F10,MASK_NONE)&&toggled==atLogin);
+ LLStartUp::state=STATE_STARTED;
+ assert(ui.handleKey(KEY_F10,MASK_NONE)&&toggled==atLogin+1);
+ std::cout<<"PASS: actual Menu key/text methods: F10/Alt-F10, left shows, columns, pin vs run, Page keys, Tab, typeahead both columns, Esc back/close, an item's menu lets other keys go on, nothing after abandon, F10 classic before login\n";
+}

@@ -1,0 +1,86 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+// vkclean - GPU 32x32 sRGB tile baker for distant horizon compressed material atlases.
+// Dispatched (64, 1, 1) with local_size (8, 8, 1); each workgroup bakes one claimed ChunkTileEntry.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct ChunkTileEntry {
+    uint key;
+    uint tex_handle;
+    uint tint_rgba8;
+    uint is_gltf;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D uTextures[];
+
+layout(std430, set = 2, binding = 5) readonly  buffer TileEntries { ChunkTileEntry tile_entries[]; };
+layout(std430, set = 2, binding = 6) writeonly buffer TilePixels  { uint           tile_pixels[]; };
+
+vec3 unpackRgb8(uint p)
+{
+    return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * (1.0 / 255.0);
+}
+
+uint packRgba8(vec3 srgb)
+{
+    const uint r = uint(clamp(round(srgb.r * 255.0), 0.0, 255.0));
+    const uint g = uint(clamp(round(srgb.g * 255.0), 0.0, 255.0));
+    const uint b = uint(clamp(round(srgb.b * 255.0), 0.0, 255.0));
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+void main()
+{
+    const uint slot = gl_WorkGroupID.x;
+    if (slot >= 64u) return;
+
+    const ChunkTileEntry e = tile_entries[slot];
+    if (e.key == 0u) return;
+
+    const uint th = e.tex_handle;
+    const vec3 tint = unpackRgb8(e.tint_rgba8);
+    const bool isGltf   = (e.is_gltf & 1u) != 0u;
+    const bool hasAlpha = (e.is_gltf & 2u) != 0u;
+    const uint basePix = slot * 1024u; // 32 * 32
+
+    for (uint py = gl_LocalInvocationID.y; py < 32u; py += 8u)
+    {
+        for (uint px = gl_LocalInvocationID.x; px < 32u; px += 8u)
+        {
+            // 2x2 box supersample at mip ~2.5; alpha-weight taps on alpha-channel materials so
+            // unbled white (1,1,1,0) borders on alpha-edged roads/signs do not bleed white stripes.
+            const vec2 uv0 = (vec2(float(px), float(py)) + vec2(0.25, 0.25)) * (1.0 / 32.0);
+            const vec2 uv1 = (vec2(float(px), float(py)) + vec2(0.75, 0.25)) * (1.0 / 32.0);
+            const vec2 uv2 = (vec2(float(px), float(py)) + vec2(0.25, 0.75)) * (1.0 / 32.0);
+            const vec2 uv3 = (vec2(float(px), float(py)) + vec2(0.75, 0.75)) * (1.0 / 32.0);
+            const vec4 s0 = textureLod(uTextures[nonuniformEXT(th)], uv0, 2.5);
+            const vec4 s1 = textureLod(uTextures[nonuniformEXT(th)], uv1, 2.5);
+            const vec4 s2 = textureLod(uTextures[nonuniformEXT(th)], uv2, 2.5);
+            const vec4 s3 = textureLod(uTextures[nonuniformEXT(th)], uv3, 2.5);
+            vec3 tLin;
+            if (hasAlpha)
+            {
+                const float w0 = smoothstep(0.05, 0.35, s0.a);
+                const float w1 = smoothstep(0.05, 0.35, s1.a);
+                const float w2 = smoothstep(0.05, 0.35, s2.a);
+                const float w3 = smoothstep(0.05, 0.35, s3.a);
+                const float wSum = w0 + w1 + w2 + w3;
+                if (wSum > 0.05)
+                    tLin = (s0.rgb * w0 + s1.rgb * w1 + s2.rgb * w2 + s3.rgb * w3) / wSum;
+                else
+                    tLin = textureLod(uTextures[nonuniformEXT(th)], vec2(0.5, (float(py) + 0.5) * (1.0 / 32.0)), 3.0).rgb;
+            }
+            else
+            {
+                tLin = (s0.rgb + s1.rgb + s2.rgb + s3.rgb) * 0.25;
+            }
+            vec3 srgb;
+            if (isGltf)
+                srgb = pow(clamp(tint * tLin, 0.0, 1.0), vec3(1.0 / 2.2));
+            else
+                srgb = clamp(pow(clamp(tLin, 0.0, 1.0), vec3(1.0 / 2.2)) * tint, 0.0, 1.0);
+            tile_pixels[basePix + py * 32u + px] = packRgba8(srgb);
+        }
+    }
+}

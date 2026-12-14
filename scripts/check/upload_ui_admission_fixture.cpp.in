@@ -1,0 +1,334 @@
+// Compile selected production bodies unchanged. All transport/model/render/UI
+// effects below are inert, including the fake cache; no production write runs.
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <vector>
+using U8 = std::uint8_t;
+using U32 = std::uint32_t;
+using S32 = std::int32_t;
+constexpr S32 S32_MAX = std::numeric_limits<S32>::max();
+constexpr S32 INVALID_INDEX = -1;
+struct LLSD {};
+struct LLUUID
+{
+    unsigned value = 0;
+    static const LLUUID null;
+    static LLUUID generateNewID() { static unsigned id = 0; return {++id}; }
+    std::string asString() const { return std::to_string(value); }
+};
+const LLUUID LLUUID::null{};
+@ADMISSION@
+struct Log { template<class T> Log& operator<<(const T&) { return *this; } };
+#define LL_WARNS(...) Log{}
+#define LL_ENDL 0
+static std::string llformat(const char*, S32 idx) { return "image_" + std::to_string(idx); }
+template<class T> class LLPointer
+{
+    std::shared_ptr<T> value;
+public:
+    LLPointer() = default;
+    LLPointer(T* p) : value(p) {}
+    LLPointer& operator=(T* p) { value.reset(p); return *this; }
+    bool notNull() const { return bool(value); }
+    bool isNull() const { return !value; }
+    T* operator->() const { return value.get(); }
+};
+struct LLImageRaw
+{
+    U8 data[4]{};
+    LLImageRaw() = default;
+    LLImageRaw(const U8*, int, int, int) {}
+    U8* getData() { return data; }
+    int getWidth() const { return 1; }
+    int getHeight() const { return 1; }
+    int getComponents() const { return 4; }
+};
+struct LLImageJ2C
+{
+    U8 data[4]{};
+    const U8* getData() const { return data; }
+    int getDataSize() const { return 4; }
+};
+struct Texture
+{
+    LLPointer<LLImageRaw> getRawImage() { return new LLImageRaw; }
+    LLPointer<LLImageRaw> getSavedRawImage() { return new LLImageRaw; }
+};
+namespace LL { namespace GLTF {
+struct Asset;
+struct Image
+{
+    LLPointer<Texture> mTexture;
+    S32 mBufferView = INVALID_INDEX;
+    std::string mMimeType, mName, mUri;
+    unsigned clears = 0;
+    void clearData(Asset&) { ++clears; }
+};
+struct Buffer { std::vector<U8> mData; std::string mUri; };
+struct BufferView { S32 mBuffer = 0; size_t mByteOffset = 0, mByteLength = 0; };
+struct Asset
+{
+    std::vector<Image> mImages;
+    std::vector<Buffer> mBuffers;
+    std::vector<BufferView> mBufferViews;
+};
+} }
+struct LLViewerTextureManager
+{
+    static LLPointer<LLImageRaw> getRawImageFromMemory(const U8*, size_t, const std::string&)
+    { return new LLImageRaw; }
+};
+static unsigned encodes = 0;
+struct LLViewerTextureList
+{
+    static LLPointer<LLImageJ2C> convertToUploadFile(LLPointer<LLImageRaw>)
+    { ++encodes; return new LLImageJ2C; }
+};
+struct LLAgentBenefitsMgr
+{
+    static LLAgentBenefitsMgr current() { return {}; }
+    S32 getTextureUploadCost(LLPointer<LLImageJ2C>) const { return 1; }
+};
+struct LLFloaterPerms
+{
+    static U32 getNextOwnerPerms(const char*) { return 0; }
+    static U32 getGroupPerms(const char*) { return 0; }
+    static U32 getEveryonePerms(const char*) { return 0; }
+};
+struct LLFolderType { enum { FT_TEXTURE, FT_NONE }; };
+struct LLInventoryType { enum { IT_TEXTURE, IT_GLTF_BIN }; };
+struct LLAssetType { enum { AT_TEXTURE, AT_GLTF_BIN }; };
+struct LLFileSystem
+{
+    enum { WRITE };
+    static inline bool fail = false;
+    static inline unsigned writes = 0;
+    LLFileSystem(LLUUID, int, int) {}
+    void write(const U8*, S32) { if (fail) throw std::bad_alloc(); ++writes; }
+};
+struct LLResourceUploadInfo
+{
+    using ptr_t = std::shared_ptr<LLResourceUploadInfo>;
+    using finish_t = std::function<void(LLUUID, LLSD)>;
+    using failure_t = std::function<bool(LLUUID, LLSD, std::string)>;
+    size_t charge = 1024;
+    unsigned id = 0;
+    finish_t finish;
+    failure_t failure;
+    static inline unsigned created = 0;
+    mutable size_t queriedLimit = 0;
+    bool retainedBytes(size_t limit, size_t& out) const
+    { queriedLimit = limit; if (charge > limit) return false; out = charge; return true; }
+    virtual ~LLResourceUploadInfo() = default;
+};
+struct LLNewBufferedResourceUploadInfo : LLResourceUploadInfo
+{
+    using uploadFinish_f = finish_t;
+    using uploadFailure_f = failure_t;
+    LLNewBufferedResourceUploadInfo(const std::string&, LLUUID, const std::string&, const std::string&,
+        S32, int, int, int, U32, U32, U32, S32, LLUUID, bool, finish_t ok, failure_t failed)
+    { id = ++created; finish = std::move(ok); failure = std::move(failed); }
+};
+struct LLViewerAssetUpload
+{
+    static inline LLAdmission::Code last = LLAdmission::Code::Accepted;
+    static inline unsigned checked = 0;
+    static bool CheckAdmission(const LLAdmission& a) { last = a.code(); ++checked; return a.accepted(); }
+};
+namespace LL {
+class GLTFSceneManager
+{
+public: // reduced host exposes the real private state to assertions
+    std::shared_ptr<GLTF::Asset> mUploadingAsset;
+    void* mUploadingObject = nullptr; // selected body only assigns nullptr
+    bool mGLTFUploadPending = false;
+    U32 mPendingImageUploads = 0, mPendingBinaryUploads = 0, mPendingGLTFUploads = 0;
+    size_t mUploadImageCursor = 0, mUploadBufferCursor = 0;
+    std::shared_ptr<LLResourceUploadInfo> mDeferredUploadInfo;
+    std::chrono::steady_clock::time_point mUploadRetryAt{};
+    void abortPendingUpload() noexcept;
+    bool submitUploadPart(U32& pending);
+    void pumpUploadParts();
+};
+}
+using namespace LL;
+using namespace LL::GLTF;
+enum class Callback { None, Finish, Failure, Abort, Replace };
+struct Outcome { LLAdmission::Code code; Callback callback = Callback::None; };
+static GLTFSceneManager* active = nullptr;
+static std::deque<Outcome> outcomes;
+static std::vector<LLResourceUploadInfo::ptr_t> accepted;
+static std::vector<unsigned> attempted;
+static std::shared_ptr<Asset> replacement;
+static LLAdmission upload_new_resource(const LLResourceUploadInfo::ptr_t& argument)
+{
+    // Real boundary prerequisite: retain a strong info while a synchronous
+    // callback can reset the manager's member to which argument is bound.
+    const auto info = argument;
+    assert(info && active);
+    const Outcome outcome = outcomes.empty() ? Outcome{LLAdmission::Code::Accepted} : outcomes.front();
+    if (!outcomes.empty()) outcomes.pop_front();
+    attempted.push_back(info->id);
+    // A refusal with a callback is NOT a legal LLAdmission contract.
+    assert(outcome.code == LLAdmission::Code::Accepted || outcome.callback == Callback::None);
+    if (outcome.code != LLAdmission::Code::Accepted) return LLAdmission::refused(outcome.code);
+    accepted.push_back(info);
+    if (outcome.callback == Callback::Finish && info->finish) info->finish({100 + info->id}, {});
+    if (outcome.callback == Callback::Failure && info->failure) info->failure({}, {}, "inert failure");
+    if (outcome.callback == Callback::Abort) active->abortPendingUpload();
+    if (outcome.callback == Callback::Replace) active->mUploadingAsset = replacement;
+    return LLAdmission::admitted();
+}
+@ABORT@
+@SUBMIT@
+@PUMP@
+static void reset(GLTFSceneManager& manager, unsigned images = 0, unsigned buffers = 0)
+{
+    manager = {};
+    manager.mUploadingAsset = std::make_shared<Asset>();
+    manager.mUploadingAsset->mImages.resize(images);
+    manager.mUploadingAsset->mBuffers.resize(buffers);
+    for (auto& image : manager.mUploadingAsset->mImages) image.mTexture = new Texture;
+    for (auto& buffer : manager.mUploadingAsset->mBuffers) buffer.mData = {1,2,3};
+    active = &manager;
+    outcomes.clear(); accepted.clear(); attempted.clear(); replacement.reset();
+    LLResourceUploadInfo::created = encodes = 0;
+    LLViewerAssetUpload::checked = LLFileSystem::writes = 0;
+    LLFileSystem::fail = false;
+}
+static LLResourceUploadInfo::ptr_t prepared()
+{
+    auto info = std::make_shared<LLResourceUploadInfo>();
+    info->id = ++LLResourceUploadInfo::created;
+    return info;
+}
+int main()
+{
+    GLTFSceneManager manager;
+    for (auto refused : {LLAdmission::Code::Busy, LLAdmission::Code::AllocationDeferred})
+    {
+        reset(manager);
+        const auto source = manager.mUploadingAsset;
+        const auto info = manager.mDeferredUploadInfo = prepared();
+        manager.mPendingImageUploads = 7;
+        manager.mUploadImageCursor = 3;
+        outcomes.push_back({refused});
+        const auto before = std::chrono::steady_clock::now();
+        assert(!manager.submitUploadPart(manager.mPendingImageUploads));
+        const auto after = std::chrono::steady_clock::now();
+        assert(manager.mPendingImageUploads == 7 && manager.mUploadImageCursor == 3);
+        assert(manager.mUploadingAsset == source && manager.mDeferredUploadInfo == info);
+        assert(manager.mUploadRetryAt >= before + std::chrono::milliseconds(250));
+        assert(manager.mUploadRetryAt <= after + std::chrono::milliseconds(250));
+    }
+    for (auto refused : {LLAdmission::Code::Closed, LLAdmission::Code::TooLarge,
+                         LLAdmission::Code::Unavailable, LLAdmission::Code::Unsupported})
+    {
+        reset(manager); manager.mDeferredUploadInfo = prepared();
+        manager.mPendingBinaryUploads = 2;
+        outcomes.push_back({refused});
+        assert(!manager.submitUploadPart(manager.mPendingBinaryUploads));
+        assert(!manager.mUploadingAsset && !manager.mDeferredUploadInfo && manager.mPendingBinaryUploads == 0);
+        assert(LLViewerAssetUpload::last == refused);
+    }
+    reset(manager);
+    manager.mDeferredUploadInfo = prepared();
+    const auto info = manager.mDeferredUploadInfo;
+    info->charge = 32 * 1024 * 1024;
+    assert(manager.submitUploadPart(manager.mPendingGLTFUploads));
+    assert(info->queriedLimit == info->charge && manager.mPendingGLTFUploads == 1);
+    reset(manager);
+    manager.mDeferredUploadInfo = prepared();
+    manager.mDeferredUploadInfo->charge = 32 * 1024 * 1024 + 1;
+    assert(!manager.submitUploadPart(manager.mPendingGLTFUploads));
+    assert(attempted.empty() && !manager.mUploadingAsset && LLViewerAssetUpload::last == LLAdmission::Code::TooLarge);
+    reset(manager);
+    assert(!manager.submitUploadPart(manager.mPendingImageUploads)); // null prepared info
+    assert(attempted.empty() && !manager.mUploadingAsset);
+
+    // Accepted may synchronously abort/reset ALL counters. Never roll it back
+    // afterwards, dereference a stale image, or advance its old source cursor.
+    for (Callback callback : {Callback::Failure, Callback::Abort, Callback::Replace})
+    {
+        reset(manager, 1);
+        const auto source = manager.mUploadingAsset;
+        replacement = std::make_shared<Asset>();
+        outcomes.push_back({LLAdmission::Code::Accepted, callback});
+        manager.pumpUploadParts();
+        assert(accepted.size() == 1 && manager.mUploadImageCursor == 0);
+        assert(source->mImages[0].clears == 0 && !manager.mDeferredUploadInfo);
+        assert(manager.mPendingImageUploads != std::numeric_limits<U32>::max());
+        if (callback != Callback::Replace) assert(manager.mPendingImageUploads == 0 && !manager.mUploadingAsset);
+    }
+    reset(manager, 1);
+    outcomes.push_back({LLAdmission::Code::Accepted, Callback::Finish});
+    manager.pumpUploadParts();
+    assert(manager.mPendingImageUploads == 0 && manager.mUploadImageCursor == 1);
+    assert(manager.mUploadingAsset->mImages[0].clears == 1);
+
+    // The ACTUAL full pump owns cursor progression, preparation and callbacks.
+    // Accepted prefix gets no second factory/encoding or transport admission.
+    reset(manager, 7, 3);
+    const auto source = manager.mUploadingAsset;
+    outcomes = {{LLAdmission::Code::Accepted}, {LLAdmission::Code::Accepted}, {LLAdmission::Code::Busy}};
+    manager.pumpUploadParts();
+    const auto retained = manager.mDeferredUploadInfo;
+    assert(manager.mUploadImageCursor == 2 && encodes == 3 && accepted.size() == 2);
+    manager.mUploadRetryAt = std::chrono::steady_clock::now() + std::chrono::hours(24);
+    manager.pumpUploadParts(); // forced future deadline, robust to host scheduling
+    assert(attempted.size() == 3 && manager.mDeferredUploadInfo == retained);
+    manager.mUploadRetryAt = {};
+    manager.pumpUploadParts();
+    assert(attempted[2] == attempted[3] && manager.mUploadImageCursor == 6 && encodes == 6);
+    while (manager.mUploadImageCursor != 7 || manager.mUploadBufferCursor != 3) manager.pumpUploadParts();
+    std::set<unsigned> unique;
+    for (const auto& sent : accepted) assert(unique.insert(sent->id).second);
+    assert(accepted.size() == 10 && encodes == 7);
+    for (const auto& image : source->mImages) assert(image.clears == 1);
+    assert(manager.mPendingImageUploads == 7 && manager.mPendingBinaryUploads == 3);
+    for (const auto& sent : accepted) sent->finish({100 + sent->id}, {});
+    assert(manager.mPendingImageUploads == 0 && manager.mPendingBinaryUploads == 0);
+    assert(LLFileSystem::writes == 3);
+
+    // Both alive-but-replaced and expired weak generations must be inert.
+    for (bool keepOldAlive : {true, false})
+    {
+        reset(manager, 1, 1);
+        auto old = manager.mUploadingAsset;
+        manager.pumpUploadParts();
+        auto stale = accepted;
+        const std::weak_ptr<Asset> weak = old;
+        manager.abortPendingUpload();
+        manager.mUploadingAsset = std::make_shared<Asset>();
+        manager.mUploadingAsset->mImages.resize(1);
+        manager.mUploadingAsset->mBuffers.resize(1);
+        const auto fresh = manager.mUploadingAsset;
+        manager.mPendingImageUploads = 9; manager.mPendingBinaryUploads = 8;
+        if (!keepOldAlive) old.reset();
+        assert(weak.expired() != keepOldAlive);
+        for (const auto& sent : stale)
+        {
+            sent->finish({100 + sent->id}, {});
+            assert(!sent->failure({}, {}, "stale inert failure"));
+        }
+        assert(manager.mUploadingAsset == fresh && fresh->mImages[0].mUri.empty() && fresh->mBuffers[0].mUri.empty());
+        assert(manager.mPendingImageUploads == 9 && manager.mPendingBinaryUploads == 8);
+    }
+    reset(manager, 0, 1);
+    manager.pumpUploadParts();
+    LLFileSystem::fail = true;
+    accepted[0]->finish({123}, {});
+    assert(manager.mUploadingAsset && manager.mUploadingAsset->mBuffers[0].mUri == "123");
+    assert(manager.mPendingBinaryUploads == 0); // optional cache OOM does not replay
+    std::cout << "actual GLTF submit/abort/pump and weak callbacks PASS; inert typed upload/image/cache/UI boundaries\n";
+}

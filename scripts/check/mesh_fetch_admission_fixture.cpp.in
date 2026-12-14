@@ -1,0 +1,663 @@
+// Compile extracted production methods. No network, uploads, viewer or GPU.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <set>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <unordered_map>
+#include <vector>
+static long fail_after = -1;
+static long live_allocations = 0;
+void* operator new(std::size_t bytes)
+{
+    if (fail_after == 0) throw std::bad_alloc();
+    if (fail_after > 0) --fail_after;
+    if (auto pointer = std::malloc(bytes ? bytes : 1)) { ++live_allocations; return pointer; }
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { if (pointer) --live_allocations; std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete[](void* pointer) noexcept { ::operator delete(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
+using U8 = uint8_t; using U32 = uint32_t; using U64 = uint64_t;
+using S32 = int32_t; using F32 = float; using F64 = double;
+template<class T> constexpr T llmin(T a, T b) { return a < b ? a : b; }
+template<class T> constexpr T llmax(T a, T b) { return a > b ? a : b; }
+#define llassert(value) assert(value)
+#define llassert_msg(value, text) assert(value)
+#define LL_PROFILE_ZONE_SCOPED
+#define LL_ENDL 0
+static bool logger_fails = false;
+struct Log { template<class T> Log& operator<<(const T&) { if (logger_fails) throw std::bad_alloc(); return *this; } };
+#define LL_WARNS(tag) ((void)(tag), Log())
+static const char* LOG_MESH = "Mesh";
+struct LLUUID
+{
+    uint64_t value = 0, padding = 0;
+    static const LLUUID null;
+    bool operator==(const LLUUID& other) const { return value == other.value; }
+    bool operator!=(const LLUUID& other) const { return !(*this == other); }
+    bool operator<(const LLUUID& other) const { return value < other.value; }
+};
+const LLUUID LLUUID::null{};
+struct KeyHash { size_t operator()(const LLUUID& id) const noexcept { return size_t(id.value); } };
+std::ostream& operator<<(std::ostream& stream, const LLUUID& value) { return stream << value.value; }
+struct LLVolumeParams
+{
+    LLUUID mesh;
+    std::array<uint8_t, 112> fixedParameters{}; // inert fixed-size geometry metadata
+    const LLUUID& getSculptID() const { return mesh; }
+    bool operator<(const LLVolumeParams& other) const { return mesh < other.mesh; }
+};
+using LLMutex = std::mutex;
+struct LLMutexLock { std::unique_lock<std::mutex> lock; explicit LLMutexLock(LLMutex* mutex) : lock(*mutex) {} };
+static double clock_now = 100.0;
+struct LLTimer { static F64 getTotalSeconds() { return clock_now; } };
+static U32 pending_setting = 8192, deferred_setting = 65536;
+static int gSavedSettings;
+template<class T> struct LLCachedControl
+{
+    std::string name;
+    LLCachedControl(int&, const char* key, T) : name(key) {}
+    operator T() const { return T(name == "SLMeshMaxPending" ? pending_setting : deferred_setting); }
+};
+struct LLModel { static constexpr int NUM_LODS = 4; };
+enum EMeshRequestType { MESH_REQUEST_HEADER, MESH_REQUEST_LOD, MESH_REQUEST_SKIN,
+    MESH_REQUEST_DECOMPOSITION, MESH_REQUEST_PHYSICS, MESH_REQUEST_UKNOWN };
+@QUEUE@
+struct RequestStats
+{
+    U32 retries = 0; F64 due = 0;
+    bool isDelayed() const { return due > clock_now; }
+    F32 getTimeToRetry() const { return F32(due - clock_now); }
+};
+struct LLMeshSkinInfo {};
+struct LLVolume
+{
+    LLVolumeParams params;
+    bool loaded = false;
+    const LLVolumeParams& getParams() const { return params; }
+    bool isMeshAssetLoaded() const { return loaded; }
+    int getNumVolumeFaces() const { return loaded ? 1 : 0; }
+};
+struct LLViewerObject
+{
+    LLUUID id; bool dead = false;
+    virtual ~LLViewerObject() = default;
+    bool isDead() const { return dead; }
+    const LLUUID& getID() const { return id; }
+};
+struct LLVOVolume : LLViewerObject
+{
+    LLVolume volume;
+    int lod = 2, notifications = 0;
+    float score = 1;
+    bool edit = false, gate = true, skin_unavailable = true;
+    LLVolume* getVolume() { return &volume; }
+    const LLVolume* getVolume() const { return &volume; }
+    bool inEditBoost() const { return edit; }
+    bool isMesh() const { return true; }
+    int getLOD() const { return lod; }
+    const LLMeshSkinInfo* getSkinInfo() const { return nullptr; }
+    bool isSkinInfoUnavaliable() const { return skin_unavailable; }
+    void notifySkinInfoLoaded(const LLMeshSkinInfo*) { ++notifications; }
+    void notifyMeshLoaded() { ++notifications; }
+};
+struct ObjectList
+{
+    std::vector<LLViewerObject*> objects;
+    LLViewerObject* findObject(LLUUID id)
+    { for (auto object : objects) if (object->id == id) return object; return nullptr; }
+    S32 getNumObjects() const { return S32(objects.size()); }
+    LLViewerObject* getObject(S32 index) { return objects.at(index); }
+} gObjectList;
+struct LLVolumeLODGroup
+{
+    static constexpr int NUM_LODS = 4;
+    std::array<LLVolume, 4> volumes;
+    LLVolume* refLOD(int lod) { return &volumes[lod]; }
+    void derefLOD(LLVolume*) {}
+};
+struct VolumeManager { LLVolumeLODGroup group; LLVolumeLODGroup* getGroup(const LLVolumeParams&) { return &group; } };
+struct LLPrimitive { static VolumeManager* getVolumeManager() { static VolumeManager manager; return &manager; } };
+class MeshLoadData;
+static constexpr F32 EDIT_BOOST_SCORE = 1.e6f;
+static F32 calculate_score(LLVOVolume* object) { return object ? object->score : -1; }
+class PendingRequestBase
+{
+public:
+    LLUUID id; F32 score = 0; MeshLoadData* tracked = nullptr;
+    virtual ~PendingRequestBase() = default;
+    virtual EMeshRequestType getRequestType() const = 0;
+    void trackData(MeshLoadData* value) { tracked = value; }
+    void untrackData() { tracked = nullptr; }
+    MeshLoadData* getTrackedData() const { return tracked; }
+    void setScoreDirty() {}
+    void checkScore();
+    F32 getScore() const { return score; }
+    LLUUID getId() const { return id; }
+};
+class PendingRequestLOD : public PendingRequestBase
+{
+public:
+    LLVolumeParams mMeshParams; S32 mLOD;
+    PendingRequestLOD(const LLVolumeParams& params, S32 lod) : mMeshParams(params), mLOD(lod) { id = params.getSculptID(); }
+    EMeshRequestType getRequestType() const override { return MESH_REQUEST_LOD; }
+};
+class PendingRequestUUID : public PendingRequestBase
+{
+public:
+    PendingRequestUUID(LLUUID key, EMeshRequestType) { id = key; }
+    EMeshRequestType getRequestType() const override { return MESH_REQUEST_SKIN; }
+};
+@LOADDATA@
+void PendingRequestBase::checkScore()
+{
+    score = 0;
+    if (tracked) for (auto volume : tracked->mVolumes)
+        score = llmax(score, volume->score + (volume->edit ? EDIT_BOOST_SCORE : 0));
+}
+class LLMeshHandlerBase;
+class LLMeshRepoThread
+{
+public:
+    @REQUESTS@
+    @RECOVERYMEMBERS@
+    LLMeshFetchQueue<HeaderRequest> mHeaderReqQ, mDelayedHeaderReqs;
+    LLMeshFetchQueue<LODRequest> mLODReqQ, mDelayedLODReqs;
+    LLMeshFetchQueue<UUIDBasedRequest> mSkinRequests, mDelayedSkinReqs, mDecompositionRequests,
+        mDelayedDecompReqs, mPhysicsShapeRequests, mDelayedPhysicsReqs;
+    std::mutex mutex, pending;
+    LLMutex* mMutex = &mutex; LLMutex* mPendingMutex = &pending;
+    using pending_lod_map = std::map<LLUUID, std::array<S32, 4>>;
+    pending_lod_map mPendingLOD;
+    std::set<LLUUID> mSkinAwaitingHeader;
+    std::set<LLUUID> mMeshHeader;
+    static inline std::atomic<S32> sSkinAwaitingHeader{0};
+    std::set<std::shared_ptr<LLMeshHandlerBase>> mHttpRequestSet;
+    std::atomic<S32> mDelayedCount{0};
+    F64 mNextDelayedDue = 0;
+    void promoteDueDelayedRequests(); void recountDelayed();
+    void requestSkinWithHeader(const LLUUID&, const LLVolumeParams&);
+    bool parkSkinOnPendingHeader(const LLUUID&);
+    void loadMeshLOD(const LLUUID&, const LLVolumeParams&, S32);
+    bool hasHeader(const LLUUID& id) { return mMeshHeader.count(id); }
+    void wake() {}
+    void fanoutLOD(const LLVolumeParams& mesh_params, S32 i);
+    void fanoutSkin(LLUUID mesh_id);
+};
+class LLMeshRepository
+{
+public:
+    static constexpr size_t FETCH_PENDING_LIMIT = 8192, FETCH_PENDING_BYTES = 8 * 1024 * 1024,
+        FETCH_DEFERRED_BYTES = 8 * 1024 * 1024, FETCH_DEFERRED_LIMIT = 65536;
+    static inline U32 sLODPending = 0, sLODProcessing = 0, sHTTPRetryCount = 0,
+        sHTTPErrorCount = 0, sBytesReceived = 0;
+    static inline U64 sMeshCapDropped = 0, sMeshDeferredOverflow = 0, sMeshDeferredReissued = 0;
+    LLMeshRepoThread* mThread;
+    std::mutex mutex; LLMutex* mMeshMutex = &mutex;
+    explicit LLMeshRepository(LLMeshRepoThread* thread) : mThread(thread) {}
+    using mesh_load_map = std::unordered_map<LLUUID, MeshLoadData, KeyHash>;
+    using skin_load_map = mesh_load_map;
+    mesh_load_map mLoadingMeshes[4], mLoadingSkins;
+    std::set<LLUUID> mLoadingDecompositions, mLoadingPhysicsShapes;
+    LLMeshFetchQueue<LLUUID> mPendingDecompositionRequests, mPendingPhysicsShapeRequests;
+    std::vector<std::shared_ptr<PendingRequestBase>> mPendingRequests;
+    struct VolumeLoadKey
+    {
+        LLUUID mMeshID; S32 mLOD;
+        bool operator==(const VolumeLoadKey& other) const { return mMeshID == other.mMeshID && mLOD == other.mLOD; }
+    };
+    using volume_load_index_t = std::unordered_map<LLVOVolume*, std::vector<VolumeLoadKey>>;
+    volume_load_index_t mVolumeLoadIndex;
+    enum EDeferReason : U8 { DEFER_GATE, DEFER_CAP };
+    struct DeferredLoad { LLVolumeParams mParams; S32 mLOD; U8 mReason; F64 mDueAt = 0.0; };
+    using deferred_load_map_t = std::map<std::pair<LLUUID, S32>, DeferredLoad>;
+    deferred_load_map_t mDeferredLoads;
+    std::pair<LLUUID, S32> mDeferredCursor;
+    bool mFetchRecoverySweep = false, mFetchModelSweep = false, mFetchModelSweepAgain = false;
+    S32 mFetchModelCursor = 0;
+    F64 mNextFetchModelSweep = 0.0;
+    size_t pendingFetchLimit() const;
+    U64 fetchModelBytes() const;
+    bool admitPendingFetch(LLVOVolume*, const LLVolumeParams&, S32);
+    void dropPendingFetch(std::shared_ptr<PendingRequestBase>&, S32);
+    void deferLoad(LLVOVolume*, const LLVolumeParams&, S32, U8);
+    void deferModelFetch(const LLMeshRepoThread::FetchRetry&);
+    void serviceFetchRetries(); void serviceFetchModelSweep(); void serviceDeferredLoads();
+    void indexVolumeLoad(LLVOVolume*, const LLUUID&, S32);
+    void addFetchVolume(MeshLoadData&, LLVOVolume*, const LLVolumeParams&, S32);
+    void unindexVolumeLoads(const MeshLoadData&, const LLUUID&, S32);
+    bool netGateAllows(LLVOVolume* volume) { return volume->gate; }
+    void physicsIngress(LLUUID mesh_id)
+    {
+        auto iter = mLoadingPhysicsShapes.find(mesh_id);
+        @PHYSICSINGRESS@
+    }
+    void* decompIngress(LLUUID mesh_id)
+    {
+        void* ret = nullptr;
+        auto iter = mLoadingDecompositions.find(mesh_id);
+        @DECOMPINGRESS@
+        return ret;
+    }
+    int read_calls = 0;
+    void loadMesh(LLVOVolume* volume, const LLVolumeParams& params, S32 lod)
+    {
+        ++read_calls;
+        if (!mLoadingMeshes[lod].count(params.getSculptID())) admitPendingFetch(volume, params, lod);
+    }
+    const LLMeshSkinInfo* getSkinInfo(LLUUID id, LLVOVolume* volume)
+    {
+        ++read_calls;
+        if (!mLoadingSkins.count(id)) admitPendingFetch(volume, volume->getVolume()->getParams(), -1);
+        return nullptr;
+    }
+};
+template<class T> void vector_replace_with_last(std::vector<T>& items, const T& key)
+{
+    auto found = std::find(items.begin(), items.end(), key);
+    if (found != items.end()) { *found = items.back(); items.pop_back(); }
+}
+void LLMeshRepoThread::fanoutLOD(const LLVolumeParams& mesh_params, S32 i) { @LODFANOUT@ }
+void LLMeshRepoThread::fanoutSkin(LLUUID mesh_id) { @SKINFANOUT@ }
+@METHODS@
+
+static LLVOVolume object(uint64_t id, float score = 1)
+{
+    LLVOVolume result;
+    result.id.value = id; result.volume.params.mesh.value = id; result.score = score;
+    return result;
+}
+namespace LLCore
+{
+@ERRORS@
+struct HttpStatus
+{
+    enum { LLCORE = 1, HTTP = 2 };
+    int type, code;
+    HttpStatus(int kind, int value) : type(kind), code(value) {}
+    explicit HttpStatus(int http) : type(HTTP), code(http) {}
+    static HttpStatus fromCodeNoAlloc(int type, int code) noexcept { return {type, code}; }
+    bool operator==(const HttpStatus& other) const { return type == other.type && code == other.code; }
+    explicit operator bool() const { return type == LLCORE ? code == HE_SUCCESS : code >= 200 && code < 300; }
+    int getType() const noexcept { return type; }
+    int getStatus() const noexcept { return code; }
+};
+}
+@PRESSURECLASSIFY@
+struct RepoBoundary
+{
+    LLMeshRepoThread* mThread = nullptr;
+} gMeshRepo;
+struct PressureHandler
+{
+    LLVolumeParams mMeshParams; LLUUID mMeshID; S32 mLOD = 2;
+    int permanent = 0;
+    void header(LLCore::HttpStatus status) { @HEADERPRESSURE@ ++permanent; }
+    void lod(LLCore::HttpStatus status) { @LODPRESSURE@ ++permanent; }
+    void skin(LLCore::HttpStatus status) { @SKININFOPRESSURE@ ++permanent; }
+    void decomp(LLCore::HttpStatus status) { @DECOMPOSITIONPRESSURE@ ++permanent; }
+    void physics(LLCore::HttpStatus status) { @PHYSICSSHAPEPRESSURE@ ++permanent; }
+};
+namespace LLCore
+{
+using HttpHandle = void*;
+struct BufferArray
+{
+    bool read_fails = false;
+    size_t size() const { return 16; }
+    void read(S32, char* data, size_t bytes)
+    {
+        if (read_fails) throw std::bad_alloc();
+        std::memset(data, 0, bytes);
+    }
+};
+struct HttpResponse
+{
+    BufferArray body;
+    void getRetries(void*, unsigned int* value) { *value = 0; }
+    HttpStatus getStatus() const { return HttpStatus(200); }
+    BufferArray* getBody() { return &body; }
+    void getRange(unsigned int* offset, unsigned int* length, unsigned int* full)
+    { *offset = 0; *length = *full = 16; }
+};
+}
+static constexpr bool MESH_HTTP_RESPONSE_FAILED = false;
+static constexpr int HTTP_PARTIAL_CONTENT = 206;
+static U8* async_data = nullptr;
+class LLMeshHandlerBase : public std::enable_shared_from_this<LLMeshHandlerBase>
+{
+public:
+    bool mProcessed = false, mHasDataOwnership = true;
+    unsigned int mOffset = 0, mRequestedBytes = 16;
+    int mode = 0, failures = 0;
+    void processFailure(LLCore::HttpStatus status)
+    {
+        assert(meshFetchLocalPressure(status));
+        ++failures;
+        gMeshRepo.mThread->deferFetch(LLUUID{777, 0}, 2, MESH_REQUEST_LOD);
+    }
+    void processData(LLCore::BufferArray*, S32, U8* bytes, S32)
+    {
+        if (mode == 2) { mHasDataOwnership = false; async_data = bytes; }
+        if (mode) throw std::bad_alloc();
+    }
+    void onCompleted(LLCore::HttpHandle, LLCore::HttpResponse*);
+};
+@GETCALLBACK@
+static void actual_get_callback_oom()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); gMeshRepo.mThread = thread.get();
+    for (int mode = 0; mode != 5; ++mode)
+    {
+        auto handler = std::make_shared<LLMeshHandlerBase>();
+        handler->mode = mode < 3 ? mode : 0;
+        thread->mHttpRequestSet.insert(handler);
+        const auto before = live_allocations;
+        LLCore::HttpResponse response; response.body.read_fails = mode == 3;
+        if (mode == 4) fail_after = 0;
+        handler->onCompleted(nullptr, &response);
+        fail_after = -1;
+        assert(thread->mHttpRequestSet.empty() && handler->mProcessed);
+        assert(handler->failures == (mode == 0 ? 0 : 1));
+        if (mode == 2) { assert(async_data); delete[] async_data; async_data = nullptr; }
+        assert(live_allocations == before - 1); // set node freed, no response-copy leak/double-free
+    }
+    gMeshRepo.mThread = nullptr;
+}
+static constexpr int MESH_OK = 0, MESH_OUT_OF_MEMORY = 2;
+struct HeaderResultBoundary
+{
+    int headerReceived(const LLVolumeParams&, U8*, S32) { return MESH_OUT_OF_MEMORY; }
+} header_result_boundary;
+struct HeaderReplyHost
+{
+    struct { HeaderResultBoundary* mThread = &header_result_boundary; } gMeshRepo;
+    LLVolumeParams mMeshParams;
+    void received()
+    {
+        U8* data = nullptr; S32 data_size = 0; int res = -1; bool success = false;
+        @HEADEROOM@
+        if (!success) ++permanent;
+    }
+    int permanent = 0;
+};
+static void local_pressure_and_header_oom()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); gMeshRepo.mThread = thread.get();
+    PressureHandler handler; handler.mMeshParams.mesh.value = 40; handler.mMeshID.value = 40;
+    fail_after = 0;
+    for (auto code : {LLCore::HE_QUEUE_FULL, LLCore::HE_BAD_ALLOC})
+    {
+        LLCore::HttpStatus status{LLCore::HttpStatus::LLCORE, code};
+        handler.header(status); handler.lod(status); handler.skin(status); handler.decomp(status); handler.physics(status);
+    }
+    assert(handler.permanent == 0 && thread->mFetchRetries.size() == 5);
+    assert(!meshFetchLocalPressure({LLCore::HttpStatus::HTTP, LLCore::HE_QUEUE_FULL}));
+    assert(!meshFetchLocalPressure({LLCore::HttpStatus::LLCORE, LLCore::HE_OP_CANCELED}));
+    HeaderReplyHost reply; reply.received(); assert(reply.permanent == 0);
+    fail_after = -1; gMeshRepo.mThread = nullptr;
+}
+static void fixed_queues()
+{
+    using Header = LLMeshRepoThread::HeaderRequest;
+    using LOD = LLMeshRepoThread::LODRequest;
+    using UUID = LLMeshRepoThread::UUIDBasedRequest;
+    static_assert(sizeof(LLMeshFetchQueue<Header>) <= LLMeshFetchQueue<Header>::BYTE_LIMIT);
+    static_assert(sizeof(LLMeshFetchQueue<LOD>) <= LLMeshFetchQueue<LOD>::BYTE_LIMIT);
+    static_assert(sizeof(LLMeshFetchQueue<UUID>) <= LLMeshFetchQueue<UUID>::BYTE_LIMIT);
+    LLMeshFetchQueue<Header> queue;
+    fail_after = 0;
+    for (size_t index = 0; index != queue.CAPACITY; ++index)
+    {
+        LLVolumeParams params; params.mesh.value = index;
+        assert(queue.push(Header(params)));
+    }
+    LLVolumeParams extra; assert(!queue.push(Header(extra)));
+    for (uint64_t index = 0; index != 100000; ++index)
+    {
+        assert(queue.front().mMeshParams.getSculptID().value == index);
+        queue.pop(); extra.mesh.value = index + queue.CAPACITY;
+        assert(queue.push(Header(extra)));
+    }
+    fail_after = -1;
+}
+static void retry_and_header_fanout()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>();
+    LLMeshRepository repo(thread.get());
+    auto volume = object(10);
+    assert(repo.admitPendingFetch(&volume, volume.volume.params, 2));
+    thread->mPendingLOD[volume.id][2] = 1;
+    thread->mSkinAwaitingHeader.insert(volume.id);
+    thread->sSkinAwaitingHeader = 1;
+    LLVolumeParams params;
+    for (size_t index = 0; index != thread->mLODReqQ.CAPACITY; ++index)
+    { params.mesh.value = index + 100; assert(thread->mLODReqQ.push({params, 1})); }
+    fail_after = 0;
+    thread->fanoutLOD(volume.volume.params, 2);
+    assert(thread->mFetchRetries.size() == 1);
+    // Two identical rejects coalesce; header refusal includes all dependent LODs/skin.
+    thread->deferFetch(volume.id, -1, MESH_REQUEST_HEADER);
+    thread->deferFetch(volume.id, -1, MESH_REQUEST_HEADER);
+    assert(thread->mFetchRetries.size() == 2);
+    fail_after = -1;
+    repo.serviceFetchRetries();
+    assert(repo.mLoadingMeshes[2].empty());
+    assert(thread->mPendingLOD.empty() && thread->mSkinAwaitingHeader.empty());
+    assert(thread->sSkinAwaitingHeader == 0);
+    assert(repo.mDeferredLoads.count({volume.id, 2}));
+    // Due delayed request remains owned while ready is full, with original stats.
+    LLMeshRepoThread::LODRequest delayed(volume.volume.params, 3); delayed.retries = 6; delayed.due = clock_now - 1;
+    assert(thread->mDelayedLODReqs.push(delayed)); thread->recountDelayed();
+    fail_after = 0;
+    thread->promoteDueDelayedRequests();
+    assert(thread->mDelayedLODReqs.size() == 1 && thread->mDelayedLODReqs.front().retries == 6);
+    thread->mLODReqQ.pop(); clock_now += 1;
+    thread->promoteDueDelayedRequests();
+    assert(thread->mDelayedLODReqs.empty() && thread->mLODReqQ.size() == thread->mLODReqQ.CAPACITY);
+    fail_after = -1;
+    while (!thread->mLODReqQ.empty())
+    {
+        if (thread->mLODReqQ.size() == 1) assert(thread->mLODReqQ.front().retries == 6);
+        thread->mLODReqQ.pop();
+    }
+}
+static void priority_and_source_oom()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>();
+    LLMeshRepository repo(thread.get());
+    pending_setting = 256;
+    std::vector<LLVOVolume> volumes; volumes.reserve(258);
+    for (int index = 0; index != 256; ++index)
+    {
+        volumes.push_back(object(1000 + index, float(index + 1)));
+        assert(repo.admitPendingFetch(&volumes.back(), volumes.back().volume.params, 1));
+    }
+    auto low = object(4000, 0.1f);
+    assert(!repo.admitPendingFetch(&low, low.volume.params, 1));
+    assert(repo.mPendingRequests.size() == 256 && repo.mDeferredLoads.count({low.id, 1}));
+    auto high = object(4001, 0.5f); high.edit = true;
+    assert(repo.admitPendingFetch(&high, high.volume.params, 1));
+    assert(repo.mPendingRequests.size() == 256);
+    assert(!repo.mLoadingMeshes[1].count(volumes.front().id));
+    assert(repo.mDeferredLoads.count({volumes.front().id, 1}));
+    assert(repo.mLoadingMeshes[1].count(high.id));
+    pending_setting = UINT32_MAX;
+    assert(repo.pendingFetchLimit() <= 8192);
+    assert(repo.pendingFetchLimit() * (sizeof(PendingRequestLOD) + sizeof(std::shared_ptr<PendingRequestBase>) + 64) <= repo.FETCH_PENDING_BYTES);
+    // Each real allocator failure site rolls provisional model/index state back.
+    for (long failure = 0; failure != 12; ++failure)
+    {
+        auto isolated_thread = std::make_unique<LLMeshRepoThread>();
+        LLMeshRepository isolated(isolated_thread.get()); auto volume = object(9000 + failure);
+        fail_after = failure;
+        bool accepted = isolated.admitPendingFetch(&volume, volume.volume.params, 2);
+        fail_after = -1;
+        if (!accepted)
+        {
+            assert(isolated.mPendingRequests.empty() && isolated.mLoadingMeshes[2].empty());
+            assert(isolated.mVolumeLoadIndex.empty());
+            assert(isolated.mFetchModelSweep || isolated.mDeferredLoads.count({volume.id, 2}));
+        }
+        else assert(isolated.mPendingRequests.size() == 1 && isolated.mLoadingMeshes[2].count(volume.id));
+    }
+}
+static void mailbox_overflow_and_model_retry()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); LLMeshRepository repo(thread.get());
+    std::vector<LLVOVolume> volumes; volumes.reserve(5);
+    for (int lod = 0; lod != 4; ++lod)
+    {
+        volumes.push_back(object(100 + lod));
+        assert(repo.admitPendingFetch(&volumes.back(), volumes.back().volume.params, lod));
+    }
+    volumes.push_back(object(105)); assert(repo.admitPendingFetch(&volumes.back(), volumes.back().volume.params, -1));
+    fail_after = 0;
+    for (uint64_t index = 0; index != thread->mFetchRetries.CAPACITY + 10; ++index)
+        thread->deferFetch(LLUUID{20000 + index, 0}, 2, MESH_REQUEST_LOD);
+    assert(thread->mFetchRetryOverflow);
+    assert(thread->mFetchRetries.size() == thread->mFetchRetries.CAPACITY);
+    // Heap-denied model deferral becomes scalar live-model work, never "missing".
+    repo.serviceFetchRetries();
+    for (auto& loads : repo.mLoadingMeshes) assert(loads.empty());
+    assert(repo.mLoadingSkins.empty() && !repo.mFetchRecoverySweep);
+    assert(repo.mFetchModelSweep);
+    fail_after = -1;
+    gObjectList.objects.clear();
+    for (auto& volume : volumes) gObjectList.objects.push_back(&volume);
+    // Simulate prune of the now-orphaned descriptors, as production does before dispatch.
+    repo.mPendingRequests.clear();
+    repo.serviceFetchModelSweep();
+    assert(repo.read_calls >= 5 && !repo.mPendingRequests.empty());
+    gObjectList.objects.clear();
+}
+static void waits_and_deferred_oom()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); LLMeshRepository repo(thread.get());
+    auto volume = object(999); gObjectList.objects = {&volume};
+    // Header map allocation fails before any send: same key stays re-derivable.
+    fail_after = 0; thread->loadMeshLOD(volume.id, volume.volume.params, 2); fail_after = -1;
+    assert(!thread->mFetchRetries.empty());
+    // Invalid indices do not touch the dependency array.
+    thread->loadMeshLOD(volume.id, volume.volume.params, -1);
+    thread->loadMeshLOD(volume.id, volume.volume.params, 4);
+    assert(thread->mPendingLOD.empty());
+    // Deferred descriptor cap refuses growth and requests the live-model sweep.
+    deferred_setting = 0;
+    fail_after = 0; repo.deferLoad(&volume, volume.volume.params, 2, repo.DEFER_CAP); fail_after = -1;
+    assert(repo.mDeferredLoads.empty() && repo.mFetchModelSweep);
+    deferred_setting = 65536;
+    repo.deferLoad(&volume, volume.volume.params, 2, repo.DEFER_CAP);
+    assert(repo.mDeferredLoads.size() == 1);
+    repo.serviceDeferredLoads();
+    assert(repo.read_calls == 0); // real retry-later boundary, never same-pass spin
+    clock_now += 0.2;
+    repo.serviceDeferredLoads();
+    assert(repo.read_calls == 1 && repo.mLoadingMeshes[2].count(volume.id));
+    // A logging failure cannot escape, and retains the aggregate pressure count.
+    thread->mNextFetchRefusedLog = 0; logger_fails = true;
+    repo.serviceFetchRetries(); logger_fails = false;
+    assert(thread->mFetchRefused > 0);
+    gObjectList.objects.clear();
+}
+static void source_uuid_and_header_limits()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); LLMeshRepository repo(thread.get());
+    for (size_t index = 0; index != repo.mPendingPhysicsShapeRequests.CAPACITY; ++index)
+    {
+        repo.physicsIngress(LLUUID{60000 + index, 0});
+        repo.decompIngress(LLUUID{70000 + index, 0});
+    }
+    assert(repo.mLoadingPhysicsShapes.size() == repo.mPendingPhysicsShapeRequests.CAPACITY);
+    fail_after = 0;
+    const LLUUID extra{90000, 0};
+    repo.physicsIngress(extra); repo.decompIngress(extra);
+    assert(!repo.mLoadingPhysicsShapes.count(extra) && !repo.mLoadingDecompositions.count(extra));
+    fail_after = -1;
+    // Popping a descriptor does not return an outstanding model slot early.
+    const auto first = repo.mPendingPhysicsShapeRequests.front(); repo.mPendingPhysicsShapeRequests.pop();
+    repo.physicsIngress(extra); assert(!repo.mLoadingPhysicsShapes.count(extra));
+    repo.mLoadingPhysicsShapes.erase(first);
+    fail_after = 0; repo.physicsIngress(extra); fail_after = -1;
+    assert(!repo.mLoadingPhysicsShapes.count(extra)); // provisional insertion OOM has no false marker
+    repo.physicsIngress(extra); assert(repo.mLoadingPhysicsShapes.count(extra));
+    for (uint64_t index = 0; index != 1024; ++index)
+        thread->mPendingLOD[LLUUID{80000 + index, 0}][0] = 1;
+    LLVolumeParams params; params.mesh = extra;
+    fail_after = 0;
+    thread->loadMeshLOD(extra, params, 1);
+    fail_after = -1;
+    assert(thread->mPendingLOD.size() == 1024 && !thread->mPendingLOD.count(extra));
+    assert(thread->mFetchRetries.size() == 1);
+    // All three UUID worker queues reject safely without allocating or erasing
+    // the model source key; type is retained in the recovery notice.
+    auto fill = [&](auto& queue, EMeshRequestType type, uint64_t base)
+    {
+        fail_after = 0;
+        for (size_t index = 0; index != queue.CAPACITY; ++index)
+            assert(thread->enqueueFetch(queue, LLMeshRepoThread::UUIDBasedRequest(LLUUID{base + index, 0}), type));
+        assert(!thread->enqueueFetch(queue, LLMeshRepoThread::UUIDBasedRequest(extra), type));
+        fail_after = -1;
+    };
+    fill(thread->mSkinRequests, MESH_REQUEST_SKIN, 100000);
+    fill(thread->mDecompositionRequests, MESH_REQUEST_DECOMPOSITION, 110000);
+    fill(thread->mPhysicsShapeRequests, MESH_REQUEST_PHYSICS, 120000);
+    assert(thread->mFetchRetries.size() == 4);
+}
+static void first_use_and_volume_tracking_oom()
+{
+    auto thread = std::make_unique<LLMeshRepoThread>(); LLMeshRepository repo(thread.get());
+    auto first = object(700);
+    fail_after = 0;
+    repo.deferLoad(&first, first.volume.params, 2, repo.DEFER_CAP);
+    fail_after = -1;
+    assert(repo.mFetchModelSweep && repo.mDeferredLoads.empty());
+    assert(repo.admitPendingFetch(&first, first.volume.params, 2));
+    for (long failure = 0; failure != 5; ++failure)
+    {
+        auto follower = object(710 + failure); follower.volume.params = first.volume.params;
+        auto& data = repo.mLoadingMeshes[2].at(first.id);
+        const auto size = data.mVolumes.size();
+        fail_after = failure;
+        repo.addFetchVolume(data, &follower, follower.volume.params, 2);
+        fail_after = -1;
+        if (data.mVolumes.size() == size)
+        {
+            assert(!repo.mVolumeLoadIndex.count(&follower));
+            assert(repo.mFetchModelSweep || repo.mDeferredLoads.count({follower.id, 2}));
+        }
+        else
+        {
+            assert(repo.mVolumeLoadIndex.count(&follower));
+            // Test object is about to retire; mimic the real unregister boundary.
+            data.mVolumes.pop_back(); repo.mVolumeLoadIndex.erase(&follower);
+        }
+    }
+    // Actual storage charge observes spare vector capacity after size shrinks.
+    auto& data = repo.mLoadingMeshes[2].at(first.id);
+    const auto before = repo.fetchModelBytes();
+    data.mVolumes.reserve(1024);
+    assert(repo.fetchModelBytes() >= before + (1024 - 16) * sizeof(LLVOVolume*));
+}
+int main()
+{
+    first_use_and_volume_tracking_oom(); local_pressure_and_header_oom(); actual_get_callback_oom();
+    source_uuid_and_header_limits(); fixed_queues(); retry_and_header_fanout(); priority_and_source_oom();
+    mailbox_overflow_and_model_retry(); waits_and_deferred_oom();
+    std::cout << "PASS fixed FIFO100000/noalloc, full ready+delayed retention, header/skin fan-out, priority/top-score, 12 source fail-after positions + volume-index/first-use OOM, typed pressure/header parser OOM + actual GET callback/copy/async ownership, bounded mailbox/model sweep, loading rollback, limits and logger OOM\n";
+}

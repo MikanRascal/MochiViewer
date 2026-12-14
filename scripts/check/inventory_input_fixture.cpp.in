@@ -1,0 +1,173 @@
+// Actual InventoryWindow input handlers, compiled against a minimal CPU host.
+#include "llinventoryselection.h"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+using F64 = double;
+using KEY = int; using MASK = unsigned; using S32 = int;
+constexpr MASK MASK_NONE = 0, MASK_CONTROL = 2, MASK_SHIFT = 4, MASK_ALT = 1;
+enum { KEY_UP = 128, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_HOME, KEY_END, KEY_LEFT, KEY_RIGHT, KEY_RETURN, KEY_DELETE, KEY_F2, KEY_F10 };
+constexpr int kDragMin = 5;
+struct LLUUID
+{
+    int id = 0;
+    static const LLUUID null;
+    LLUUID() = default; explicit LLUUID(int value) : id(value) {}
+    bool operator<(const LLUUID& b) const { return id < b.id; }
+    bool operator==(const LLUUID& b) const { return id == b.id; }
+    bool operator!=(const LLUUID& b) const { return id != b.id; }
+    bool notNull() const { return id != 0; }
+    void setNull() { id = 0; }
+};
+const LLUUID LLUUID::null{};
+namespace Rml
+{
+struct Element { int row = -1; };
+struct Event
+{
+    int button = 0; MASK mask = 0;
+    template<class T> T GetParameter(const char* key, T fallback) const
+    {
+        const std::string name(key);
+        if (name == "ctrl_key") return T((mask & MASK_CONTROL) != 0);
+        if (name == "shift_key") return T((mask & MASK_SHIFT) != 0);
+        return fallback;
+    }
+};
+struct Variant { int value = 0; template<class T> T Get() const { return T(value); } };
+using VariantList = std::vector<Variant>;
+}
+struct Tree
+{
+    struct Row { LLUUID id; bool folder = false, open = false; };
+    std::vector<Row> data;
+    bool dirty = true;
+    bool refresh() { const bool changed = dirty; dirty = false; return changed; }
+    void setFilter(const std::string&) { dirty = true; }
+    const auto& rows() const { return data; }
+    void toggleFolder(LLUUID) {}
+    void reveal(const LLUUID&) { dirty = true; }
+};
+struct Scroll { int first = 0, fit = 4, revealed = -1; void reveal(int at) { revealed = at; } };
+struct DragBridge { std::vector<LLUUID> ids; bool startSelectionDrag() { return !ids.empty(); } };
+class InventoryWindow
+{
+public:
+    LLInventorySelection<LLUUID> mSelection;
+    std::vector<LLUUID> mOrder;
+    std::unique_ptr<Tree> mTree = std::make_unique<Tree>();
+    struct View { Scroll scroll; std::string filter; } mV; // (ssinv::View's members these handlers use)
+    LLUUID mPendingClick, mDragID, mPendingReveal, mRestoreTop;
+    std::string mLastFilter;
+    bool mActionsDirty = false, mRevealSelection = false, mResetScroll = false;
+    F64 mNext = 0;
+    int visibleRows(const char*, float, int) { return 4; }
+    void fill() {}
+    static constexpr int kPool = 60;
+    static constexpr float kRowDp = 22.f;
+    int mDragRow = -1;
+    bool mDragStarted = false;
+    std::shared_ptr<DragBridge> mDragBridge;
+    std::string action;
+    int selectedIndex() const { return mSelection.focusIndex(mOrder); }
+    void selectionChanged() {}
+    void closeMenu() {}
+    void focusList() {}
+    void openMenu(const Rml::Event*) { action = "menu"; }
+    void newFolder() { action = "newfolder"; }
+    void run(const std::string& value) { action = value; }
+    void select(int at, bool control = false, bool shift = false) { mSelection.select(mOrder, at, control, shift); }
+    static int buttonOf(const Rml::Event& event) { return event.button; }
+    int rowAt(Rml::Element* element) { return element ? element->row : -1; }
+    // the scroll bar's own drag (ssnewuiinventory.cpp): never a fixture row's
+    bool thumbPress(Rml::Element*) { return false; }
+    bool thumbMove(S32) { return false; }
+    bool thumbEnd() { return false; }
+    void activateItem(const LLUUID&) {}
+    // the inline rename (ssnewuiinventory.cpp): a field of its own, never the search field these tests type in
+    bool renaming(Rml::Element*) const { return false; }
+    bool renameKey(KEY, MASK) { return false; }
+    void renameStep(F64) {}
+    auto makeBridge()
+    {
+        auto bridge = std::make_shared<DragBridge>();
+        for (const auto& id : mOrder) if (mSelection.contains(id)) bridge->ids.push_back(id);
+        return bridge;
+    }
+    // ACTUAL_SYNC
+    // ACTUAL_REBUILD_ORDER
+    // ACTUAL_KEY
+    // ACTUAL_FIELD_KEY
+    // ACTUAL_WANTS_DRAG
+    // ACTUAL_DRAG_MOVE
+    // ACTUAL_DRAG_END
+    void pressRow(Rml::Event& e, int slot)
+    // ACTUAL_PRESS
+    InventoryWindow()
+    {
+        for (int id = 1; id <= 10; ++id) { mOrder.emplace_back(id); mTree->data.push_back({LLUUID(id), false, false}); }
+    }
+};
+static void press(InventoryWindow& window, int at, MASK mask = 0, int button = 0)
+{
+    Rml::Element row; row.row = at;
+    if (button == 0) assert(window.wantsDrag(&row));
+    Rml::Event event; event.mask = mask; event.button = button;
+    window.pressRow(event, at);
+}
+int main()
+{
+    InventoryWindow w, other;
+    press(w, 2); w.dragEnd();
+    press(w, 5, MASK_CONTROL); w.dragEnd();
+    assert(w.mSelection.ids().size() == 2 && other.mSelection.ids().empty());
+    press(w, 2); assert(w.mSelection.ids().size() == 2); // selected press does not collapse
+    w.dragMove(2, 1); assert(!w.mDragStarted && w.mSelection.ids().size() == 2);
+    w.dragMove(4, 2); assert(w.mDragStarted && w.mDragBridge->ids.size() == 2);
+    w.dragEnd(); assert(w.mSelection.ids().size() == 2);
+    press(w, 2); w.dragEnd(); assert(w.mSelection.ids().size() == 1); // ordinary click release
+    press(w, 5, MASK_SHIFT); w.dragEnd(); assert(w.mSelection.ids().size() == 4);
+    assert(w.onKey(KEY_UP, MASK_SHIFT)); assert(w.mSelection.ids().size() == 3);
+    assert(w.onKey(KEY_UP, MASK_CONTROL | MASK_SHIFT)); assert(w.mSelection.ids().size() == 3);
+    press(w, 4, 0, 1); assert(w.action == "menu" && w.mSelection.ids().size() == 3);
+    press(w, 9, 0, 1); assert(w.mSelection.ids().size() == 1 && w.mSelection.contains(LLUUID(10)));
+    assert(w.onKey('A', MASK_CONTROL)); assert(w.mSelection.ids().size() == 10);
+    for (MASK mask : {MASK_ALT, MASK_ALT | MASK_CONTROL, MASK_ALT | MASK_SHIFT, MASK(8)})
+    {
+        w.action.clear(); assert(!w.onKey(KEY_DELETE, mask)); assert(w.action.empty());
+    }
+    for (auto pair : std::vector<std::pair<KEY, std::string>>{{'X', "Cut"}, {'C', "Copy"}, {'V', "Paste"}})
+    { assert(w.onKey(pair.first, MASK_CONTROL)); assert(w.action == pair.second); }
+    assert(w.onKey(KEY_DELETE, 0) && w.action == "Delete");
+    assert(w.onKey(KEY_F2, 0) && w.action == "Rename");
+    w.action.clear(); assert(!w.onKey(KEY_DELETE, MASK_SHIFT) && w.action.empty());
+    assert(w.onKey('N', MASK_CONTROL | MASK_SHIFT) && w.action == "newfolder");
+    // final review I1 (stage 2): Shift+F10 opens the item menu by the keys (openMenu(nullptr): at the selected row, first row hot)
+    w.action.clear(); assert(w.onKey(KEY_F10, MASK_SHIFT) && w.action == "menu");
+    assert(!w.onFieldKey(nullptr, 'A', MASK_CONTROL)); // text field owns Ctrl+A
+    assert(!w.onFieldKey(nullptr, KEY_DELETE, 0)); // text field owns text deletion
+    // A row reorder during a press must carry the pressed UUID and existing set into drag.
+    press(w, 2); std::reverse(w.mOrder.begin(), w.mOrder.end()); w.mSelection.reconcile(w.mOrder);
+    w.dragMove(5, 0); assert(w.mDragBridge->ids.size() == 10); w.dragEnd();
+    InventoryWindow refreshed;
+    refreshed.sync(1);
+    refreshed.select(5);
+    refreshed.mV.scroll.first = 3;
+    refreshed.mTree->data.insert(refreshed.mTree->data.begin(), {LLUUID(99), false, false});
+    refreshed.mTree->dirty = true;
+    refreshed.sync(2);
+    assert(refreshed.mV.scroll.first == 4 && refreshed.mOrder[4] == LLUUID(4));
+    assert(refreshed.mSelection.contains(LLUUID(6)) && refreshed.mSelection.focus() == LLUUID(6));
+    refreshed.mTree->data.erase(refreshed.mTree->data.begin() + 6); // selected UUID disappears
+    refreshed.mTree->dirty = true; refreshed.sync(3);
+    assert(refreshed.mSelection.ids().empty());
+    // A filter change while refresh is throttled resets scroll even on the later rebuild.
+    refreshed.mNext = 10; refreshed.mV.filter = "wardrobe"; refreshed.mV.scroll.first = 4;
+    refreshed.sync(4); assert(refreshed.mV.scroll.first == 0 && refreshed.mResetScroll);
+    std::reverse(refreshed.mTree->data.begin(), refreshed.mTree->data.end());
+    refreshed.sync(11); assert(refreshed.mV.scroll.first == 0 && !refreshed.mResetScroll);
+    std::cout << "Actual Inventory keyboard / pointer / drag threshold / refresh fixtures PASS\n";
+}

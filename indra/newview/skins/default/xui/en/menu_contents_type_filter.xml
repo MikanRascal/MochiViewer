@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<toggleable_menu
+ layout="topleft"
+ left="0"
+ bottom="0"
+ mouse_opaque="false"
+ name="menu_contents_type_filter"
+ visible="false">
+  <menu_item_check
+   label="All types"
+   layout="topleft"
+   name="type_all">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="all" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="all" />
+  </menu_item_check>
+  <menu_item_separator
+   layout="topleft" />
+  <menu_item_check
+   label="Scripts"
+   layout="topleft"
+   name="type_scripts">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="scripts" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="scripts" />
+  </menu_item_check>
+  <menu_item_check
+   label="Notecards"
+   layout="topleft"
+   name="type_notecards">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="notecards" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="notecards" />
+  </menu_item_check>
+  <menu_item_check
+   label="Objects"
+   layout="topleft"
+   name="type_objects">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="objects" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="objects" />
+  </menu_item_check>
+  <menu_item_check
+   label="Textures"
+   layout="topleft"
+   name="type_textures">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="textures" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="textures" />
+  </menu_item_check>
+  <menu_item_check
+   label="Snapshots"
+   layout="topleft"
+   name="type_snapshots">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="snapshots" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="snapshots" />
+  </menu_item_check>
+  <menu_item_check
+   label="Sounds"
+   layout="topleft"
+   name="type_sounds">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="sounds" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="sounds" />
+  </menu_item_check>
+  <menu_item_check
+   label="Animations"
+   layout="topleft"
+   name="type_animations">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="animations" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="animations" />
+  </menu_item_check>
+  <menu_item_check
+   label="Gestures"
+   layout="topleft"
+   name="type_gestures">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="gestures" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="gestures" />
+  </menu_item_check>
+  <menu_item_check
+   label="Landmarks"
+   layout="topleft"
+   name="type_landmarks">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="landmarks" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="landmarks" />
+  </menu_item_check>
+  <menu_item_check
+   label="Clothing"
+   layout="topleft"
+   name="type_clothing">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="clothing" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="clothing" />
+  </menu_item_check>
+  <menu_item_check
+   label="Body parts"
+   layout="topleft"
+   name="type_bodyparts">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="bodyparts" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="bodyparts" />
+  </menu_item_check>
+  <menu_item_check
+   label="Materials"
+   layout="topleft"
+   name="type_materials">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="materials" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="materials" />
+  </menu_item_check>
+  <menu_item_check
+   label="Settings"
+   layout="topleft"
+   name="type_settings">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="settings" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="settings" />
+  </menu_item_check>
+  <menu_item_check
+   label="Calling cards"
+   layout="topleft"
+   name="type_callingcards">
+    <on_click
+     function="Contents.TypeFilter"
+     parameter="callingcards" />
+    <on_check
+     function="Contents.TypeFilter.Check"
+     parameter="callingcards" />
+  </menu_item_check>
+</toggleable_menu>

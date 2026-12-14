@@ -1,0 +1,258 @@
+#version 460
+// vkclean -- LIGHTWEIGHT SPATIAL UPSCALER (RenderVKUpscaler 12..16; AMD FSR 1 EASU, MIT).
+// 12-tap edge-adaptive directional Lanczos-2 filter with shared-memory LDS input tile caching
+// (fetches, sanitizes, and computes easuLuma once per input texel instead of 12x per output
+// pixel -- up to 12x fewer texture fetches per 8x8 output WG) and mediump filter weights.
+// Variants:
+//   default       : linear HDR mSceneHdr -> mHdr (rgba16f, Reinhard luma, alpha preserved)
+//   -DUPSCALE_LDR : AMD FSR 1 order post-AA LDR mSpatialLdrSrc -> mFinalColor (rgba8, 4 B/px)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uSrc;
+#ifdef UPSCALE_LDR
+layout(rgba8, set = 0, binding = 1) writeonly uniform image2DArray uDst;
+#else
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2DArray uDst;
+#endif
+
+layout(push_constant) uniform Push {
+    uvec2 srcSize;
+    uvec2 dstSize;
+    vec2  invSrc;
+    vec2  invDst;
+    uint  viewLayer;
+    uint  pad0, pad1, pad2;
+} pc;
+
+// Bounding source texel tile for an 8x8 output WG (upscaling ratio src/dst <= 1.0 => span <= 11 <= 12).
+shared vec4 sRgbL[12][12];   // .rgb = sanitized color, .w = easuLuma(rgb)
+#ifndef UPSCALE_LDR
+shared float sAlpha[12][12];
+#endif
+
+vec3 sanitize(vec3 c)
+{
+#ifdef UPSCALE_LDR
+    return clamp(c, vec3(0.0), vec3(1.0));
+#else
+    return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : clamp(c, vec3(0.0), vec3(65000.0));
+#endif
+}
+
+// Perceptual luma in [0, 1] (Reinhard-compressed in HDR so bright highlights do not dominate gradients).
+float easuLuma(vec3 c)
+{
+    float y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+#ifdef UPSCALE_LDR
+    return y;
+#else
+    return y / (1.0 + y);
+#endif
+}
+
+void easuSet(inout mediump vec2 dir, inout mediump float len, mediump vec2 pp,
+             bool biS, bool biT, bool biU, bool biV,
+             mediump float lA, mediump float lB, mediump float lC, mediump float lD, mediump float lE)
+{
+    mediump float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w =        pp.x  * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) *        pp.y;
+    if (biV) w =        pp.x  *        pp.y;
+
+    mediump float dc = lD - lC;
+    mediump float cb = lC - lB;
+    mediump float lenX = max(abs(dc), abs(cb));
+    mediump float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) / max(lenX, 1e-5), 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+
+    mediump float ec = lE - lC;
+    mediump float ca = lC - lA;
+    mediump float lenY = max(abs(ec), abs(ca));
+    mediump float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) / max(lenY, 1e-5), 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+
+void easuTap(inout vec3 aC, inout float aW, mediump vec2 off, mediump vec2 dir, mediump vec2 len2,
+             mediump float lob, mediump float clp, vec3 c)
+{
+    mediump vec2 v;
+    v.x = (off.x *  dir.x) + (off.y * dir.y);
+    v.y = (off.x * -dir.y) + (off.y * dir.x);
+    v *= len2;
+    mediump float d2 = min(dot(v, v), clp);
+    // Exact FSR 1 Lanczos-2 polynomial approximation:
+    // (25/16 * (2/5 * x^2 - 1)^2 - (25/16 - 1)) * (lob * x^2 - 1)^2
+    mediump float wB = (2.0 / 5.0) * d2 - 1.0;
+    mediump float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);
+    float w = float(wB * wA);
+    aC += c * w;
+    aW += w;
+}
+
+vec4 fetchDirect(ivec2 coord, ivec2 hi, int layer, out float outAlpha)
+{
+    vec4 t = texelFetch(uSrc, ivec3(clamp(coord, ivec2(0), hi), layer), 0);
+    vec3 rgb = sanitize(t.rgb);
+    outAlpha = t.a;
+    return vec4(rgb, easuLuma(rgb));
+}
+
+void main()
+{
+    const ivec2 hi = ivec2(pc.srcSize) - ivec2(1);
+    const int layer = int(gl_GlobalInvocationID.z + pc.viewLayer);
+    const vec2 scale = vec2(pc.srcSize) * pc.invDst;
+
+    // Workgroup-uniform bounding box in source texels for the 8x8 output tile + 12-tap stencil.
+    const ivec2 wgBase = ivec2(gl_WorkGroupID.xy) * 8;
+    const ivec2 baseMin = ivec2(floor((vec2(wgBase) + 0.5) * scale - 0.5));
+    const ivec2 baseMax = ivec2(floor((vec2(wgBase + ivec2(7)) + 0.5) * scale - 0.5));
+    const ivec2 tileOrigin = baseMin - ivec2(1);
+    const ivec2 tileSpan = baseMax - baseMin + ivec2(4);
+    const bool useLds = (tileSpan.x <= 12 && tileSpan.y <= 12);
+
+    if (useLds)
+    {
+        const uint total = uint(tileSpan.x * tileSpan.y);
+        const uint lid = gl_LocalInvocationIndex;
+        for (uint idx = lid; idx < total; idx += 64u)
+        {
+            const int ly = int(idx / uint(tileSpan.x));
+            const int lx = int(idx - uint(ly) * uint(tileSpan.x));
+            const ivec2 q = clamp(tileOrigin + ivec2(lx, ly), ivec2(0), hi);
+            const vec4 t = texelFetch(uSrc, ivec3(q, layer), 0);
+            const vec3 rgb = sanitize(t.rgb);
+            sRgbL[ly][lx] = vec4(rgb, easuLuma(rgb));
+#ifndef UPSCALE_LDR
+            sAlpha[ly][lx] = t.a;
+#endif
+        }
+        barrier();
+    }
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dstSize.x) || p.y >= int(pc.dstSize.y)) return;
+
+    // Map display pixel centre into source texel-centre space.
+    vec2 pp = (vec2(p) + 0.5) * scale - 0.5;
+    vec2 fp = floor(pp);
+    pp -= fp;
+    const ivec2 base = ivec2(fp);
+
+    // 12-tap EASU stencil:
+    //      b c
+    //    e f g h
+    //    i j k l
+    //      n o
+    vec4 tb, tc, te, tf, tg, th, ti, tj, tk, tl, tn, to;
+#ifndef UPSCALE_LDR
+    float af, ag, aj, ak;
+#endif
+    if (useLds)
+    {
+        const ivec2 lb = base - tileOrigin;
+        tb = sRgbL[lb.y - 1][lb.x    ];
+        tc = sRgbL[lb.y - 1][lb.x + 1];
+        te = sRgbL[lb.y    ][lb.x - 1];
+        tf = sRgbL[lb.y    ][lb.x    ];
+        tg = sRgbL[lb.y    ][lb.x + 1];
+        th = sRgbL[lb.y    ][lb.x + 2];
+        ti = sRgbL[lb.y + 1][lb.x - 1];
+        tj = sRgbL[lb.y + 1][lb.x    ];
+        tk = sRgbL[lb.y + 1][lb.x + 1];
+        tl = sRgbL[lb.y + 1][lb.x + 2];
+        tn = sRgbL[lb.y + 2][lb.x    ];
+        to = sRgbL[lb.y + 2][lb.x + 1];
+#ifndef UPSCALE_LDR
+        af = sAlpha[lb.y    ][lb.x    ];
+        ag = sAlpha[lb.y    ][lb.x + 1];
+        aj = sAlpha[lb.y + 1][lb.x    ];
+        ak = sAlpha[lb.y + 1][lb.x + 1];
+#endif
+    }
+    else
+    {
+        float unusedA;
+        tb = fetchDirect(base + ivec2( 0, -1), hi, layer, unusedA);
+        tc = fetchDirect(base + ivec2( 1, -1), hi, layer, unusedA);
+        te = fetchDirect(base + ivec2(-1,  0), hi, layer, unusedA);
+        tf = fetchDirect(base + ivec2( 0,  0), hi, layer, unusedA);
+#ifndef UPSCALE_LDR
+        af = unusedA;
+#endif
+        tg = fetchDirect(base + ivec2( 1,  0), hi, layer, unusedA);
+#ifndef UPSCALE_LDR
+        ag = unusedA;
+#endif
+        th = fetchDirect(base + ivec2( 2,  0), hi, layer, unusedA);
+        ti = fetchDirect(base + ivec2(-1,  1), hi, layer, unusedA);
+        tj = fetchDirect(base + ivec2( 0,  1), hi, layer, unusedA);
+#ifndef UPSCALE_LDR
+        aj = unusedA;
+#endif
+        tk = fetchDirect(base + ivec2( 1,  1), hi, layer, unusedA);
+#ifndef UPSCALE_LDR
+        ak = unusedA;
+#endif
+        tl = fetchDirect(base + ivec2( 2,  1), hi, layer, unusedA);
+        tn = fetchDirect(base + ivec2( 0,  2), hi, layer, unusedA);
+        to = fetchDirect(base + ivec2( 1,  2), hi, layer, unusedA);
+    }
+
+    mediump vec2 mpp = pp;
+    mediump vec2 dir = vec2(0.0);
+    mediump float len = 0.0;
+    easuSet(dir, len, mpp, true,  false, false, false, tb.w, te.w, tf.w, tg.w, tj.w);
+    easuSet(dir, len, mpp, false, true,  false, false, tc.w, tf.w, tg.w, th.w, tk.w);
+    easuSet(dir, len, mpp, false, false, true,  false, tf.w, ti.w, tj.w, tk.w, tn.w);
+    easuSet(dir, len, mpp, false, false, false, true,  tg.w, tj.w, tk.w, tl.w, to.w);
+
+    mediump float dir2 = dot(dir, dir);
+    bool zro = dir2 < (1.0 / 32768.0);
+    dir = zro ? vec2(1.0, 0.0) : dir * inversesqrt(dir2);
+    len = zro ? 0.0 : len * 0.5;
+    len *= len;
+
+    mediump float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    mediump vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    mediump float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    mediump float clp = 1.0 / lob;
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    easuTap(aC, aW, vec2( 0.0, -1.0) - mpp, dir, len2, lob, clp, tb.rgb);
+    easuTap(aC, aW, vec2( 1.0, -1.0) - mpp, dir, len2, lob, clp, tc.rgb);
+    easuTap(aC, aW, vec2(-1.0,  0.0) - mpp, dir, len2, lob, clp, te.rgb);
+    easuTap(aC, aW, vec2( 0.0,  0.0) - mpp, dir, len2, lob, clp, tf.rgb);
+    easuTap(aC, aW, vec2( 1.0,  0.0) - mpp, dir, len2, lob, clp, tg.rgb);
+    easuTap(aC, aW, vec2( 2.0,  0.0) - mpp, dir, len2, lob, clp, th.rgb);
+    easuTap(aC, aW, vec2(-1.0,  1.0) - mpp, dir, len2, lob, clp, ti.rgb);
+    easuTap(aC, aW, vec2( 0.0,  1.0) - mpp, dir, len2, lob, clp, tj.rgb);
+    easuTap(aC, aW, vec2( 1.0,  1.0) - mpp, dir, len2, lob, clp, tk.rgb);
+    easuTap(aC, aW, vec2( 2.0,  1.0) - mpp, dir, len2, lob, clp, tl.rgb);
+    easuTap(aC, aW, vec2( 0.0,  2.0) - mpp, dir, len2, lob, clp, tn.rgb);
+    easuTap(aC, aW, vec2( 1.0,  2.0) - mpp, dir, len2, lob, clp, to.rgb);
+
+    // Anti-ringing clamp against the 4-tap bilinear neighborhood (eliminates negative-lobe ringing / undershoot).
+    const vec3 min4 = min(min(tf.rgb, tg.rgb), min(tj.rgb, tk.rgb));
+    const vec3 max4 = max(max(tf.rgb, tg.rgb), max(tj.rgb, tk.rgb));
+    const vec3 col = clamp(aC / max(aW, 1e-5), min4, max4);
+
+#ifdef UPSCALE_LDR
+    imageStore(uDst, ivec3(p, layer), vec4(col, 1.0));
+#else
+    const float alpha = mix(mix(af, ag, pp.x), mix(aj, ak, pp.x), pp.y);
+    imageStore(uDst, ivec3(p, layer), vec4(col, alpha));
+#endif
+}

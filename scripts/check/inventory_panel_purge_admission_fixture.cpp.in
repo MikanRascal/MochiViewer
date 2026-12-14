@@ -1,0 +1,135 @@
+// Execute exact production panel methods; selection/model/native I/O are inert.
+#include <array>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+using S32 = int;
+struct LLUUID { unsigned value = 0; static const LLUUID null; bool operator<(LLUUID other) const { return value < other.value; } };
+const LLUUID LLUUID::null{};
+@ADMISSION@
+using Code = LLAdmission::Code;
+struct LLSD { std::map<std::string, int> fields; int& operator[](const char* key) { return fields[key]; } };
+static unsigned notices = 0, confirmations = 0;
+bool inventory_operation_admitted(const LLAdmission& result) { if (result.accepted()) return true; ++notices; return false; }
+struct LLPanel { std::shared_ptr<bool> token = std::make_shared<bool>(true); virtual ~LLPanel() { *token = false; } };
+template<class T> struct LLHandle { T* pointer = nullptr; std::weak_ptr<bool> token; T* get() const { auto alive = token.lock(); return alive && *alive ? pointer : nullptr; } };
+struct LLFolderViewModelItemInventory { LLUUID id; LLUUID getUUID() const { return id; } };
+struct LLFolderViewItem
+{
+    bool selected = true; LLFolderViewModelItemInventory model;
+    explicit LLFolderViewItem(unsigned id) : model{LLUUID{id}} {}
+    bool isSelected() const { return selected; }
+    LLFolderViewModelItemInventory* getViewModelItem() { return &model; }
+};
+struct LLFolderView
+{
+    std::map<unsigned, LLFolderViewItem> rows;
+    mutable unsigned snapshots = 0; unsigned deselections = 0;
+    S32 getSelectedCount() const { S32 count = 0; for (const auto& row : rows) count += row.second.selected; return count; }
+    std::set<LLFolderViewItem*> getSelectionList() const
+    {
+        ++snapshots; std::set<LLFolderViewItem*> result;
+        for (const auto& row : rows) if (row.second.selected) result.insert(const_cast<LLFolderViewItem*>(&row.second));
+        return result;
+    }
+    bool changeSelection(LLFolderViewItem* row, bool selected)
+    { assert(row && !selected); row->selected = selected; ++deselections; return true; }
+};
+struct RootHandle { LLFolderView* value; LLFolderView* get() const { return value; } };
+struct LLInventoryPanel : LLPanel
+{
+    LLFolderView root; RootHandle mFolderRoot{&root};
+    explicit LLInventoryPanel(unsigned count = 3) { for (unsigned id = 1; id <= count; ++id) root.rows.emplace(id, LLFolderViewItem{id}); }
+    LLHandle<LLPanel> getHandle() { return {this, token}; }
+    LLFolderView* getRootFolder() { return mFolderRoot.get(); }
+    LLFolderViewItem* getItemByID(LLUUID id) { auto it = root.rows.find(id.value); return it == root.rows.end() ? nullptr : &it->second; }
+    void purgeSelectedItems();
+    static void callbackPurgeSelectedItems(const LLSD&, const LLSD&, const std::vector<LLUUID>, LLHandle<LLPanel>);
+};
+struct LLInventoryModel { static constexpr int INCLUDE_TRASH = 0; };
+struct Inventory { void countDescendents(LLUUID, int, S32& cats, S32& items) { cats = 0; items = 1; } } gInventory;
+namespace boost { using std::bind; }
+using std::placeholders::_1; using std::placeholders::_2;
+struct LLNotificationsUtil
+{
+    static inline std::function<void(const LLSD&, const LLSD&)> answer;
+    static inline int selected = 0;
+    static int getSelectedOption(const LLSD&, const LLSD&) { return selected; }
+    template<class Fn> static void add(const char*, const LLSD&, const LLSD&, Fn fn) { ++confirmations; answer = std::move(fn); }
+};
+static std::array<Code, 520> outcomes;
+static std::array<unsigned, 520> calls{}, accepted{};
+static unsigned used = 0;
+static std::function<void(LLUUID)> acceptedHook;
+LLAdmission remove_inventory_object(const LLUUID& id, void*)
+{
+    assert(used < outcomes.size()); calls[used] = id.value;
+    const auto code = outcomes[used++];
+    if (code != Code::Accepted) return LLAdmission::refused(code);
+    ++accepted[id.value]; if (acceptedHook) acceptedHook(id);
+    return LLAdmission::admitted(id);
+}
+@METHODS@
+static void reset()
+{
+    outcomes.fill(Code::Accepted); calls.fill(0); accepted.fill(0);
+    used = notices = confirmations = 0; acceptedHook = {};
+    LLNotificationsUtil::answer = {}; LLNotificationsUtil::selected = 0;
+}
+static void suffixAndReplay()
+{
+    reset(); LLInventoryPanel panel;
+    // Use explicit source order: production's visual selection snapshot is a set of row pointers.
+    const std::vector<LLUUID> ids{{1}, {2}, {3}};
+    outcomes[1] = Code::Busy;
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, ids, panel.getHandle());
+    assert(used == 2 && calls[0] == 1 && calls[1] == 2 && accepted[1] == 1 && !accepted[2]);
+    assert(!panel.root.rows.at(1).selected && panel.root.rows.at(2).selected && panel.root.rows.at(3).selected);
+    assert(panel.root.rows.size() == 3 && panel.root.deselections == 1 && notices == 1); // Admission is not model deletion.
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, ids, panel.getHandle());
+    assert(used == 4 && calls[2] == 2 && calls[3] == 3 && accepted[1] == 1 && accepted[2] == 1 && accepted[3] == 1);
+    assert(panel.root.getSelectedCount() == 0); // No automatic accepted-prefix replay or stale reselection.
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, ids, panel.getHandle()); assert(used == 4);
+}
+static void refusalAndWeakLifecycle()
+{
+    for (const auto code : {Code::Busy, Code::AllocationDeferred, Code::Closed, Code::TooLarge, Code::Unavailable})
+    {
+        reset(); LLInventoryPanel panel; outcomes[0] = code;
+        LLInventoryPanel::callbackPurgeSelectedItems({}, {}, {{1}, {2}, {3}}, panel.getHandle());
+        assert(used == 1 && notices == 1 && panel.root.getSelectedCount() == 3 && !panel.root.deselections);
+    }
+    reset(); LLInventoryPanel cancelled; LLNotificationsUtil::selected = 1;
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, {{1}}, cancelled.getHandle()); assert(!used && cancelled.root.getSelectedCount() == 3);
+    reset(); auto destroyed = std::make_unique<LLInventoryPanel>(); auto weak = destroyed->getHandle(); destroyed.reset();
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, {{1}}, weak); assert(!used);
+    reset(); LLInventoryPanel removed;
+    acceptedHook = [&](LLUUID id) { removed.root.rows.erase(id.value); };
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, {{1}, {2}}, removed.getHandle()); assert(used == 2 && removed.root.rows.size() == 1);
+    reset(); auto closing = std::make_unique<LLInventoryPanel>(); weak = closing->getHandle();
+    acceptedHook = [&](LLUUID) { closing.reset(); };
+    LLInventoryPanel::callbackPurgeSelectedItems({}, {}, {{1}, {2}}, weak); assert(used == 1 && !closing);
+}
+static void confirmationBoundAndBinding()
+{
+    reset(); LLInventoryPanel oversized(513); oversized.purgeSelectedItems();
+    assert(notices == 1 && !confirmations && !oversized.root.snapshots && !used && oversized.root.getSelectedCount() == 513);
+    reset(); LLInventoryPanel panel; panel.purgeSelectedItems(); assert(confirmations == 1 && panel.root.snapshots == 1 && !used);
+    LLNotificationsUtil::answer({}, {}); assert(used == 3 && panel.root.getSelectedCount() == 0);
+    reset(); auto gone = std::make_unique<LLInventoryPanel>(); gone->purgeSelectedItems(); gone.reset();
+    LLNotificationsUtil::answer({}, {}); assert(!used);
+    reset(); LLInventoryPanel changed; changed.purgeSelectedItems();
+    for (auto& row : changed.root.rows) row.second.selected = false;
+    changed.root.rows.emplace(4, LLFolderViewItem{4});
+    LLNotificationsUtil::answer({}, {}); assert(!used && changed.root.rows.at(4).selected);
+}
+int main()
+{
+    suffixAndReplay(); refusalAndWeakLifecycle(); confirmationBoundAndBinding();
+    std::cout << "actual purge confirmation/callback source admission, weak lifecycle and selection ownership PASS\n";
+}

@@ -1,0 +1,176 @@
+// Actual production bodies; explicit inventory/helper/attachment/UI/clock boundaries.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+#include <boost/function.hpp>
+#include <boost/bind/bind.hpp>
+using U32=unsigned;using U64=unsigned long long;using S32=int;
+using nullary_func_t=boost::function<void()>;
+using namespace boost::placeholders;
+void no_op(){}
+#define LL_DEBUGS(...) std::cerr
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+static int allocationFault=-1;
+void*operator new(std::size_t n){if(allocationFault==0){allocationFault=-1;throw std::bad_alloc();}if(allocationFault>0)--allocationFault;if(auto*p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,std::size_t)noexcept{std::free(p);}
+struct LLUUID{unsigned value=0;static const LLUUID null;bool isNull()const{return !value;}bool notNull()const{return value;}void setNull(){value=0;}void generate(){static unsigned n=1000;value=++n;}bool operator==(LLUUID o)const{return value==o.value;}bool operator!=(LLUUID o)const{return value!=o.value;}bool operator<(LLUUID o)const{return value<o.value;}};
+std::ostream&operator<<(std::ostream&out,LLUUID id){return out<<id.value;}
+const LLUUID LLUUID::null{};
+using uuid_vec_t=std::vector<LLUUID>;
+@ADMISSION@
+static double clockSeconds=0;
+struct LLTimer{double expiry=0;void setTimerExpirySec(float delay){expiry=clockSeconds+delay;}bool hasExpired()const{return clockSeconds>=expiry;}};
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}template<class U>LLPointer(const LLPointer<U>&p):std::shared_ptr<T>(p){}LLPointer&operator=(T*p){this->reset(p);return*this;}operator T*()const{return this->get();}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+struct LLSD{std::map<std::string,LLSD>fields;std::string text;LLUUID uuid;int integer=0;LLSD&operator[](const std::string&key){return fields[key];}const LLSD&operator[](const std::string&key)const{static const LLSD empty;auto i=fields.find(key);return i==fields.end()?empty:i->second;}LLSD&operator=(const char*s){text=s;return*this;}LLSD&operator=(LLUUID id){uuid=id;return*this;}LLUUID asUUID()const{return uuid;}};
+namespace LLAssetType{enum EType{AT_CLOTHING,AT_BODYPART,AT_OBJECT,AT_LINK};}
+namespace LLWearableType{using EType=int;}
+namespace LLFolderType{enum{FT_TRASH=3};}
+struct Permissions{LLUUID getOwner()const{return {1};}};
+struct LLViewerInventoryItem{
+    LLUUID id,parent{1},linked;LLAssetType::EType type=LLAssetType::AT_CLOTHING;int wearableType=1;
+    LLUUID getUUID()const{return id;}LLUUID getLinkedUUID()const{return linked;}int getWearableType()const{return wearableType;}
+    LLAssetType::EType getType()const{return type;}bool getIsLinkType()const{return type==LLAssetType::AT_LINK;}
+    Permissions getPermissions()const{return{};}std::string getName()const{return "fixture-item";}
+};
+struct LLInventoryModel{using cat_array_t=std::vector<int>;using item_array_t=std::vector<LLPointer<LLViewerInventoryItem>>;};
+struct Model{
+    std::map<LLUUID,LLPointer<LLViewerInventoryItem>>items;LLInventoryModel::item_array_t links;LLInventoryModel::cat_array_t cats;std::set<LLUUID>linked;
+    LLViewerInventoryItem*getItem(LLUUID id){auto i=items.find(id);return i==items.end()?nullptr:i->second.get();}
+    LLUUID getRootFolderID()const{return{1};}LLUUID getLibraryRootFolderID()const{return{2};}LLUUID findCategoryUUIDForType(int)const{return{3};}
+    bool isObjectDescendentOf(LLUUID id,LLUUID root){auto*item=getItem(id);return item&&(item->parent==root||(root==LLUUID{1}&&item->parent==LLUUID{99}));}
+    void getDirectDescendentsOf(LLUUID,LLInventoryModel::cat_array_t*&c,LLInventoryModel::item_array_t*&i){c=&cats;i=&links;}
+    void add(unsigned id,LLAssetType::EType type=LLAssetType::AT_CLOTHING,unsigned parent=1,int wt=1){auto*p=new LLViewerInventoryItem;p->id={id};p->type=type;p->parent={parent};p->wearableType=wt;items[p->id]=p;}
+}gInventory;
+struct Agent{LLUUID getID()const{return{1};}}gAgent;
+struct Wearables{bool loaded=true,canAdd=true;int count=0;LLUUID last{40};bool areWearablesLoaded()const{return loaded;}bool canAddWearable(int)const{return canAdd;}int getWearableCount(int)const{return count;}LLUUID getWearableItemID(int,int)const{return last;}}gAgentWearables;
+static bool gDisconnected=false;static bool exiting=false;
+struct LLApp{static bool isExiting(){return exiting;}};
+struct rlv_handler_t{static bool isEnabled(){return false;}};
+enum{RLV_WEAR_REPLACE,RLV_WEAR_ADD};bool rlvPredCanWearItem(LLViewerInventoryItem*,int){return true;}bool rlvPredCanRemoveItem(const LLViewerInventoryItem*){return true;}
+struct LLViewerJointAttachment{};
+static unsigned notices=0,appearanceUpdates=0,bakes=0,edits=0,starts=0,stops=0;
+struct Notification{LLUUID id;std::function<bool(const LLSD&,const LLSD&)>fn;LLSD payload;LLUUID getID()const{return id;}};
+using LLNotificationPtr=std::shared_ptr<Notification>;
+struct LLNotifications{std::map<LLUUID,LLNotificationPtr>live;static LLNotifications&instance(){static LLNotifications n;return n;}LLNotificationPtr find(LLUUID id){auto i=live.find(id);return i==live.end()?nullptr:i->second;}void cancel(LLNotificationPtr p){live.erase(p->id);}};
+struct LLNotificationsUtil{static int getSelectedOption(const LLSD&,const LLSD&r){return r.integer;}static LLNotificationPtr add(const char*,const LLSD&,const LLSD&payload,bool(*fn)(const LLSD&,const LLSD&)){auto p=std::make_shared<Notification>();p->id.generate();p->payload=payload;p->fn=fn;LLNotifications::instance().live[p->id]=p;++notices;return p;}};
+static bool inventory_operation_admitted(const LLAdmission&a){if(!a.accepted())++notices;return a.accepted();}
+void selfStartPhase(const std::string&){++starts;}void selfStopPhase(const std::string&){++stops;}static const char*self_av_string(){return "fixture";}
+void edit_wearable_and_customize_avatar(LLUUID){++edits;}
+template<class Fn>void doOnIdleOneTime(Fn fn){fn();} // deliberately synchronous boundary stresses destructor reentry
+@CALLBACKS@
+struct LLAppearanceMgr{
+    void cleanupMutationSources() {} // separately extracted mutation-family boundary
+
+    @API@
+    @FIELDS@
+    @CATEGORY_STATE@
+    bool mIsInUpdateAppearanceFromCOF=false,mOutstandingAppearanceBakeRequest=false,mRerequestAppearanceBake=false,mAppearanceUpdateQueued=false,mAppearanceAdmissionPaused=false;
+    U32 mAppearanceAdmissionAllocationAttempts=0;
+    LLUUID mCOFID{99};
+    static inline bool mActive=true;static inline LLAppearanceMgr*current=nullptr;
+    LLAppearanceMgr(){current=this;mActive=true;}~LLAppearanceMgr(){mActive=false;cleanup();}
+    static bool instanceExists(){return current&&mActive;}static LLAppearanceMgr&instance(){return*current;}
+    LLUUID getCOF()const{return mCOFID;}bool isLinkedInCOF(LLUUID id){return gInventory.linked.count(id);}
+    void cleanup();void updateAppearanceFromCOF(bool,bool,nullary_func_t fn){++appearanceUpdates;if(fn)fn();}void requestServerAppearanceUpdate(){++bakes;}
+};
+enum class OpKind{Copy,Remove,Link};
+struct Pending{LLPointer<LLInventoryCallback>cb;LLUUID requested;OpKind kind;};
+struct Backend{
+    LLAdmission::Code copy=LLAdmission::Code::Busy,remove=LLAdmission::Code::Busy,link=LLAdmission::Code::Busy,attach=LLAdmission::Code::Busy;
+    unsigned copyCalls=0,removeCalls=0,linkCalls=0,attachCalls=0,copySends=0,removeSends=0,linkSends=0,attachSends=0;
+    bool waitingHuman=false,receiptOwned=false;
+    std::vector<Pending>pending;const LLInventoryCallback*lastCallback=nullptr;
+}backend;
+LLAdmission copy_inventory_item(LLUUID,LLUUID,LLUUID id,LLUUID,const std::string&,const LLPointer<LLInventoryCallback>&cb){++backend.copyCalls;backend.lastCallback=cb.get();if(backend.copy!=LLAdmission::Code::Accepted)return LLAdmission::refused(backend.copy);++backend.copySends;backend.pending.push_back({cb,id,OpKind::Copy});return LLAdmission::admitted();}
+LLAdmission remove_inventory_item(LLUUID id,const LLPointer<LLInventoryCallback>&cb,bool){++backend.removeCalls;backend.lastCallback=cb.get();if(backend.remove!=LLAdmission::Code::Accepted)return LLAdmission::refused(backend.remove);++backend.removeSends;backend.pending.push_back({cb,id,OpKind::Remove});return LLAdmission::admitted();}
+LLAdmission link_inventory_object(LLUUID,LLUUID id,const LLPointer<LLInventoryCallback>&cb){++backend.linkCalls;backend.lastCallback=cb.get();if(backend.link!=LLAdmission::Code::Accepted)return LLAdmission::refused(backend.link);++backend.linkSends;backend.pending.push_back({cb,id,OpKind::Link});return LLAdmission::admitted();}
+LLAdmission try_rez_attachment(LLViewerInventoryItem*,LLViewerJointAttachment*,bool){++backend.attachCalls;if(backend.receiptOwned){backend.receiptOwned=false;return LLAdmission::admitted();}if(backend.attach!=LLAdmission::Code::Accepted)return LLAdmission::refused(backend.attach);++backend.attachSends;return LLAdmission::admitted();}
+LLAdmission try_rez_attachment(const LLUUID& id,LLViewerJointAttachment* point,bool replace){if(!gInventory.getItem(id)&&!backend.receiptOwned)return LLAdmission::refused(LLAdmission::Code::Unavailable);return try_rez_attachment(gInventory.getItem(id),point,replace);}
+bool attachment_rez_waiting_for_user(const LLUUID&){return backend.waitingHuman;}bool attachment_rez_has_admission(const LLUUID&){return backend.receiptOwned;}
+@STATES@
+@METHODS@
+struct Counter:LLInventoryCallback{
+    std::vector<LLUUID>fired;bool throws=false;std::function<void()>onDestroy;
+    void fire(const LLUUID&id)override{fired.push_back(id);if(throws)throw std::bad_alloc();}
+    ~Counter(){if(onDestroy)onDestroy();}
+};
+static void tick(LLAppearanceMgr&mgr){clockSeconds+=0.26;mgr.serviceItemWearAdmissions();}
+static Pending deliver(unsigned result){assert(!backend.pending.empty());auto p=backend.pending.front();backend.pending.erase(backend.pending.begin());if(result&&p.kind==OpKind::Link)gInventory.linked.insert(p.requested);p.cb->fire({result});return p;}
+static void answer(LLUUID id,bool yes){auto p=LLNotifications::instance().find(id);assert(p);LLSD n,r;n["id"]=id;n["payload"]=p->payload;r.integer=yes?0:1;p->fn(n,r);LLNotifications::instance().live.erase(id);}
+static void reset(){allocationFault=-1;backend={};gInventory={};gAgentWearables={};LLNotifications::instance().live.clear();gDisconnected=exiting=false;clockSeconds=0;}
+int main(){
+    using Code=LLAdmission::Code;
+    // Source admission owns whole immutable IDs/cb before ANY producer/model action.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10);LLPointer<Counter> cb=new Counter;uuid_vec_t ids{{10}};
+        assert(mgr.tryWearItemsOnAvatar(ids,true,false,cb,8192).accepted());assert(mgr.mItemWearCount==1&&cb.use_count()==2);
+        assert(!backend.copyCalls&&!backend.removeCalls&&!backend.linkCalls&&!backend.attachCalls);assert(mgr.mItemWearBudget->bytes>=8192);
+        auto original=mgr.mItemWearJobs[mgr.mItemWearHead];ids[0]={22};assert(original->ids[0]==LLUUID{10});
+        const auto token=original->id;assert(mgr.tryWearItemOnAvatar({10},true,false,cb,8192).id()==token);assert(mgr.mItemWearCount==1);
+        assert(mgr.tryWearItemOnAvatar({10},true,false,cb,9000).code()==Code::Busy);
+        tick(mgr);assert(backend.linkCalls==1&&backend.linkSends==0&&mgr.mItemWearCount==1);auto receipt=backend.lastCallback;
+        tick(mgr);assert(backend.lastCallback==receipt&&backend.linkCalls==2&&backend.linkSends==0);
+        backend.link=Code::Accepted;tick(mgr);assert(backend.linkSends==1);tick(mgr);assert(backend.linkSends==1);deliver(99);tick(mgr);tick(mgr);
+        assert(cb->fired.size()==1&&mgr.mItemWearCount==0);original.reset();assert(mgr.mItemWearBudget->bytes==0);}
+    // Count/full bytes refusal borrows source. No pre-admission COF or callback destruction.
+    reset();{LLAppearanceMgr mgr;for(unsigned i=0;i<LLAppearanceMgr::MAX_ITEM_WEAR_JOBS;++i)assert(mgr.tryWearItemOnAvatar({i+10},false,false).accepted());
+        LLPointer<Counter> cb=new Counter;const auto before=cb.use_count();const auto refused=mgr.tryWearItemOnAvatar({99},false,false,cb);assert(refused.code()==Code::Busy&&cb.use_count()==before);
+        assert(mgr.tryWearItemOnAvatar({99},false,false,cb,32*1024*1024).code()==Code::TooLarge);assert(!backend.linkCalls);}
+    // Source allocation failure atomically refuses; source cb never taken on failure.
+    unsigned oom=0,accepted=0;
+    for(int fault=0;fault<12;++fault){reset();LLAppearanceMgr mgr;LLPointer<Counter> cb=new Counter;uuid_vec_t ids{{10},{11}};allocationFault=fault;auto a=mgr.tryWearItemsOnAvatar(ids,false,false,cb,1024);allocationFault=-1;
+        if(a.accepted()){++accepted;assert(mgr.mItemWearCount==1);}else{++oom;assert(a.code()==Code::AllocationDeferred&&mgr.mItemWearCount==0&&cb.use_count()==1);}
+        assert(!backend.copyCalls&&!backend.linkCalls);}
+    assert(oom&&accepted);
+    // A confirmed library copy survives later Busy and no accepted prefix is copied/linked again.
+    reset();{LLAppearanceMgr mgr;gInventory.add(20,LLAssetType::AT_CLOTHING,2);gInventory.add(21);LLPointer<Counter> cb=new Counter;
+        assert(mgr.tryWearItemsOnAvatar({{20},{21}},false,false,cb).accepted());backend.copy=Code::Accepted;tick(mgr);assert(backend.copySends==1);gInventory.add(30);deliver(30);
+        tick(mgr);auto source=mgr.mItemWearJobs[mgr.mItemWearHead];assert(source->rows[0].resolved==LLUUID{30});tick(mgr);assert(backend.copySends==1&&backend.linkSends==0);
+        backend.link=Code::Accepted;tick(mgr);assert(backend.linkSends==1);deliver(90);backend.link=Code::Busy;tick(mgr);assert(source->cursor==1&&backend.copySends==1&&backend.linkSends==1);
+        backend.link=Code::Accepted;tick(mgr);deliver(91);tick(mgr);tick(mgr);assert(cb->fired.size()==2&&backend.copySends==1&&backend.linkSends==2);}
+    // Remove receipts cannot advance a different step; null means uncertainty, never resend.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10,LLAssetType::AT_BODYPART);gInventory.add(100,LLAssetType::AT_LINK,99);gInventory.add(101,LLAssetType::AT_LINK,99);
+        gInventory.links={gInventory.items[{100}],gInventory.items[{101}]};LLPointer<Counter> cb=new Counter;assert(mgr.tryWearItemOnAvatar({10},false,false,cb).accepted());backend.remove=Code::Accepted;
+        tick(mgr);assert(backend.removeSends==1);auto old=deliver(100);tick(mgr);assert(backend.removeSends==2);old.cb->fire({100});auto source=mgr.mItemWearJobs[mgr.mItemWearHead];assert(source->rows[0].removeCursor==1);
+        deliver(0);tick(mgr);assert(source->uncertain&&source->paused&&backend.removeSends==2&&!backend.linkSends);
+        assert(mgr.tryWearItemOnAvatar({10},false,false,cb).accepted());tick(mgr);assert(backend.removeSends==2&&!backend.linkSends);answer(source->prompt,true);tick(mgr);assert(cb->fired.size()==1&&cb->fired[0].isNull());}
+    // OOM while preparing a removal plan neither pins quota twice nor mutates model.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10,LLAssetType::AT_BODYPART);gInventory.add(100,LLAssetType::AT_LINK,99);gInventory.links={gInventory.items[{100}]};assert(mgr.tryWearItemOnAvatar({10},false,false).accepted());auto source=mgr.mItemWearJobs[mgr.mItemWearHead];auto charge=mgr.mItemWearBudget->bytes;
+        allocationFault=0;tick(mgr);allocationFault=-1;assert(mgr.mItemWearBudget->bytes==charge&&source->rows[0].removals.empty()&&!backend.removeCalls);tick(mgr);assert(source->rows[0].removals.size()==1&&backend.removeCalls==1);}
+    // Real typed attachment ownership; human wait is not an allocation-failure retry loop.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10,LLAssetType::AT_OBJECT);assert(mgr.tryWearItemOnAvatar({10},false,true).accepted());backend.waitingHuman=true;
+        for(unsigned i=0;i<8;++i){tick(mgr);}auto source=mgr.mItemWearJobs[mgr.mItemWearHead];assert(!source->paused&&!source->allocationAttempts&&!backend.attachSends);
+        backend.waitingHuman=false;backend.attach=Code::AllocationDeferred;for(unsigned i=0;i<3;++i)tick(mgr);assert(source->paused);
+        backend.receiptOwned=true;++backend.attachSends;tick(mgr);tick(mgr);assert(mgr.mItemWearCount==0&&backend.attachSends==1);}
+    // Quota survives retired strong owners and graph-destruction reentry.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10);gInventory.linked.insert({10});LLPointer<Counter> cb=new Counter;bool checked=false;
+        cb->onDestroy=[&]{checked=true;assert(mgr.mItemWearBudget->bytes>30*1024*1024);assert(mgr.tryWearItemOnAvatar({22},false,false,{},2*1024*1024).code()==Code::Busy);};
+        assert(mgr.tryWearItemOnAvatar({10},false,false,cb,30*1024*1024).accepted());cb=nullptr;tick(mgr);tick(mgr);assert(checked&&mgr.mItemWearBudget->bytes==0);}
+    reset();{LLAppearanceMgr mgr;gInventory.add(10);gInventory.linked.insert({10});assert(mgr.tryWearItemOnAvatar({10},false,false).accepted());auto retired=mgr.mItemWearJobs[0];tick(mgr);tick(mgr);assert(mgr.mItemWearCount==0&&mgr.mItemWearBudget->count==1);
+        for(unsigned i=0;i+1<LLAppearanceMgr::MAX_ITEM_WEAR_JOBS;++i){assert(mgr.tryWearItemOnAvatar({20+i},false,false).accepted());}assert(mgr.tryWearItemOnAvatar({90},false,false).code()==Code::Busy);retired.reset();assert(mgr.tryWearItemOnAvatar({90},false,false).accepted());}
+    // A consumer callback which throws already ran; never resend its accepted link.
+    reset();{LLAppearanceMgr mgr;gInventory.add(10);LLPointer<Counter> cb=new Counter;cb->throws=true;
+        assert(mgr.tryWearItemOnAvatar({10},false,false,cb).accepted());backend.link=Code::Accepted;tick(mgr);bool threw=false;
+        try{deliver(90);}catch(const std::bad_alloc&){threw=true;}assert(threw&&cb->fired.size()==1);cb->throws=false;tick(mgr);tick(mgr);assert(backend.linkSends==1&&mgr.mItemWearCount==0);}
+    // No destructor creates success when no operation fired, or a terminal failure occurred.
+    reset();{auto before=appearanceUpdates;{LLUpdateAppearanceOnDestroy cb;}assert(appearanceUpdates==before+1); // no-op COF pass still updates
+        before=appearanceUpdates;{LLUpdateAppearanceOnDestroy cb;cb.fire({10});cb.fire({});}assert(appearanceUpdates==before);
+        {LLUpdateAppearanceOnDestroy cb;cb.cancel();}assert(appearanceUpdates==before);
+        {LLUpdateAppearanceOnDestroy cb;cb.fire({10});}assert(appearanceUpdates==before+1);
+        before=appearanceUpdates;{LLUpdateAppearanceAndEditWearableOnDestroy cb({10});}assert(appearanceUpdates==before+1);
+        {LLUpdateAppearanceAndEditWearableOnDestroy cb({10});cb.fire({});}assert(appearanceUpdates==before+1);
+        {LLUpdateAppearanceAndEditWearableOnDestroy cb({10});cb.fire({10});}assert(appearanceUpdates==before+2);
+        auto bake=bakes;{LLRequestServerAppearanceUpdateOnDestroy cb;}assert(bakes==bake+1);{LLRequestServerAppearanceUpdateOnDestroy cb;cb.fire({});}assert(bakes==bake+1);{LLRequestServerAppearanceUpdateOnDestroy cb;cb.fire({10});}assert(bakes==bake+2);}
+    std::cout<<"PASS actual typed wear batch ownership, receipts, bounded quota/lifetime and destructor effects\n";
+}

@@ -1,0 +1,103 @@
+// Inserted after the real policy definitions in the existing CPU boundary fixture.
+static void testRetryTimerOrder()
+{
+    const std::vector<unsigned> deadlines = {1, 3, 2, 7, 4, 8, 5, 10, 9, 6};
+    {
+        HttpRetryQueue queue;
+        std::vector<HttpOpRequest::ptr_t> owners;
+        owners.reserve(HttpRetryQueue::CAPACITY + 1);
+        for (unsigned index = 0; index <= HttpRetryQueue::CAPACITY; ++index)
+        {
+            auto op = request(index);
+            op->mPolicyRetryAt = HttpRetryQueue::CAPACITY - index;
+            owners.push_back(op);
+        }
+        failCount = 1; // heap mutation, saturation and draining must not allocate
+        for (unsigned index = 0; index < HttpRetryQueue::CAPACITY; ++index)
+            assert(queue.push(owners[index]));
+        assert(!queue.push(owners.back()) && queue.size() == HttpRetryQueue::CAPACITY);
+        for (unsigned deadline = 1; deadline <= HttpRetryQueue::CAPACITY; ++deadline)
+        {
+            assert(queue.top()->mPolicyRetryAt == deadline);
+            queue.pop();
+        }
+        assert(failCount == 1 && queue.empty());
+        assert(queue.push(owners.back()));
+        assert(queue.top() == owners.back() && failCount == 1);
+        failCount = 0;
+    }
+    {
+        HttpRetryQueue queue;
+        for (unsigned deadline : deadlines)
+        {
+            auto op = request(deadline);
+            op->mPolicyRetryAt = deadline;
+            queue.push(op);
+        }
+        for (unsigned deadline = 1; deadline <= 10; ++deadline)
+        {
+            assert(queue.top()->mPolicyRetryAt == deadline);
+            queue.pop();
+        }
+        assert(queue.empty());
+    }
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        auto future = request(99);
+        future->mPolicyRetryAt = clockUsec + 10000000;
+        policy.mClasses[0]->mRetryQueue.push(future);
+        auto ready = request(100);
+        policy.addOp(ready);
+        unsigned readyStarts = 0, retryRun = 0;
+        for (unsigned turn = 0; turn < 100; ++turn)
+        {
+            auto due = request(turn + 200);
+            due->mPolicyRetryAt = clockUsec;
+            policy.mClasses[0]->mRetryQueue.push(due);
+            service.transport.active[0] = 0;
+            policy.processReadyQueue();
+            HttpOpRequest* started = service.transport.started[service.transport.count - 1];
+            assert(started != future.get());
+            if (turn == 0) assert(started == due.get()); // future head must not hide a due retry
+            if (started == ready.get())
+            {
+                assert(retryRun <= 4);
+                retryRun = 0;
+                ++readyStarts;
+                policy.addOp(ready);
+            }
+            else ++retryRun;
+        }
+        assert(readyStarts >= 20 && !future->sends);
+    }
+    // Exercise actual HttpPolicy::cancel at every possible heap position.
+    for (unsigned victim : deadlines)
+    {
+        HttpService service;
+        HttpPolicy policy(&service);
+        std::vector<HttpOpRequest::ptr_t> ops;
+        for (unsigned deadline : deadlines)
+        {
+            auto op = request(deadline);
+            op->mPolicyRetryAt = deadline;
+            policy.mClasses[0]->mRetryQueue.push(op);
+            ops.push_back(op);
+        }
+        const auto canceled = *std::find_if(ops.begin(), ops.end(), [victim](const auto& op)
+            { return op->id == victim; });
+        assert(policy.cancel(canceled->getHandle()));
+        assert(!policy.cancel(canceled->getHandle()) && canceled->cancellations == 1);
+        auto& queue = policy.mClasses[0]->mRetryQueue;
+        assert(std::is_heap(queue.get_container().begin(), queue.get_container().end(), HttpOpRetryCompare{}));
+        for (unsigned deadline = 1; deadline <= 10; ++deadline)
+        {
+            if (deadline == victim) continue;
+            service.transport.active[0] = 0;
+            policy.processReadyQueue();
+            assert(service.transport.started[service.transport.count - 1]->id == deadline);
+        }
+        assert(queue.empty() && !canceled->sends && canceled->completions == 0);
+    }
+    std::cout << "actual retry heap: earliest timer, no future-head starvation, ready fairness, cancel at every position\n";
+}

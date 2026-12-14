@@ -1,0 +1,90 @@
+#include <cassert>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <string>
+#ifdef NET1734_REAL_BOOST
+#include <boost/function.hpp>
+#else
+#include <functional>
+// Callable boundary only; configured real Boost is also exercised separately.
+namespace boost { template<class T>struct function:std::function<T>{using std::function<T>::function;void clear(){*this=function();}}; }
+#endif
+using U32=unsigned;using nullary_func_t=boost::function<void()>;
+static int fault=-1;static bool phaseOOM=false;
+void*operator new(size_t n){if(fault==0){fault=-1;throw std::bad_alloc();}if(fault>0)--fault;if(auto p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
+void operator delete(void*p)noexcept{std::free(p);}void operator delete(void*p,size_t)noexcept{std::free(p);}
+struct LLUUID{int value=0;static const LLUUID null;bool isNull()const{return !value;}bool operator==(LLUUID id)const{return value==id.value;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+struct LLTimer{void setTimerExpirySec(float){};};
+template<class T>struct LLPointer:std::shared_ptr<T>{LLPointer()=default;LLPointer(T*p):std::shared_ptr<T>(p){}template<class U>LLPointer(const LLPointer<U>&p):std::shared_ptr<T>(p){}LLPointer&operator=(T*p){this->reset(p);return*this;}};
+struct LLInventoryCallback{virtual~LLInventoryCallback()=default;virtual void fire(const LLUUID&)=0;};
+namespace LLFolderType{enum{FT_CLOTHING=1,FT_OUTFIT=2};}
+struct LLInventoryCategory{LLUUID id{7};int type=LLFolderType::FT_OUTFIT;LLUUID getUUID()const{return id;}int getPreferredType()const{return type;}}category;
+struct Model{bool present=true;LLInventoryCategory*getCategory(LLUUID id){return present&&id.value?&category:nullptr;}LLUUID findCategoryUUIDForType(int){return{2};}LLUUID getRootFolderID(){return{1};}}gInventory;
+static unsigned starts=0,stops=0,clears=0,loading=0,notices=0;
+void selfStartPhase(const std::string&){if(phaseOOM)throw std::bad_alloc();++starts;}void selfStopPhase(const std::string&){++stops;}void selfClearPhases(){++clears;}
+struct Wearables{void notifyLoadingStarted(){++loading;}}gAgentWearables;
+static bool gDisconnected=false;struct LLApp{static bool isExiting(){return false;}};
+bool inventory_operation_admitted(const LLAdmission&r){if(!r.accepted())++notices;return r.accepted();}
+struct AISAPI{
+    using completion_t=boost::function<void(const LLUUID&)>;
+    static inline bool available=true;static inline LLAdmission::Code next=LLAdmission::Code::Busy;
+    static inline completion_t held;static inline unsigned accepted=0;
+    static bool isAvailable(){return available;}
+    static LLAdmission CopyLibraryCategory(LLUUID,LLUUID,bool,const completion_t& cb)
+    {if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);held=cb;++accepted;return LLAdmission::admitted();}
+};
+struct LLInventoryModelBackgroundFetch{
+    static inline LLAdmission::Code next=LLAdmission::Code::Busy;static inline nullary_func_t held;
+    static LLInventoryModelBackgroundFetch&instance(){static LLInventoryModelBackgroundFetch s;return s;}
+    LLAdmission fetchFolderAndLinks(LLUUID,const nullary_func_t& cb){if(next!=LLAdmission::Code::Accepted)return LLAdmission::refused(next);held=cb;return LLAdmission::admitted();}
+};
+static nullary_func_t legacyHeld;
+void callAfterCategoryFetch(LLUUID,nullary_func_t cb){legacyHeld=cb;}
+class LLAppearanceMgr
+{
+public:
+    @STATE@
+    WearAdmission mWearAdmission;
+    static LLAppearanceMgr&instance(){static LLAppearanceMgr s;return s;}
+    unsigned worn=0,final=0;
+    void wearInventoryCategoryOnAvatar(LLInventoryCategory* cat,bool){if(cat)++worn;}
+    void wearCategoryFinal(LLUUID,bool,bool){++final;}
+    void wearInventoryCategory(LLInventoryCategory*,bool,bool);void admitWearCategory();
+};
+@COPYCB@
+@TRACK@
+void doAppearanceCb(LLPointer<LLInventoryCallback>cb,const LLUUID&id){if(cb)cb->fire(id);}
+@SOURCE@
+@ADMIT@
+int main()
+{
+    auto&mgr=LLAppearanceMgr::instance();
+    mgr.wearInventoryCategory(&category,true,false);assert(mgr.mWearAdmission.pending&&mgr.mWearAdmission.copyCallback&&!starts&&!loading&&!clears&&!stops);
+    auto*original=mgr.mWearAdmission.copyCallback.get();
+    for(unsigned i=0;i<20;++i){mgr.admitWearCategory();assert(mgr.mWearAdmission.copyCallback.get()==original&&!starts&&!stops&&!loading);}
+    AISAPI::next=LLAdmission::Code::Accepted;mgr.admitWearCategory();
+    assert(!mgr.mWearAdmission.pending&&AISAPI::accepted==1&&loading==1&&starts==2&&!stops);
+    AISAPI::held({});AISAPI::held.clear();assert(!mgr.worn&&stops==1);mgr.admitWearCategory();assert(AISAPI::accepted==1);
+    // Three local allocation deferrals pause the same source and callback.
+    AISAPI::next=LLAdmission::Code::AllocationDeferred;mgr.wearInventoryCategory(&category,true,true);original=mgr.mWearAdmission.copyCallback.get();
+    mgr.admitWearCategory();mgr.admitWearCategory();assert(mgr.mWearAdmission.paused&&mgr.mWearAdmission.copyCallback.get()==original&&loading==1&&stops==1);
+    AISAPI::next=LLAdmission::Code::Accepted;phaseOOM=true;mgr.wearInventoryCategory(&category,true,true);phaseOOM=false;
+    assert(!mgr.mWearAdmission.pending&&AISAPI::accepted==2);mgr.admitWearCategory();assert(AISAPI::accepted==2);
+    AISAPI::held({7});AISAPI::held.clear();assert(mgr.worn==1);
+    // AIS outfit read holds the same source intent with no loading before acceptance.
+    auto priorLoading=loading;mgr.wearInventoryCategory(&category,false,false);assert(mgr.mWearAdmission.pending&&loading==priorLoading);
+    LLInventoryModelBackgroundFetch::next=LLAdmission::Code::Accepted;mgr.admitWearCategory();assert(!mgr.mWearAdmission.pending&&loading==priorLoading+1);
+    LLInventoryModelBackgroundFetch::held();LLInventoryModelBackgroundFetch::held.clear();assert(mgr.final==1);
+    AISAPI::available=false;mgr.wearInventoryCategory(&category,false,false);assert(!mgr.mWearAdmission.pending&&legacyHeld);legacyHeld();legacyHeld.clear();assert(mgr.final==2);
+    // Construction faults cannot start/stop phases or lose an unadmitted source.
+    AISAPI::available=true;AISAPI::next=LLAdmission::Code::Busy;
+    for(int i=0;i<8;++i)
+    {
+        auto before=starts;fault=i;mgr.wearInventoryCategory(&category,true,false);fault=-1;
+        assert(mgr.mWearAdmission.pending&&starts==before);mgr.mWearAdmission.copyCallback=nullptr;mgr.mWearAdmission.pending=false;
+    }
+    std::cout<<"actual category wear source admission PASS\n";
+}

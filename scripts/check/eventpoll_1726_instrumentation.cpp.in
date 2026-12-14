@@ -1,0 +1,58 @@
+#include "llnetworkmetrics.h"
+#include <cassert>
+#include <iostream>
+constexpr int CURLE_OPERATION_TIMEDOUT = 28;
+constexpr int HTTP_BAD_GATEWAY = 502, HTTP_GATEWAY_TIME_OUT = 504, HTTP_OK = 200;
+namespace LLCore {
+struct HttpStatus {
+    static constexpr int EXT_CURL_EASY = 0;
+    static inline unsigned constructorCalls = 0;
+    int type, code;
+    explicit HttpStatus(int http): type(http), code(0) { ++constructorCalls; }
+    HttpStatus(int category, int status): type(category), code(status) { ++constructorCalls; }
+    int getType() const { return type; }
+    int getStatus() const { return code; }
+    explicit operator bool() const { return type >= 200 && type < 300; }
+    bool operator==(const HttpStatus& other) const { return type == other.type && code == other.code; }
+};
+}
+struct LLSD {
+    bool array = false;
+    int count = 0;
+    const LLSD& operator[](const char*) const { return *this; }
+    bool isArray() const { return array; }
+    int size() const { return count; }
+};
+// This function is extracted verbatim from production lleventpoll.cpp.
+@CLASSIFY@
+int main()
+{
+    using namespace LLNetworkMetrics;
+    assert(classifyPollEnd(LLCore::HttpStatus(200), {true, 0}) == PollEnd::Empty200);
+    assert(classifyPollEnd(LLCore::HttpStatus(200), {true, 1}) == PollEnd::Events200);
+    assert(classifyPollEnd(LLCore::HttpStatus(200), {false, 0}) == PollEnd::Other);
+    assert(classifyPollEnd(LLCore::HttpStatus(201), {true, 0}) == PollEnd::Other);
+    assert(classifyPollEnd(LLCore::HttpStatus(502), {}) == PollEnd::Http502);
+    assert(classifyPollEnd(LLCore::HttpStatus(504), {}) == PollEnd::Http504);
+    assert(classifyPollEnd(LLCore::HttpStatus(0, 28), {}) == PollEnd::Timeout);
+    assert(classifyPollEnd(LLCore::HttpStatus(0, 56), {}) == PollEnd::Other);
+    const LLCore::HttpStatus timeout(0, 28), quiet502(502), quiet504(504), empty200(200);
+    LLCore::HttpStatus::constructorCalls = 0;
+    for (unsigned i = 0; i < 10000; ++i) {
+        (void)classifyPollEnd(timeout, {});
+        (void)classifyPollEnd(quiet502, {});
+        (void)classifyPollEnd(quiet504, {});
+        (void)classifyPollEnd(empty200, {true, 0});
+    }
+    assert(LLCore::HttpStatus::constructorCalls == 0);
+    Poll poll;
+    pollStart(poll, 100);
+    pollEnd(poll, classifyPollEnd(LLCore::HttpStatus(502), {}), 200);
+    pollStart(poll, 7200);
+    auto gaps = registry().pollGap.take();
+    assert(gaps.count == 1 && gaps.maximum == 7000);
+    assert(registry().pollEnds[static_cast<unsigned>(PollEnd::Http502)].load() == 1);
+    pollCancel(PollCancel::Explicit);
+    assert(registry().pollCancels[static_cast<unsigned>(PollCancel::Explicit)].load() == 1);
+    std::cout << "production eventpoll instrumentation classification and fake-clock metrics passed\n";
+}

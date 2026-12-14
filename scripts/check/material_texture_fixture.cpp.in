@@ -1,0 +1,80 @@
+#include <array>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+using S32=int;using U32=unsigned;constexpr U32 U32_MAX=~0u;
+struct LLUUID{int n=0;static const LLUUID null;bool notNull()const{return n!=0;}void setNull(){n=0;}bool operator==(const LLUUID&r)const{return n==r.n;}};const LLUUID LLUUID::null{};
+@ADMISSION@
+struct LLSD{std::map<std::string,LLSD>data;std::string text;bool b=false;LLSD()=default;LLSD(bool v):b(v){}LLSD(const std::string&s):text(s){}void clear(){data.clear();text.clear();b=false;}LLSD& operator[](const char*k){return data[k];}const LLSD& operator[](const char*k)const{static LLSD empty;auto it=data.find(k);return it==data.end()?empty:it->second;}bool asBoolean()const{return b;}};
+static size_t llAdmissionPayloadBytes(const LLSD&){return 256;}
+template<class T>struct LLPointer{std::shared_ptr<T>p;LLPointer()=default;LLPointer(T*v):p(v){}T*get()const{return p.get();}T*operator->()const{return p.get();}T&operator*()const{return *p;}bool isNull()const{return !p;}LLPointer&operator=(std::nullptr_t){p.reset();return *this;}};
+struct LLImageJ2C{std::string bytes="fake encoded pixels";const char*getData()const{return bytes.data();}int getDataSize()const{return int(bytes.size());}};struct LLViewerFetchedTexture{};
+struct LLImageDataSharedLock{explicit LLImageDataSharedLock(LLImageJ2C*){}};
+namespace LLFolderType{constexpr int FT_TEXTURE=1;}namespace LLInventoryType{constexpr int IT_TEXTURE=1;}namespace LLAssetType{constexpr int AT_TEXTURE=1;}
+struct LLFloaterPerms{static unsigned getNextOwnerPerms(const char*){return 0;}static unsigned getGroupPerms(const char*){return 0;}static unsigned getEveryonePerms(const char*){return 0;}};
+struct LLAgentBenefitsMgr{static LLAgentBenefitsMgr&current(){static LLAgentBenefitsMgr b;return b;}unsigned getTextureUploadCost(LLImageJ2C*)const{return 1;}};
+struct LLResourceUploadInfo{using ptr_t=std::shared_ptr<LLResourceUploadInfo>;virtual~LLResourceUploadInfo()=default;U32 batch=0;size_t extra=0;void setBatchId(U32 n){batch=n;}U32 getBatchId()const{return batch;}void setAdditionalRetainedBytes(size_t n){extra=n;}};
+struct LLNewBufferedResourceUploadInfo:LLResourceUploadInfo
+{
+    using uploadFinish_f=std::function<void(LLUUID,LLSD)>;using uploadFailure_f=std::function<bool(LLUUID,LLSD,std::string)>;uploadFinish_f finish;uploadFailure_f failed;
+    LLNewBufferedResourceUploadInfo(const std::string&,LLUUID,const std::string&,const std::string&,int,int,int,int,unsigned,unsigned,unsigned,unsigned,LLUUID,bool,uploadFinish_f f,uploadFailure_f b):finish(std::move(f)),failed(std::move(b)){}
+};
+struct LLUploadTracker{static LLUploadTracker&instance(){static LLUploadTracker t;return t;}void addItems(U32,int,S32){}};
+struct LLViewerAssetUpload{static bool CheckAdmission(const LLAdmission&a){return a.accepted();}};
+struct LLNotificationsUtil{static void add(const char*,const LLSD&){}};
+#define LL_INFOS(...) std::cerr
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+struct LLMaterialEditor
+{
+    static constexpr S32 UPLOAD_SLOTS=4;
+@SLOT@
+    std::array<LLPointer<LLImageJ2C>,4>images;std::array<LLPointer<LLViewerFetchedTexture>,4>fetched;
+    std::array<LLUUID,4>ids{},current{};std::array<std::string,4>names{{"a","b","c","d"}};
+    std::array<bool,4>mTextureSourceAdmitted{};bool mAdmittingTextures=false,mUploadingTexturesFailure=false;
+    S32 mUploadingTexturesCount=0;U32 mUploadBatch=0;LLUUID mUploadFolder;
+    std::string mMaterialName="fake";LLPointer<LLImageJ2C>mBaseColorAlphaSrc;bool enabled=true,dirty=false;unsigned saves=0;
+    void s0(const LLUUID&id){current[0]=id;}void s1(const LLUUID&id){current[1]=id;}void s2(const LLUUID&id){current[2]=id;}void s3(const LLUUID&id){current[3]=id;}
+    UploadSlot uploadSlot(S32 slot){static constexpr std::array<void(LLMaterialEditor::*)(const LLUUID&),4>setters{{&LLMaterialEditor::s0,&LLMaterialEditor::s1,&LLMaterialEditor::s2,&LLMaterialEditor::s3}};return {&images[slot],&fetched[slot],&ids[slot],&names[slot],current[slot],setters[slot]};}
+    LLSD getKey()const{return {}; }void setEnabled(bool v){enabled=v;}void markChangesUnsaved(U32){dirty=true;}void syncBaseColorAlphaEncode(){}
+    void clearTextures(){for(int s=0;s<4;++s){images[s]=nullptr;ids[s].setNull();}}
+    void saveIfNeeded(){assert(!mAdmittingTextures);if(mUploadingTexturesCount==0)++saves;}
+    LLAdmission saveTexture(S32);void onTextureUploaded(S32,const LLUUID&,const LLSD&);void setFailedToUploadTexture(S32,const std::string&);S32 saveTextures();
+};
+static LLMaterialEditor* active=nullptr;
+struct LLFloaterReg{template<class T>static T*findTypedInstance(const char*,const LLSD&){return active;}};
+static std::vector<LLAdmission::Code>codes;static std::vector<std::shared_ptr<LLNewBufferedResourceUploadInfo>>pending;static unsigned calls=0;static bool synchronous=false,syncFailure=false;
+static LLAdmission upload_new_resource(const LLResourceUploadInfo::ptr_t&info)
+{
+    assert(calls<codes.size());auto code=codes[calls++];if(code!=LLAdmission::Code::Accepted)return LLAdmission::refused(code);
+    auto p=std::dynamic_pointer_cast<LLNewBufferedResourceUploadInfo>(info);assert(p&&p->extra>=768);info->setBatchId(1);
+    if(synchronous){LLSD response;response["success"]=true;if(syncFailure)p->failed({},response,"fake failure");else p->finish({100+int(calls)},response);}else pending.push_back(p);
+    return LLAdmission::admitted();
+}
+@METHODS@
+static void slot(LLMaterialEditor&editor,int n){editor.ids[n]=editor.current[n]={n+1};editor.images[n]=LLPointer<LLImageJ2C>(new LLImageJ2C);}
+static void answer(){LLSD response;response["success"]=true;auto copy=std::move(pending);pending.clear();for(auto&p:copy)p->finish({50},response);}
+int main()
+{
+    LLMaterialEditor editor;active=&editor;slot(editor,0);codes={LLAdmission::Code::Busy};calls=0;
+    assert(editor.saveTextures()==-1&&editor.images[0].get()&&editor.ids[0].notNull()&&editor.mUploadingTexturesCount==0&&editor.enabled&&editor.dirty&&editor.saves==0);
+    codes={LLAdmission::Code::Accepted};calls=0;
+    assert(editor.saveTextures()==1&&editor.mUploadingTexturesCount==1&&editor.mTextureSourceAdmitted[0]&&!editor.enabled&&editor.images[0].get());answer();assert(editor.mUploadingTexturesCount==0&&!editor.images[0].get()&&editor.saves==1);
+    // Synchronous accepted prefix followed by Busy cannot save partial JSON,
+    // recursively call saveIfNeeded, or discard the second source image.
+    LLMaterialEditor partial;active=&partial;slot(partial,0);slot(partial,1);synchronous=true;codes={LLAdmission::Code::Accepted,LLAdmission::Code::Busy};calls=0;
+    assert(partial.saveTextures()==-1&&calls==2&&partial.mUploadingTexturesCount==0&&!partial.images[0].get()&&partial.images[1].get()&&partial.ids[1].notNull()&&partial.saves==0&&partial.enabled&&partial.dirty);
+    codes={LLAdmission::Code::Accepted};calls=0;assert(partial.saveTextures()==0&&calls==1&&!partial.images[1].get()&&partial.saves==0);
+    LLMaterialEditor failed;active=&failed;slot(failed,0);codes={LLAdmission::Code::Accepted};calls=0;syncFailure=true;
+    assert(failed.saveTextures()==-1&&failed.images[0].get()&&failed.ids[0].notNull()&&failed.mUploadingTexturesCount==0&&failed.enabled&&failed.saves==0);
+    LLMaterialEditor asyncPartial;active=&asyncPartial;slot(asyncPartial,0);slot(asyncPartial,1);synchronous=false;syncFailure=false;codes={LLAdmission::Code::Accepted,LLAdmission::Code::Busy};calls=0;
+    assert(asyncPartial.saveTextures()==-1&&asyncPartial.mUploadingTexturesCount==1&&!asyncPartial.enabled);answer();assert(asyncPartial.mUploadingTexturesCount==0&&asyncPartial.images[1].get()&&asyncPartial.enabled&&asyncPartial.saves==0);
+    std::cout<<"actual texture sync/async/refusal/prefix/draft/callback gate cases passed\n";
+}

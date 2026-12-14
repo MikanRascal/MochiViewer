@@ -1,0 +1,194 @@
+// Compiles production classic menu filtering against injected bridge responses, without a viewer.
+#include "ssnewuimenustate.h"
+#include "llinventoryoperation.h"
+#include <algorithm>
+#include <cassert>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <map>
+#include <string>
+#include <vector>
+using U32 = unsigned;
+using S32 = int;
+using LLUUID = int;
+using uuid_vec_t = std::vector<int>;
+using menuentry_vec_t = std::vector<std::string>;
+struct LLView
+{
+    using child_list_t = std::vector<LLView*>;
+    virtual ~LLView() = default;
+    std::string name;
+    bool visible = true, enabled = true, last = true;
+    LLView* parent = nullptr;
+    explicit LLView(std::string value = "") : name(std::move(value)) {}
+    const std::string& getName() const { return name; }
+    bool getVisible() const { return visible; }
+    bool getEnabled() const { return enabled; }
+    bool getLastVisible() const { return last; }
+    void setVisible(bool value) { visible = value; }
+    void setEnabled(bool value) { enabled = value; }
+    void pushVisible(bool value) { last = visible; visible = value; }
+    LLView* getParent() const { return parent; }
+};
+struct LLMenuItemGL : LLView { using LLView::LLView; };
+struct LLMenuItemSeparatorGL : LLMenuItemGL { using LLMenuItemGL::LLMenuItemGL; };
+struct LLMenuGL : LLView
+{
+    child_list_t children;
+    LLMenuItemGL* branch = nullptr;
+    const child_list_t* getChildList() const { return &children; }
+    LLMenuItemGL* getParentMenuItem() const { return branch; }
+    U32 getItemCount() const { return U32(children.size()); }
+    LLMenuItemGL* getItem(int at) { return dynamic_cast<LLMenuItemGL*>(children[size_t(at)]); }
+    void add(LLView& item) { children.push_back(&item); item.parent = this; }
+};
+struct LLMenuItemBranchGL : LLMenuItemGL
+{
+    using LLMenuItemGL::LLMenuItemGL;
+    LLMenuGL submenu;
+    LLMenuGL* getBranch() { submenu.branch = this; return &submenu; }
+};
+// ACTUAL_HIDE_CONTEXT
+struct LLFolderViewItem
+{
+    int id;
+    bool model = true;
+    std::vector<U32> flags;
+    menuentry_vec_t offered, disabled;
+    LLFolderViewItem(int value, menuentry_vec_t entries, menuentry_vec_t blocked = {})
+        : id(value), offered(std::move(entries)), disabled(std::move(blocked)) {}
+    LLFolderViewItem* getViewModelItem() { return model ? this : nullptr; }
+    void buildContextMenu(LLMenuGL& menu, U32 value)
+    {
+        flags.push_back(value);
+        hide_context_entries(menu, offered, disabled);
+    }
+};
+using folder_view_item_deque = std::deque<LLFolderViewItem*>;
+struct Appearance
+{
+    bool allowed = true;
+    uuid_vec_t seen;
+    bool canAddWearables(const uuid_vec_t& ids, bool replace) { assert(!replace); seen = ids; return allowed; }
+};
+struct LLAppearanceMgr
+{
+    static Appearance& instance() { static Appearance value; return value; }
+};
+bool get_selection_item_uuids(folder_view_item_deque& selected, uuid_vec_t& ids)
+{
+    for (auto* item : selected) ids.push_back(item->id);
+    return !selected.empty();
+}
+struct LLFolderViewGroupedItemBridge
+{
+    bool canWearSelected(const uuid_vec_t& ids) const { return !ids.empty(); }
+    void groupFilterContextMenu(folder_view_item_deque&, LLMenuGL&);
+};
+// ACTUAL_GROUP_FILTER
+constexpr U32 ITEM_IN_MULTI_SELECTION = 1;
+constexpr U32 FIRST_SELECTED_ITEM = 2;
+struct LLFolderView
+{
+    using selected_items_t = folder_view_item_deque;
+    selected_items_t mSelectedItems;
+    bool mSingleFolderMode = false;
+    LLFolderViewGroupedItemBridge grouped;
+    LLFolderViewGroupedItemBridge* getFolderViewGroupedItemModel() { return &grouped; }
+    void buildContextMenu(LLMenuGL&, U32) {}
+    void addNoOptions(LLMenuGL*) {}
+    void updateMenuOptions(LLMenuGL*);
+};
+// ACTUAL_UPDATE_MENU
+struct InventorySelectionBridge
+{
+    LLUUID mAnchor = 0;
+    LLMenuGL* options = nullptr;
+    static std::map<int, LLMenuGL*> anchor_menus;
+    static auto create(const uuid_vec_t&, LLUUID anchor)
+    {
+        auto instance = std::make_shared<InventorySelectionBridge>();
+        instance->options = anchor_menus[anchor];
+        return instance;
+    }
+    LLMenuGL* menu() { return options; }
+    // ACTUAL_ANCHOR_ENTRY
+    // ACTUAL_ANCHOR_GATE
+};
+std::map<int, LLMenuGL*> InventorySelectionBridge::anchor_menus;
+int main()
+{
+    LLMenuGL menu;
+    LLMenuItemGL copy("Copy"), cut("Cut"), rename("Rename"), wear("Wearable And Object Wear"), add("Wearable Add");
+    LLMenuItemBranchGL attach("Attach To"), hud("Attach To HUD");
+    LLMenuItemGL slot("Right hand"), hud_slot("Top left");
+    for (auto* item : std::vector<LLView*>{&copy, &cut, &rename, &wear, &add, &attach, &hud}) menu.add(*item);
+    attach.getBranch()->add(slot); hud.getBranch()->add(hud_slot);
+    // The permission engine remains the bridge. Inject its responses and run the actual
+    // classic filtering pass, including FIRST/MULTI flags and whole-set wear restriction.
+    menuentry_vec_t common = {"Copy", "Cut", "Rename", "Wearable And Object Wear", "Wearable Add", "Attach To", "Attach To HUD"};
+    LLFolderViewItem ordinary(11, common), protected_item(12, common, {"Cut", "Copy", "Rename"});
+    LLFolderView root;
+    root.mSelectedItems = {&ordinary, &protected_item};
+    auto& appearance = LLAppearanceMgr::instance();
+    appearance.allowed = false;
+    root.updateMenuOptions(&menu);
+    assert(ordinary.flags.back() == (FIRST_SELECTED_ITEM | ITEM_IN_MULTI_SELECTION));
+    assert(protected_item.flags.back() == ITEM_IN_MULTI_SELECTION);
+    assert(!copy.enabled && !cut.enabled && !rename.enabled);
+    assert(!wear.enabled && !add.enabled && !attach.enabled && !hud.enabled);
+    assert((appearance.seen == uuid_vec_t{11, 12}));
+    // Submenus are separate holder children; hidden root menus are valid projected menus.
+    menu.visible = false;
+    assert(slot.enabled && hud_slot.enabled);
+    assert(!ssnewuiMenuItemAvailable<LLMenuGL>(&slot));
+    assert(!ssnewuiMenuItemAvailable<LLMenuGL>(&hud_slot));
+    attach.enabled = true;
+    assert(ssnewuiMenuItemAvailable<LLMenuGL>(&slot));
+    attach.visible = false;
+    assert(!ssnewuiMenuItemAvailable<LLMenuGL>(&slot));
+    attach.visible = true;
+    slot.enabled = false;
+    assert(!ssnewuiMenuItemAvailable<LLMenuGL>(&slot));
+    // The anchor can be outside the selected set after Ctrl-toggle. Selection-gated create
+    // does not grant creation at a protected/library destination; use its own classic menu.
+    LLMenuGL ordinary_anchor, library_anchor;
+    LLMenuItemBranchGL ordinary_create("create_new"), library_create("create_new");
+    LLMenuItemGL ordinary_new("New Folder"), library_new("New Folder");
+    ordinary_anchor.add(ordinary_create); ordinary_create.getBranch()->add(ordinary_new);
+    library_anchor.add(library_create); library_create.getBranch()->add(library_new);
+    library_create.enabled = false;
+    InventorySelectionBridge::anchor_menus = {{1, &ordinary_anchor}, {2, &library_anchor}};
+    InventorySelectionBridge gate;
+    gate.mAnchor = 1; assert(gate.canCreateAtAnchor("New Folder"));
+    gate.mAnchor = 2; assert(!gate.canCreateAtAnchor("New Folder"));
+    library_create.enabled = true; library_create.visible = false;
+    assert(!gate.canCreateAtAnchor("New Folder"));
+    gate.mAnchor = 3; assert(!gate.canCreateAtAnchor("New Folder"));
+    // All-item copy/cut restrictions survive reversal of mixed bridge order.
+    root.mSelectedItems = {&protected_item, &ordinary};
+    root.updateMenuOptions(&menu);
+    assert(!copy.enabled && !cut.enabled);
+    root.mSelectedItems = {&ordinary}; appearance.allowed = true;
+    root.updateMenuOptions(&menu);
+    assert(ordinary.flags.back() == FIRST_SELECTED_ITEM);
+    assert(copy.enabled && cut.enabled && wear.enabled && attach.enabled);
+    // An asynchronous classic bridge callback retains exactly its operation's owner/UUIDs
+    // after the originating window is gone and another window has a different selection.
+    struct Owner { uuid_vec_t ids; };
+    auto owner = std::make_shared<Owner>(); owner->ids = {11, 12};
+    std::weak_ptr<void> weak = owner;
+    uuid_vec_t used;
+    std::function<void()> delayed = llRetainInventoryOperation(weak, [raw = owner.get(), &used] { used = raw->ids; });
+    owner.reset(); assert(!weak.expired());
+    uuid_vec_t other_window{99};
+    delayed(); assert((used == uuid_vec_t{11, 12}) && other_window == uuid_vec_t{99});
+    delayed = {}; assert(weak.expired());
+    // A classic caller with no opt-in owner keeps its original callback behavior.
+    int calls = 0;
+    auto classic = llRetainInventoryOperation(std::weak_ptr<void>{}, [&calls](int amount) { calls += amount; return calls; });
+    assert(classic(2) == 2);
+    std::cout << "Classic selection filtering / submenu ancestry / delayed snapshot fixtures PASS\n";
+}

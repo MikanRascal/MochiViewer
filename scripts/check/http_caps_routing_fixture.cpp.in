@@ -1,0 +1,122 @@
+// Actual adapter setup and POST expressions; inert adapter captures metadata only.
+#include <cassert>
+#include <cstdint>
+#include <ctime>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+#define _LLCORE_HTTP_COMMON_H_
+#define LLCOREINT__REFCOUNTED_H_
+namespace boost { struct noncopyable {}; }
+namespace LLCore { using HttpTime = std::uint64_t; }
+#include "httpoptions.cpp"
+#include "llseedcapabilities.h"
+using U64 = std::uint64_t;
+using U32 = unsigned;
+struct LLSD
+{
+    int status = 200;
+    std::string method;
+    const LLSD& operator[](const char*) const { return *this; }
+    std::string asString() const { return method; }
+};
+namespace LLCore
+{
+struct HttpRequest { using ptr_t = std::shared_ptr<HttpRequest>; using policy_t = unsigned; static constexpr policy_t DEFAULT_POLICY_ID = 0; };
+struct HttpStatus { int code; explicit HttpStatus(int value) : code(value) {} bool operator==(const HttpStatus& rhs) const { return code == rhs.code; } };
+}
+struct LLAppCoreHttp
+{
+    @POLICIES@
+    unsigned getPolicy(EAppPolicy appPolicy) const { return 100 + appPolicy; }
+};
+struct LLAppViewer
+{
+    static LLAppViewer* instance() { static LLAppViewer viewer; return &viewer; }
+    LLAppCoreHttp& getAppCoreHttp() { static LLAppCoreHttp core; return core; }
+};
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    static constexpr const char* HTTP_RESULTS = "http_result";
+    struct Call { unsigned policy; LLCore::HttpOptions::Priority priority; std::string url; unsigned retries; std::string method; };
+    inline static std::vector<Call> calls;
+    inline static bool answer404 = false;
+    unsigned mPolicy;
+    HttpCoroutineAdapter(const std::string&, unsigned policy) : mPolicy(policy) {}
+    LLSD postAndSuspend(LLCore::HttpRequest::ptr_t, const std::string& url, const LLSD& body,
+                        LLCore::HttpOptions::ptr_t options = std::make_shared<LLCore::HttpOptions>())
+    {
+        calls.push_back({mPolicy, options->getPriority(), url, options->getRetries(), body.method});
+        LLSD result;
+        if (answer404) { result.status = 404; answer404 = false; }
+        return result;
+    }
+    static LLCore::HttpStatus getStatusFromLLSD(const LLSD& result) { return LLCore::HttpStatus(result.status); }
+};
+}
+struct LLApp { static bool isExiting() { return false; } };
+static bool gDisconnected = false;
+static constexpr float CHAT_SESSION_CAP_WAIT_SECS = 20;
+static constexpr int HTTP_NOT_FOUND = 404;
+static std::string agent_chat_session_cap(float) { return "current-fixture"; }
+#define LL_INFOS(...) std::cerr
+#define LL_ENDL '\n'
+@CHATHELPER@
+static void seed(bool agent, bool fallback)
+{
+    LLSeedCapabilities::Client client;
+    client.newSeed(1, 0, agent);
+    auto ticket = client.begin(0, agent);
+    if (fallback)
+    {
+        client.finish(ticket, LLSeedCapabilities::Result::SubsetUnsupported, 1);
+        ticket = client.begin(250001, false);
+        assert(ticket.shape == LLSeedCapabilities::Shape::Full);
+    }
+    assert(ticket);
+    @SEEDSETUP@
+    LLSD result, names;
+    std::string url = "seed-fixture";
+    @SEEDPOST@
+    (void)result;
+}
+static void chat()
+{
+    { @CONFERENCESETUP@
+      @CHATPOST@
+      (void)result;
+    }
+    { @VOICESETUP@
+      @CHATPOST@
+      (void)result;
+    }
+    { @INVITESETUP@
+      @CHATPOST@
+      (void)result;
+    }
+}
+int main()
+{
+    using Adapter = LLCoreHttpUtil::HttpCoroutineAdapter;
+    seed(false, false); seed(true, false); seed(false, true);
+    Adapter::answer404 = true; // Conference failure must not re-ask.
+    chat();
+    assert(Adapter::calls.size() == 7); // three seed roles, three chat setups, one invitation re-ask
+    for (unsigned index = 0; index < Adapter::calls.size(); ++index)
+    {
+        const auto& call = Adapter::calls[index];
+        assert(call.policy == 100 + LLAppCoreHttp::AP_CAPS);
+        assert(call.priority == ((index == 0 || index == 2) ? LLCore::HttpOptions::Priority::Normal : LLCore::HttpOptions::Priority::Critical));
+        assert(call.retries == 0);
+    }
+    assert(Adapter::calls[3].method == "start conference");
+    assert(Adapter::calls[4].method == "start p2p voice");
+    assert(Adapter::calls[5].method == "accept invitation");
+    assert(Adapter::calls[6].method == "accept invitation");
+    for (unsigned index = 3; index < 6; ++index) assert(Adapter::calls[index].url == "chat-fixture");
+    assert(Adapter::calls[6].url == "current-fixture");
+}

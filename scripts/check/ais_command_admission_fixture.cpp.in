@@ -1,0 +1,293 @@
+// Exact production public AIS methods and payload charging, no HTTP implementation.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+#include "llsafeurldisplay.h"
+#if __has_include(<boost/function.hpp>) && __has_include(<boost/bind/bind.hpp>)
+#include <boost/function.hpp>
+#include <boost/bind/bind.hpp>
+static constexpr const char* binderBackend = "Boost";
+#else
+#include <functional>
+// Portable inert dependency for source-only environments without Boost headers.
+// The same fixture can additionally compile against supplied real Boost headers.
+namespace boost
+{
+template<class Signature> struct function : std::function<Signature>
+{
+    using Base = std::function<Signature>;
+    using Base::Base;
+    using Base::operator=;
+    void clear() { Base::operator=(nullptr); }
+};
+template<class Fn, class... Args> auto bind(Fn&& fn, Args&&... args)
+{
+    return std::bind(std::forward<Fn>(fn), std::forward<Args>(args)...);
+}
+namespace placeholders { using namespace std::placeholders; }
+}
+static constexpr const char* binderBackend = "inert std::bind dependency";
+#endif
+using namespace boost::placeholders;
+using S32 = int;
+static bool failAllocation = false;
+void* operator new(std::size_t bytes)
+{
+    if (std::exchange(failAllocation, false)) throw std::bad_alloc();
+    if (auto* value = std::malloc(bytes ? bytes : 1)) return value;
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+struct LLUUID
+{
+    unsigned value = 0;
+    static const LLUUID null;
+    void generate() { static unsigned next = 0; value = ++next; }
+    std::string asString() const { return std::to_string(value); }
+};
+const LLUUID LLUUID::null{};
+using uuid_vec_t = std::vector<LLUUID>;
+@ADMISSION@
+static bool failBodyCopy = false;
+struct LLSD
+{
+    enum Type { TypeUndefined, TypeInteger, TypeMap, TypeArray, TypeString, TypeBinary, TypeURI };
+    using Binary = std::vector<unsigned char>;
+    Type kind = TypeUndefined;
+    int number = 0;
+    std::map<std::string, LLSD> children;
+    std::vector<LLSD> array;
+    std::string text;
+    Binary binary;
+    LLSD() = default;
+    LLSD(LLSD&&) = default;
+    LLSD& operator=(LLSD&&) = default;
+    LLSD(const LLSD& other)
+    {
+        if (failBodyCopy) throw std::bad_alloc();
+        kind = other.kind; number = other.number; children = other.children;
+        array = other.array; text = other.text; binary = other.binary;
+    }
+    LLSD& operator=(const LLSD& other)
+    {
+        LLSD copy(other);
+        *this = std::move(copy);
+        return *this;
+    }
+    LLSD& operator=(int value) { kind = TypeInteger; number = value; return *this; }
+    LLSD& operator[](const char* key) { kind = TypeMap; return children[key]; }
+    // Inert measurement boundary; real private capacities are tested separately
+    // by llsd_retained_fixture.cpp linked against configured llcommon.
+    bool retainedBytes(size_t limit, size_t& charge) const noexcept
+    {
+        const size_t bytes = 128 + text.capacity() + binary.capacity();
+        if (bytes > limit || kind == TypeURI) return false;
+        charge = bytes; return true;
+    }
+    Type type() const { return kind; }
+    size_t size() const { return kind == TypeMap ? children.size() : array.size(); }
+    const std::string& asStringRef() const { return text; }
+    const Binary& asBinary() const { return binary; }
+    auto beginMap() const { return children.begin(); }
+    auto endMap() const { return children.end(); }
+    auto beginArray() const { return array.begin(); }
+    auto endArray() const { return array.end(); }
+};
+@PAYLOAD@
+namespace LLCore
+{
+struct HttpRequest { using ptr_t = std::shared_ptr<HttpRequest>; };
+struct HttpOptions { using ptr_t = std::shared_ptr<HttpOptions>; };
+struct HttpHeaders { using ptr_t = std::shared_ptr<HttpHeaders>; };
+}
+namespace LLCoreHttpUtil
+{
+struct HttpCoroutineAdapter
+{
+    using ptr_t = std::shared_ptr<HttpCoroutineAdapter>;
+    static inline unsigned calls = 0;
+    using Request = LLCore::HttpRequest::ptr_t;
+    using Options = LLCore::HttpOptions::ptr_t;
+    using Headers = LLCore::HttpHeaders::ptr_t;
+    LLSD postAndSuspend(Request, const std::string&, const LLSD&, Options, Headers) { ++calls; return {}; }
+    LLSD putAndSuspend(Request, const std::string&, const LLSD&, Options, Headers) { ++calls; return {}; }
+    LLSD patchAndSuspend(Request, const std::string&, const LLSD&, Options, Headers) { ++calls; return {}; }
+    LLSD getAndSuspend(Request, const std::string&, Options, Headers) { ++calls; return {}; }
+    LLSD deleteAndSuspend(Request, const std::string&, Options, Headers) { ++calls; return {}; }
+    LLSD copyAndSuspend(Request, const std::string&, const std::string, Options, Headers) { ++calls; return {}; }
+};
+}
+struct LLCoprocedureManager
+{
+    @KIND@
+    using CoProcedure_t = boost::function<void(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t&, const LLUUID&)>;
+    @FACTORY@
+    LLAdmission::Code next = LLAdmission::Code::Busy;
+    std::array<CoProcedure_t, 4> accepted;
+    unsigned count = 0;
+    unsigned constructed = 0;
+    bool failConstruct = false;
+    size_t lastBytes = 0;
+    WorkClass lastKind = WorkClass::LocalControl;
+    static LLCoprocedureManager& instance() { static LLCoprocedureManager manager; return manager; }
+    LLAdmission enqueueCoprocedure(const std::string&, const std::string&, WorkClass kind, size_t bytes,
+                                  const CoProcedureFactory& construct)
+    {
+        lastKind = kind;
+        lastBytes = bytes;
+        if (bytes > LL_ADMISSION_BYTE_LIMIT - 4096) return LLAdmission::refused(LLAdmission::Code::TooLarge);
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        ++constructed;
+        if (failConstruct) throw std::bad_alloc();
+        assert(count < accepted.size());
+        accepted[count] = construct();
+        ++count;
+        return LLAdmission::admitted({count});
+    }
+    void complete()
+    {
+        LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            accepted[i](adapter, {i + 1});
+            accepted[i].clear();
+        }
+        count = 0;
+    }
+};
+template<class T> static T llmin(T first, T second) { return std::min(first, second); }
+struct QuietLog { template<class T> QuietLog& operator<<(const T&) { return *this; } } quietLog;
+#define LL_DEBUGS(...) quietLog
+#define LL_INFOS(...) quietLog
+#define LL_WARNS(...) quietLog
+#define LL_ENDL 0
+constexpr S32 MAX_FOLDER_DEPTH_REQUEST = 50;
+@CLASS@
+static bool capAvailable = true;
+std::string AISAPI::getInvCap() { return capAvailable ? "fixture-capability-with-no-server" : ""; }
+std::string AISAPI::getLibCap() { return getInvCap(); }
+void AISAPI::InvokeAISCommandCoro(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t,
+    invokationFn_t invoke, std::string url, LLUUID target, LLSD body,
+    completion_t callback, COMMAND_TYPE)
+{
+    auto adapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>();
+    invoke(adapter, {}, url, body, {}, {}); // inert adapter methods above, never networking
+    if (callback) callback(target);
+}
+void AISAPI::InvokeAISCommandCoroEx(LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t adapter,
+    invokationFn_t invoke, std::string url, LLUUID target, LLSD body,
+    completion_t callback, COMMAND_TYPE type, failure_t)
+{
+    InvokeAISCommandCoro(adapter, invoke, url, target, body, callback, type);
+}
+@METHODS@
+static LLSD payload;
+static const LLUUID target{900};
+static const std::string identifier = "root";
+static const uuid_vec_t children{{901}, {902}};
+struct Events { unsigned fired = 0; unsigned released = 0; };
+struct Owner
+{
+    Events& events;
+    explicit Owner(Events& value) : events(value) {}
+    ~Owner() { ++events.released; }
+};
+int main()
+{
+    using Request = LLAdmission (*)(const AISAPI::completion_t&);
+    const std::array<Request, 16> requests{{
+        [](const auto& cb) { return AISAPI::CreateInventory(target, payload, cb); },
+        [](const auto& cb) { return AISAPI::SlamFolder(target, payload, cb); },
+        [](const auto& cb) { return AISAPI::RemoveCategory(target, cb); },
+        [](const auto& cb) { return AISAPI::RemoveItem(target, cb); },
+        [](const auto& cb) { return AISAPI::PurgeDescendents(target, cb); },
+        [](const auto& cb) { return AISAPI::UpdateCategory(target, payload, cb); },
+        [](const auto& cb) { return AISAPI::UpdateItem(target, payload, cb); },
+        [](const auto& cb) { return AISAPI::CopyLibraryCategory(target, {903}, false, cb); },
+        [](const auto& cb) { return AISAPI::FetchItem(target, AISAPI::INVENTORY, cb); },
+        [](const auto& cb) { return AISAPI::FetchCategoryChildren(target, AISAPI::INVENTORY, false, cb); },
+        [](const auto& cb) { return AISAPI::FetchCategoryChildren(identifier, false, cb); },
+        [](const auto& cb) { return AISAPI::FetchCategoryCategories(target, AISAPI::INVENTORY, false, cb); },
+        [](const auto& cb) { return AISAPI::FetchCategorySubset(target, children, AISAPI::INVENTORY, false, cb); },
+        [](const auto& cb) { return AISAPI::FetchCOF(cb); },
+        [](const auto& cb) { return AISAPI::FetchCategoryLinks(target, cb); },
+        [](const auto& cb) { return AISAPI::FetchOrphans(cb); }
+    }};
+    payload["fixture"] = 42;
+    auto& manager = LLCoprocedureManager::instance();
+    Events events;
+    AISAPI::completion_t callback = [owner = std::make_shared<Owner>(events)](const LLUUID&)
+    { ++owner->events.fired; };
+    unsigned position = 0;
+    for (auto request : requests)
+    {
+        manager.next = LLAdmission::Code::Busy;
+        failBodyCopy = true;
+        const auto copies = manager.constructed;
+        assert(request(callback).code() == LLAdmission::Code::Busy);
+        assert(manager.lastKind == (position++ < 8 ? LLCoprocedureManager::WorkClass::Write : LLCoprocedureManager::WorkClass::Read));
+        assert(manager.constructed == copies && manager.count == 0);
+        manager.next = LLAdmission::Code::Closed;
+        assert(request(callback).code() == LLAdmission::Code::Closed);
+        failBodyCopy = false;
+        capAvailable = false;
+        assert(request(callback).code() == LLAdmission::Code::Unavailable);
+        capAvailable = true;
+        failAllocation = true;
+        assert(request(callback).code() == LLAdmission::Code::AllocationDeferred);
+        assert(!failAllocation && manager.count == 0);
+        manager.next = LLAdmission::Code::Accepted;
+        manager.failConstruct = true;
+        assert(request(callback).code() == LLAdmission::Code::AllocationDeferred);
+        assert(manager.count == 0);
+        manager.failConstruct = false;
+        const auto before = events.fired;
+        assert(request(callback).accepted());
+        assert(events.fired == before && events.released == 0);
+        manager.complete(); manager.complete();
+        assert(events.fired == before + 1 && events.released == 0 && target.value == 900);
+    }
+    failBodyCopy = true;
+    for (unsigned index : {0u, 1u, 5u, 6u})
+    {
+        assert(requests[index](callback).code() == LLAdmission::Code::AllocationDeferred);
+        assert(manager.count == 0 && events.fired == 16);
+    }
+    failBodyCopy = false;
+    payload.kind = LLSD::TypeBinary;
+    payload.children.clear();
+    payload.binary.resize(LL_ADMISSION_BYTE_LIMIT + 1);
+    failBodyCopy = true;
+    assert(AISAPI::CreateInventory(target, payload, callback).code() == LLAdmission::Code::TooLarge);
+    assert(manager.count == 0 && payload.binary.size() == LL_ADMISSION_BYTE_LIMIT + 1);
+    failBodyCopy = false;
+    unsigned failures = 0;
+    AISAPI::failure_t failure = [&failures](S32, const std::string&) { ++failures; };
+    manager.next = LLAdmission::Code::Busy;
+    assert(AISAPI::RemoveCategory(target, callback, failure).code() == LLAdmission::Code::Busy);
+    assert(AISAPI::PurgeDescendents(target, callback, failure).code() == LLAdmission::Code::Busy);
+    assert(failures == 0 && events.fired == 16 && events.released == 0);
+    assert(AISAPI::FetchCategorySubset(target, {}, AISAPI::INVENTORY, false, callback).code()
+           == LLAdmission::Code::Unsupported);
+    payload = LLSD();payload["fixture"]=42;
+    assert(AISAPI::CreateInventory(target,payload,callback).code()==LLAdmission::Code::Busy);
+    const size_t baseBytes=manager.lastBytes;
+    assert(AISAPI::CreateInventory(target,payload,callback,8192).code()==LLAdmission::Code::Busy);
+    assert(manager.lastBytes==baseBytes+8192);
+    assert(AISAPI::CreateInventory(target,payload,callback,SIZE_MAX).code()==LLAdmission::Code::TooLarge);
+    assert(manager.count==0&&events.fired==16&&events.released==0);
+    callback.clear();
+    assert(events.released == 1);
+    std::cout << "production AIS public API PASS: all 16 overloads busy/closed/no-cap/allocation/reservation-before-capture/admitted lifetime ("
+              << binderBackend << ")\n";
+}

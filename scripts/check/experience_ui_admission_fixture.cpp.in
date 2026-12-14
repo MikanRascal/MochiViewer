@@ -1,0 +1,490 @@
+// Production UI controller bodies; cache, LLSD, viewer widgets and HTTP status are inert boundaries.
+#include <algorithm>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+#if __has_include(<boost/function.hpp>) && __has_include(<boost/bind/bind.hpp>)
+#include <boost/function.hpp>
+#include <boost/bind/bind.hpp>
+#else
+namespace boost {
+template<class Signature> struct function : std::function<Signature> {
+    using Base = std::function<Signature>;
+    using Base::Base; using Base::operator=;
+    void clear() { Base::operator=(nullptr); }
+};
+template<class Fn, class... Args> auto bind(Fn&& fn, Args&&... args) {
+    return std::bind(std::forward<Fn>(fn), std::forward<Args>(args)...);
+}
+namespace placeholders { using namespace std::placeholders; }
+}
+#endif
+using namespace boost::placeholders;
+using S32 = int; using U32 = unsigned; using U8 = unsigned char;
+#define LOG_CLASS(...)
+#define LL_WARNS(...) std::cerr
+#define LL_ENDL '\n'
+#define EDIT "edit_"
+#define TF_NAME "name"
+#define TF_DESC "desc"
+#define TF_MRKT "market"
+#define TF_MATURITY "maturity"
+#define IMG_LOGO "logo"
+#define BTN_ENABLE "enable"
+#define BTN_PRIVATE "private"
+#define BTN_SET_GROUP "group"
+#define BTN_SET_LOCATION "location"
+#define BTN_CLEAR_LOCATION "clear"
+#define BTN_EDIT "edit"
+#define BTN_SAVE "save"
+struct LLUUID {
+    unsigned value = 0;
+    static const LLUUID null;
+    bool notNull() const { return value != 0; }
+    bool operator==(LLUUID other) const { return value == other.value; }
+    bool operator!=(LLUUID other) const { return value != other.value; }
+    bool operator<(LLUUID other) const { return value < other.value; }
+    std::string asString() const { return std::to_string(value); }
+};
+const LLUUID LLUUID::null{};
+using uuid_list_t = std::set<LLUUID>;
+@ADMISSION@
+static bool failCopy = false;
+struct LLSD {
+    using map_const_iterator = std::map<std::string, LLSD>::const_iterator;
+    using array_const_iterator = std::vector<LLSD>::const_iterator;
+    std::map<std::string, LLSD> map;
+    std::vector<LLSD> array;
+    std::string text;
+    LLUUID uuid;
+    int integer = 0;
+    LLSD() = default;
+    LLSD(const char* value) : text(value) {}
+    LLSD(const std::string& value) : text(value) {}
+    LLSD(LLUUID value) : uuid(value) {}
+    LLSD(LLSD&&) = default;
+    LLSD& operator=(LLSD&&) = default;
+    LLSD(const LLSD& other) {
+        if (std::exchange(failCopy, false)) throw std::bad_alloc();
+        map = other.map; array = other.array; text = other.text; uuid = other.uuid; integer = other.integer;
+    }
+    LLSD& operator=(const LLSD& other) { LLSD copy(other); *this = std::move(copy); return *this; }
+    LLSD& operator=(const std::string& value) { text = value; return *this; }
+    LLSD& operator=(const char* value) { text = value; return *this; }
+    LLSD& operator=(int value) { integer = value; return *this; }
+    LLSD& operator[](int index) { if (array.size() <= static_cast<unsigned>(index)) array.resize(index + 1); return array[index]; }
+    LLSD& operator[](const std::string& key) { return map[key]; }
+    const LLSD& operator[](const std::string& key) const {
+        static const LLSD missing;
+        const auto found = map.find(key); return found == map.end() ? missing : found->second;
+    }
+    bool has(const std::string& key) const { return map.count(key) != 0; }
+    std::string asString() const { return text; }
+    LLUUID asUUID() const { return uuid; }
+    bool asBoolean() const { return integer != 0; }
+    void append(LLSD value) { array.push_back(std::move(value)); }
+    auto beginMap() const { return map.begin(); } auto endMap() const { return map.end(); }
+    auto beginArray() const { return array.begin(); } auto endArray() const { return array.end(); }
+    void clear() { map.clear(); array.clear(); text.clear(); integer = 0; uuid = {}; }
+};
+template<class T> struct LLHandle {
+    T* ptr = nullptr; std::weak_ptr<int> life;
+    T* get() const { return life.expired() ? nullptr : ptr; }
+    bool isDead() const { return !get(); }
+};
+struct LLUICtrl {
+    bool enabled = true, visible = true;
+    void setEnabled(bool value) { enabled = value; }
+    void setVisible(bool value) { visible = value; }
+};
+struct LLButton : LLUICtrl {};
+struct LLTextBox : LLUICtrl {};
+struct LLLayoutPanel : LLUICtrl {};
+struct LLComboBox : LLUICtrl {};
+struct LLTabContainer : LLUICtrl {
+    unsigned selected = 0;
+    void selectTabByName(const char*) { ++selected; }
+};
+struct LLFloater {
+    std::shared_ptr<int> life = std::make_shared<int>(0);
+    std::map<std::string, LLUICtrl> controls;
+    LLTabContainer tabs;
+    unsigned closes = 0;
+    virtual ~LLFloater() = default;
+    template<class T> LLHandle<T> getDerivedHandle() { return {static_cast<T*>(this), life}; }
+    LLUICtrl* getChildView(const char* name) { return &controls[name]; }
+    template<class T> T* getChild(const char*) { return &tabs; }
+    void closeFloater() { ++closes; }
+};
+struct LLViewerRegion {
+    LLUUID id{1}; std::string capability = "inert-capability-token";
+    LLUUID getRegionID() const { return id; }
+    std::string getCapability(const char*) const { return capability; }
+};
+static LLViewerRegion region;
+struct Agent { LLViewerRegion* current = &region; LLViewerRegion* getRegion() { return current; } } gAgent;
+struct LLScrollListItem {
+    LLSD value; LLSD column;
+    LLScrollListItem* getColumn(int) { return this; }
+    void setValue(const LLSD& v) { column = v; }
+};
+struct LLNameListCtrl {
+    enum { EXPERIENCE = 1 };
+    std::map<LLUUID, LLScrollListItem> rows;
+    void deleteAllItems() { rows.clear(); }
+    void addElement(const LLSD& item) { rows[item["id"].asUUID()].value = item; }
+    LLScrollListItem* getItem(LLUUID id) { auto it = rows.find(id); return it == rows.end() ? nullptr : &it->second; }
+    LLScrollListItem* getItem(const LLSD& value) { return getItem(value.asUUID()); }
+    unsigned getItemCount() const { return rows.size(); }
+    void setCommentText(const std::string&) {}
+};
+struct LLTrans { static std::string getString(const char*) { return "Untitled"; } };
+struct LLPanelExperienceListEditor : LLFloater {
+    uuid_list_t ids;
+    uuid_list_t& mExperienceIds = ids;
+    LLNameListCtrl names;
+    LLNameListCtrl* mItems = &names;
+    unsigned rendered = 0;
+    bool mDetailsErrorReported = false;
+    const uuid_list_t& getExperienceIds() const { return mExperienceIds; }
+    void onItems();
+    static void experienceDetailsCallback(LLHandle<LLPanelExperienceListEditor>, const LLSD&);
+    void onExperienceDetails(const LLSD&);
+    std::string getString(const char* value) { return value; }
+    void checkButtonsEnabled() {}
+    void setExperienceIds(const LLSD& data) {
+        ids.clear(); for (const auto& item : data.array) ids.insert(item.asUUID()); ++rendered;
+    }
+    template<class Fn> void setStickyFunction(Fn) {}
+    void refreshExperienceCounter() {}
+};
+struct LLPanelExperiencePicker { static bool FilterMatching(const LLSD&, LLUUID) { return true; } };
+struct LLPanelRegionInfo : LLFloater {
+    virtual bool postBuild() { return true; }
+    virtual bool refreshFromRegion(LLViewerRegion*) { return true; }
+    virtual bool sendUpdate() { return true; }
+    unsigned disabled = 0;
+    void disableButton(const char*) { ++disabled; }
+    void onBtnSet();
+};
+namespace LLCoreHttpUtil { struct HttpCoroutineAdapter {
+    static inline const std::string HTTP_RESULTS = "http_result";
+    static bool getStatusFromLLSD(const LLSD& status) { return status.asBoolean(); }
+}; }
+static unsigned notices = 0; static bool failNotice = false;
+struct LLNotificationsUtil {
+    template<class... Args> static void add(const std::string&, const LLSD& = {}, Args&&...) {
+        if (std::exchange(failNotice, false)) throw std::bad_alloc();
+        ++notices;
+    }
+    static int getSelectedOption(const LLSD&, const LLSD& response) { return response.integer; }
+};
+struct LLNotifications {
+    static LLNotifications& instance() { static LLNotifications obj; return obj; }
+    bool getTemplate(const std::string&) { return false; }
+};
+struct LLAppViewer {
+    unsigned aborts = 0;
+    static LLAppViewer* instance() { static LLAppViewer obj; return &obj; }
+    void abortQuit() { ++aborts; }
+};
+struct EventPump { unsigned posts = 0; LLSD last; void post(const LLSD& data) { last = data; ++posts; } } permissionEvents;
+struct LLEventPumps {
+    static LLEventPumps& instance() { static LLEventPumps obj; return obj; }
+    EventPump& obtain(const char*) { return permissionEvents; }
+};
+struct LLExperienceCache {
+    using ExperienceGetFn_t = boost::function<void(const LLSD&)>;
+    using CapabilityQuery_t = boost::function<std::string(const std::string&)>;
+    static inline const std::string EXPERIENCE_ID = "experience_id";
+    static inline const std::string NAME = "name";
+    static inline const std::string MISSING = "missing";
+    static inline LLAdmission::Code next = LLAdmission::Code::Busy;
+    static inline LLAdmission::Code nextRead = LLAdmission::Code::Busy;
+    static inline bool cachedRead = false;
+    static inline unsigned readCalls = 0;
+    static inline ExperienceGetFn_t readTerminal;
+    LLAdmission get(LLUUID id, const ExperienceGetFn_t& fn) {
+        ++readCalls;
+        if (nextRead != LLAdmission::Code::Accepted) return LLAdmission::refused(nextRead);
+        if (cachedRead) { LLSD value; value[EXPERIENCE_ID] = id; value["name"] = "Cached name"; fn(value); }
+        else readTerminal = fn;
+        return LLAdmission::admitted();
+    }
+    static inline unsigned calls = 0, accepts = 0;
+    static inline bool throwAdmission = false;
+    static inline ExperienceGetFn_t terminal;
+    static inline LLSD submitted;
+    static inline const ExperienceGetFn_t* borrowed = nullptr;
+    static inline std::string action, capability;
+    static LLExperienceCache& instance() { static LLExperienceCache obj; return obj; }
+    LLAdmission record(const LLSD& payload, const ExperienceGetFn_t& fn) {
+        ++calls; borrowed = &fn;
+        if (std::exchange(throwAdmission, false)) throw std::bad_alloc();
+        if (next != LLAdmission::Code::Accepted) return LLAdmission::refused(next);
+        submitted = payload; terminal = fn; ++accepts;
+        return LLAdmission::admitted({accepts});
+    }
+    LLAdmission updateExperience(const LLSD& payload, const ExperienceGetFn_t& fn) {
+        action = "save"; return record(payload, fn);
+    }
+    LLAdmission setExperiencePermission(LLUUID, const std::string& value, const ExperienceGetFn_t& fn) {
+        action = value; return record({}, fn);
+    }
+    LLAdmission forgetExperiencePermission(LLUUID, const ExperienceGetFn_t& fn) {
+        action = "Forget"; return record({}, fn);
+    }
+    LLAdmission setRegionExperiences(const CapabilityQuery_t& query, const LLSD& payload, const ExperienceGetFn_t& fn) {
+        capability = query("RegionExperiences"); action = "region"; return record(payload, fn);
+    }
+    void insert(const LLSD&) {} void fetch(LLUUID, bool) {}
+};
+struct LLFloaterReg {
+    static inline unsigned opened = 0;
+    static void showInstance(const char*, LLUUID, bool) { ++opened; }
+};
+@CLASS@
+// Unrelated widget rendering/LLFloater vtable methods are explicit boundaries.
+LLFloaterExperienceProfile::LLFloaterExperienceProfile(const LLSD&) : mSaveCompleteAction(NOTHING), mDirty(true), mForceClose(false), mPostEdit(false) { mExperienceId = {7}; }
+LLFloaterExperienceProfile::~LLFloaterExperienceProfile() = default;
+void LLFloaterExperienceProfile::onClose(bool) {}
+void LLFloaterExperienceProfile::refreshExperience(const LLSD& value) { mPackage = value; mDirty = false; mForceClose = false; }
+void LLFloaterExperienceProfile::changeToView() { ++tabs.selected; }
+bool LLPanelRegionExperiences::postBuild() { return true; }
+bool LLPanelRegionExperiences::refreshFromRegion(LLViewerRegion*) { return false; }
+@METHODS@
+
+static LLSD savedResponse() {
+    LLSD result, data; data[LLExperienceCache::EXPERIENCE_ID] = LLUUID{7}; data["edit"] = "original";
+    result["experience_keys"].append(data); result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS] = 1; return result;
+}
+static LLSD regionResponse() {
+    LLSD result; result["allowed"].append(LLUUID{10});
+    result["blocked"].append(LLUUID{20}); result["trusted"].append(LLUUID{30});
+    result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS] = 1; return result;
+}
+static LLSD failedResponse() { LLSD result; result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS] = 0; return result; }
+static void terminal(LLSD result) {
+    // Hold callback independently while it clears its source-owned member.
+    auto fn = LLExperienceCache::terminal; LLExperienceCache::terminal.clear(); fn(result);
+}
+int main() {
+    using Cache = LLExperienceCache; using Code = LLAdmission::Code;
+    const Code refusals[] = {Code::Busy, Code::AllocationDeferred, Code::Closed,
+                            Code::TooLarge, Code::Unavailable, Code::Unsupported};
+    for (auto code : refusals) {
+        Cache::next = code;
+        LLFloaterExperienceProfile ui({}); ui.mPackage["edit"] = "original";
+        const auto accepted = Cache::accepts;
+        ui.doSave(LLFloaterExperienceProfile::CLOSE);
+        assert(ui.mSavePending && !ui.mSaveAccepted && ui.mDirty && ui.closes == 0);
+        assert(ui.mPendingSave["edit"].asString() == "original");
+        assert(ui.mSaveCompleteAction == LLFloaterExperienceProfile::NOTHING);
+        assert(Cache::borrowed == &ui.mSaveCallback && Cache::accepts == accepted);
+        assert(!ui.controls[EDIT TF_NAME].enabled);
+        const auto* callback = Cache::borrowed;
+        ui.mPackage["edit"] = "changed elsewhere";
+        ui.doSave(LLFloaterExperienceProfile::VIEW);
+        assert(Cache::borrowed == callback && ui.mPendingSave["edit"].asString() == "original");
+        Cache::next = Code::Accepted; ui.doSave(LLFloaterExperienceProfile::VIEW);
+        assert(ui.mSaveAccepted && ui.mSaveCompleteAction == LLFloaterExperienceProfile::CLOSE);
+        assert(Cache::submitted["edit"].asString() == "original" && Cache::accepts == accepted + 1);
+        const auto calls = Cache::calls; ui.doSave(0); assert(Cache::calls == calls);
+        terminal(savedResponse());
+        assert(!ui.mSavePending && !ui.mSaveAccepted && !ui.mDirty && ui.closes == 1);
+        assert(ui.controls[EDIT TF_NAME].enabled);
+    }
+    // Save snapshot preparation/admission/notice failures retain source and have no terminal callback.
+    {
+        LLFloaterExperienceProfile ui({}); ui.mPackage["edit"] = "source";
+        Cache::next = Code::Busy; failCopy = true; ui.doSave(0);
+        assert(!ui.mSavePending && ui.mPackage["edit"].asString() == "source");
+        Cache::throwAdmission = true; ui.doSave(0); assert(ui.mSavePending && !ui.mSaveAccepted);
+        failNotice = true; ui.doSave(0); assert(ui.mSavePending);
+        LLSD response; response = 1; ui.handleSaveChangesDialog({}, response, LLFloaterExperienceProfile::VIEW);
+        assert(!ui.mSavePending && !ui.mSaveCallback && ui.controls[EDIT TF_NAME].enabled);
+    }
+    // Original action/callback survive refusal; a different button cannot replace it.
+    for (const char* action : {"Allow", "Block", "Forget"}) for (auto code : refusals) {
+        LLFloaterExperienceProfile ui({}); Cache::next = code;
+        if (std::string(action) == "Forget") ui.onClickForget(); else ui.onClickPermission(action);
+        assert(ui.mPermissionPending && !ui.mPermissionAccepted && ui.mPendingPermission == action);
+        assert(Cache::borrowed == &ui.mPermissionCallback);
+        const auto calls = Cache::calls;
+        ui.submitPermission("different action"); assert(Cache::calls == calls && ui.mPendingPermission == action);
+        Cache::next = Code::Accepted; ui.submitPermission(action);
+        assert(ui.mPermissionAccepted && Cache::action == action);
+        ui.submitPermission(action); assert(Cache::calls == calls + 1);
+        const auto events = permissionEvents.posts; terminal({});
+        assert(!ui.mPermissionPending && !ui.mPermissionAccepted && permissionEvents.posts == events + 1);
+    }
+    // Failed accepted writes remain guarded: explicit clicks do not replay them.
+    {
+        LLFloaterExperienceProfile ui({}); Cache::next = Code::Accepted;
+        ui.doSave(0); terminal(failedResponse());
+        auto calls = Cache::calls; ui.doSave(0); assert(Cache::calls == calls && ui.mSaveAccepted && ui.mSaveUncertain);
+        ui.submitPermission("Block"); terminal(failedResponse());
+        calls = Cache::calls; ui.submitPermission("Block"); assert(Cache::calls == calls && ui.mPermissionAccepted && ui.mPermissionUncertain);
+    }
+    for (auto code : refusals) {
+        LLPanelRegionExperiences ui; LLPanelExperienceListEditor allowed, blocked, trusted;
+        allowed.ids.insert({10}); blocked.ids.insert({20}); trusted.ids.insert({30});
+        ui.mAllowed = &allowed; ui.mBlocked = &blocked; ui.mTrusted = &trusted;
+        Cache::next = code; const auto accepts = Cache::accepts;
+        ui.onBtnSet();
+        assert(!ui.disabled && ui.mExperienceUpdatePending && !ui.mExperienceUpdateAccepted);
+        assert(Cache::borrowed == &ui.mExperienceCallback && Cache::accepts == accepts);
+        const auto* callback = Cache::borrowed;
+        allowed.ids.insert({11}); ui.processResponse(regionResponse());
+        assert(allowed.rendered == 0 && allowed.ids.size() == 2);
+        const auto calls = Cache::calls;
+        LLViewerRegion other; other.id = {2}; gAgent.current = &other;
+        assert(!ui.sendUpdate() && Cache::calls == calls); // no retarget during crossing
+        gAgent.current = &region;
+        Cache::next = Code::Accepted; ui.onBtnSet(); assert(ui.disabled == 1);
+        assert(Cache::borrowed == callback && Cache::capability == "inert-capability-token");
+        assert(Cache::submitted["allowed"].array.size() == 1 && Cache::accepts == accepts + 1);
+        const auto acceptedCalls = Cache::calls; assert(!ui.sendUpdate() && Cache::calls == acceptedCalls);
+        terminal(regionResponse());
+        assert(!ui.mExperienceUpdatePending && !ui.mExperienceUpdateAccepted && allowed.rendered == 1);
+    }
+    // Accepted region errors/malformed replies cannot masquerade as refusal or replay.
+    {
+        LLPanelRegionExperiences ui; LLPanelExperienceListEditor allowed, blocked, trusted;
+        ui.mAllowed = &allowed; ui.mBlocked = &blocked; ui.mTrusted = &trusted;
+        Cache::next = Code::Accepted; assert(ui.sendUpdate()); terminal(failedResponse());
+        const auto calls = Cache::calls; assert(!ui.sendUpdate() && Cache::calls == calls);
+        assert(ui.mExperienceUpdateAccepted && ui.mExperienceUpdateUncertain && allowed.rendered == 0);
+    }
+    // Preparation/admission/notification OOM never advances or loses a source slot.
+    {
+        LLFloaterExperienceProfile ui({}); Cache::next = Code::Busy;
+        Cache::throwAdmission = true; ui.submitPermission("Allow");
+        assert(ui.mPermissionPending && !ui.mPermissionAccepted && ui.mPendingPermission == "Allow");
+        const auto* original = Cache::borrowed;
+        failNotice = true; ui.submitPermission("Allow");
+        assert(Cache::borrowed == original && ui.mPermissionPending && !ui.mPermissionAccepted);
+        Cache::next = Code::Accepted; ui.submitPermission("Allow"); terminal({});
+        assert(!ui.mPermissionPending);
+    }
+    {
+        LLPanelRegionExperiences ui; LLPanelExperienceListEditor allowed, blocked, trusted;
+        allowed.ids.insert({10}); ui.mAllowed = &allowed; ui.mBlocked = &blocked; ui.mTrusted = &trusted;
+        Cache::next = Code::Busy; failCopy = true; assert(!ui.sendUpdate());
+        assert(!ui.mExperienceUpdatePending && allowed.ids.count({10}));
+        Cache::throwAdmission = true; assert(!ui.sendUpdate());
+        assert(ui.mExperienceUpdatePending && !ui.mExperienceUpdateAccepted);
+        const auto* original = Cache::borrowed;
+        failNotice = true; assert(!ui.sendUpdate());
+        assert(Cache::borrowed == original && ui.mExperienceUpdatePending);
+        Cache::next = Code::Accepted; assert(ui.sendUpdate()); terminal(regionResponse());
+        assert(!ui.mExperienceUpdatePending);
+    }
+    // No-region/capability refusal does not call a network admission boundary.
+    {
+        LLFloaterExperienceProfile ui({}); ui.mPackage["edit"] = "retained";
+        const auto calls = Cache::calls; gAgent.current = nullptr;
+        ui.doSave(0); ui.submitPermission("Forget");
+        assert(Cache::calls == calls && ui.mSavePending && ui.mPermissionPending);
+        assert(!ui.mSaveAccepted && !ui.mPermissionAccepted);
+        gAgent.current = &region;
+        LLPanelRegionExperiences panel; LLPanelExperienceListEditor allowed, blocked, trusted;
+        panel.mAllowed = &allowed; panel.mBlocked = &blocked; panel.mTrusted = &trusted;
+        const auto cap = region.capability; region.capability.clear();
+        assert(!panel.sendUpdate() && Cache::calls == calls && !panel.mExperienceUpdatePending);
+        region.capability = cap;
+    }
+    // Missing/empty/wrong-identity save responses never clear acceptance into retry.
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        LLFloaterExperienceProfile ui({}); Cache::next = Code::Accepted; ui.doSave(0);
+        LLSD response;
+        if (kind == 1) response["experience_keys"] = LLSD{};
+        if (kind == 2) { LLSD wrong; wrong[Cache::EXPERIENCE_ID] = LLUUID{999}; response["experience_keys"].append(wrong); }
+        terminal(response);
+        assert(ui.mSavePending && ui.mSaveAccepted && ui.mSaveUncertain);
+        const auto calls = Cache::calls; ui.doSave(0); assert(Cache::calls == calls);
+    }
+    // Weak lifetime: callback after destruction cannot access UI or strand accepted cache ownership.
+    {
+        Cache::next = Code::Accepted;
+        auto ui = std::make_unique<LLFloaterExperienceProfile>(LLSD{});
+        ui->doSave(0); ui.reset(); terminal(savedResponse());
+        ui = std::make_unique<LLFloaterExperienceProfile>(LLSD{});
+        ui->submitPermission("Allow"); ui.reset();
+        const auto events = permissionEvents.posts; terminal({}); assert(permissionEvents.posts == events + 1);
+        auto regionUi = std::make_unique<LLPanelRegionExperiences>();
+        LLPanelExperienceListEditor allowed, blocked, trusted;
+        regionUi->mAllowed = &allowed; regionUi->mBlocked = &blocked; regionUi->mTrusted = &trusted;
+        assert(regionUi->sendUpdate()); regionUi.reset(); terminal(regionResponse()); assert(allowed.rendered == 0);
+    }
+    // Refused reads keep model IDs/edits; accepted cache hits may callback synchronously.
+    for (auto code : refusals) {
+        LLFloaterExperienceProfile ui({}); ui.mPackage["edit"] = "unsent";
+        Cache::nextRead = code; const auto before = notices;
+        ui.requestExperienceDetails();
+        assert(ui.mPackage["edit"].asString() == "unsent" && notices == before + 1);
+        LLPanelExperienceListEditor list; list.ids.insert({7}); list.ids.insert({8});
+        const auto beforeList = notices; list.onItems();
+        assert(list.ids.size() == 2 && list.names.rows.size() == 2 && notices == beforeList + 1);
+    }
+    {
+        LLFloaterExperienceProfile ui({}); Cache::nextRead = Code::Accepted; Cache::cachedRead = true;
+        ui.requestExperienceDetails(); assert(ui.mPackage["name"].asString() == "Cached name");
+        LLPanelExperienceListEditor list; list.ids.insert({7}); list.onItems();
+        assert(list.names.getItem(LLUUID{7})->column.asString() == "Cached name");
+        Cache::cachedRead = false;
+        auto dead = std::make_unique<LLPanelExperienceListEditor>(); dead->ids.insert({7}); dead->onItems();
+        auto callback = Cache::readTerminal; Cache::readTerminal.clear(); dead.reset(); callback({});
+        auto deadProfile = std::make_unique<LLFloaterExperienceProfile>(LLSD{});
+        deadProfile->requestExperienceDetails(); callback = Cache::readTerminal;
+        Cache::readTerminal.clear(); deadProfile.reset(); callback({});
+    }
+    // Accepted read HTTP failures preserve UI/model state rather than infer NotFound/Forget.
+    {
+        LLFloaterExperienceProfile ui({}); ui.mPackage["edit"] = "original";
+        LLFloaterExperienceProfile::experienceCallback(ui.getDerivedHandle<LLFloaterExperienceProfile>(), failedResponse());
+        assert(ui.mPackage["edit"].asString() == "original");
+        const auto events = permissionEvents.posts;
+        LLFloaterExperienceProfile::experiencePermissionResults({7}, failedResponse());
+        assert(permissionEvents.posts == events);
+        LLExperienceHandler handler; const auto opened = LLFloaterReg::opened;
+        handler.experienceCallback(failedResponse()); assert(LLFloaterReg::opened == opened);
+        LLSD details; details[Cache::EXPERIENCE_ID] = LLUUID{7}; details["name"] = "Known name";
+        details[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS] = 1;
+        handler.experienceCallback(details); assert(LLFloaterReg::opened == opened + 1);
+        LLPanelExperienceListEditor list; list.ids.insert({7});
+        Cache::nextRead = Code::Accepted; Cache::cachedRead = true; list.onItems();
+        const auto name = list.names.getItem(LLUUID{7})->column.asString();
+        const auto tips = notices;
+        list.onExperienceDetails(failedResponse()); list.onExperienceDetails(failedResponse());
+        assert(list.ids.count({7}) && list.names.getItem(LLUUID{7})->column.asString() == name);
+        assert(notices == tips + 1); // bounded single error notice per list refresh
+        LLPanelRegionExperiences panel; LLPanelExperienceListEditor allowed, blocked, trusted;
+        allowed.ids.insert({10}); blocked.ids.insert({20}); trusted.ids.insert({30});
+        panel.mAllowed = &allowed; panel.mBlocked = &blocked; panel.mTrusted = &trusted;
+        panel.processResponse(failedResponse());
+        assert(allowed.ids.count({10}) && blocked.ids.count({20}) && trusted.ids.count({30}));
+        assert(!allowed.rendered && !blocked.rendered && !trusted.rendered);
+    }
+    // Success HTTP_RESULTS is metadata, not an extra permission/region/model row.
+    for (unsigned choice = 0; choice < 3; ++choice) {
+        LLSD response; response[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS] = 1;
+        if (choice == 0) response["experiences"].append(LLUUID{7});
+        if (choice == 1) response["blocked"].append(LLUUID{7});
+        const auto before = permissionEvents.posts;
+        LLFloaterExperienceProfile::experiencePermissionResults({7}, response);
+        assert(permissionEvents.posts == before + 1);
+        const char* expected = choice == 0 ? "Allow" : choice == 1 ? "Block" : "Forget";
+        assert(permissionEvents.last["7"]["permission"].asString() == expected);
+        assert(!permissionEvents.last.has(LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS));
+    }
+    assert(notices > 0);
+    std::cout << "PASS actual experience UI save/Allow/Block/Forget/region admission and lifetime bodies\n";
+}
