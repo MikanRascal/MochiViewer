@@ -788,9 +788,22 @@ shared uvec4 s_dnTileExtra[100];   // x = floatBitsToUint(rough), y = meta, z = 
 
 void dnSunTemporal(ivec2 m, uint par, DnGeom g, vec2 hc, float pw)
 {
-    const ivec2 D = ivec2(dp.dims.xy);
     const vec4 raw4 = imageLoad(uDnIn, ivec3(m, DN_L(2)));
     const vec3 rs = pdnSunVis(raw4.rgb);
+    if (dnSunRaw())
+    {
+        // DLSS RR raw sun mode skips history reprojection and spatial sun filtering; bypass the unused 3x3 walk.
+#ifdef DN_COMBINED
+        if (dnSunAgeImg())
+            imageStore(uDnSunAge, ivec3(m, DN_L(dnAgeLayer(par))), uvec4(floatBitsToUint(htStep() * HT_REF_MS), 0u, 0u, 0u));
+#else
+        const uvec2 localWord = imageLoad(uDnAge, ivec3(m, DN_L(dnAgeLayer(par)))).xy;
+        imageStore(uDnAge, ivec3(m, DN_L(dnAgeLayer(par))), uvec4(localWord, floatBitsToUint(htStep() * HT_REF_MS), 0u));
+#endif
+        imageStore(uDnOut, ivec3(m, DN_L(2)), vec4(rs, 0.0));
+        return;
+    }
+    const ivec2 D = ivec2(dp.dims.xy);
     float rr;
     bool dynNow;
     pdnSunDecA(raw4.a, rr, dynNow);
@@ -1625,11 +1638,11 @@ void main()
     float nS = htAdvance(lenS, maxS);
     const float aD = lenD > 0.0 ? htAlpha(1.0 / max(nD, 1.0)) : 1.0;
     const float aS = lenS > 0.0 ? htAlpha(1.0 / max(nS, 1.0)) : 1.0;
-#ifdef DN_AGE_NARROW
-    // GI incoming-sample firefly clamp: suppress isolated single-texel spikes that exceed 4x BOTH
-    // the leave-one-out 3x3 same-surface neighbor mean AND the temporal history before blending into
-    // accD (a genuine regional lighting change lifts neighbors together and passes untouched).
+    // Incoming-sample firefly clamp for GI (DN_AGE_NARROW) and stochastic local radiance (dnRadiance):
+    // suppress isolated single-texel spikes exceeding 4x BOTH the leave-one-out 3x3 same-surface neighbor
+    // mean AND temporal history before blending into accD (exact texels and regional light changes pass untouched).
     vec3 rDin = rD;
+#ifdef DN_AGE_NARROW
     if (infoD && nnD >= 3.0 && !dnRawView())
     {
         const vec3 mOther = max((sD - rD) / (nnD - 1.0), vec3(0.0));
@@ -1638,10 +1651,17 @@ void main()
         const float rL = pdnLum(rDin);
         if (rL > capL) rDin *= capL / rL;
     }
-    vec3 accD = mix(hD, rDin, aD);
 #else
-    vec3 accD = mix(hD, rD, aD);
+    if (dnRadiance() && infoD && nnD >= 3.0 && !dnRawView() && !exactNow)
+    {
+        const vec3 mOther = max((sD - rD) / (nnD - 1.0), vec3(0.0));
+        const float refL = max(pdnLum(mOther), have ? pdnLum(hD) : 0.0);
+        const float capL = max(4.0 * refL, 1e-3);
+        const float rL = pdnLum(rDin);
+        if (rL > capL) rDin *= capL / rL;
+    }
 #endif
+    vec3 accD = mix(hD, rDin, aD);
     // Specular incoming-sample firefly clamp for local radiance: suppress isolated single-texel RIS
     // specular spikes (> 4x leave-one-out 3x3 neighbor mean and temporal history) before blending into accS.
     vec3 rSin = rS;
@@ -1661,11 +1681,7 @@ void main()
     // (THE CONVERGENCE RULE: never an exact texel -- its own value is the answer, the 3x3 mean blurs it)
     if (!have && dnYoungBoost() && !dnRawView() && !exactNow)   // (raw routing / views: this frame's samples, untouched)
     {
-#ifdef DN_AGE_NARROW
         if (infoD && nnD > 1.5) accD = (sD - rD + rDin) / nnD;
-#else
-        if (infoD && nnD > 1.5) accD = mD;
-#endif
         if (infoS && nnS > 1.5) accS = mS;
     }
     // (THE MOVER RECORD) a REVEAL restarts from the 3x3 texels no mover blocked this frame (the light that came
@@ -1675,11 +1691,7 @@ void main()
         if (infoD && lenD <= 0.0 && mvSeedND > 0.0) accD = mvSeedD / mvSeedND;
         if (infoS && lenS <= 0.0 && mvSeedNS > 0.0) accS = mvSeedS / mvSeedNS;
     }
-#ifdef DN_AGE_NARROW
     const float lD = pdnLum(rDin), lS = pdnLum(rSin);
-#else
-    const float lD = pdnLum(rD), lS = pdnLum(rSin);
-#endif
     const float muD = pdnLum(hD), muS = pdnLum(hS);
     // THE COUNTDOWN'S NOISE (RenderVKShadowFixMoverVariance, A/B; 0 = off, the rule below alone). Within THE MOVER
     // COUNTDOWN the deviation is withheld from the variance (a moving caster's shadow arriving / leaving is no noise). A

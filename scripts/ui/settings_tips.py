@@ -135,7 +135,6 @@ TIPS = {
  'RenderAvatarPhysicsLODFactor': T('How much detail avatar physics, such as breast bounce, gets.', low='Less, faster', high='Full'),
  'RenderVKClusterLOD': T('Experimental: the detail of worn mesh follows its size on screen instead of fixed levels.', cost='Can use more video memory and be slower in crowds.'),
  'RenderVKSkinSSS': T('Light spreads softly under the skin, so faces and bodies look less like plastic. Works on Bakes-on-Mesh skin.', cost='Costs GPU time. Not in VR.'),
- 'RenderVKSkinningCoR': T('Experimental: wrists, elbows, knees and other joints keep their volume when they bend or twist, instead of pinching. Only you see it.', cost='Uses about 65 MB of video memory.'),
  'RenderAttachedLights': T('Draws lights that avatars wear.'),
  'RenderAttachedParticles': T('Draws particle effects that avatars wear.'),
  # Graphics › Effects

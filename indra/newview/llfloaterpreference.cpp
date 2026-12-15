@@ -1773,7 +1773,6 @@ void LLFloaterPreference::setRecommendedSettings()
         "RenderVKVolumetricFog",
         "RenderVKFrameGen",
         "RenderVKClusterLOD",
-        "RenderVKSkinningCoR",
         "RenderReflectionProbeResolution",
         "RenderVKProbeFormat",
     };

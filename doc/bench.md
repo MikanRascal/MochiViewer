@@ -314,11 +314,12 @@ worn-rigid attachments, legacy specular/env materials, lights/gobos, and `partic
 and replays them with fixed exposure (`RenderDynamicExposureEnabled=0`), frozen stills
 (`BenchFreezeStills=1`), and an isolated `SLIPSTREAM_HOME`.
 
-By default (`--scenes all`), all 5 isolated bays are stacked vertically inside one capture at
-`Z = 50, 700, 1350, 2000, 2650 m` (`650 m` apart, `2.5x` past `RenderFarClip = 256 m`, with near-black
-matte closed studio shells around indoor lighting/leak bays). Each render profile (`raster`, `high_rt`,
-`ultra`, parsed directly from `indra/newview/app_settings/graphic/*.xml`) runs in a single viewer
-launch, capturing frozen stills, per-segment GPU timers, and 36 automated assertions in ~2.5 minutes:
+By default (`--scenes all`), 6 isolated bays are stacked vertically inside one capture at
+`Z = 50, 700, 1350, 2000, 2650, 3300 m` (`650 m` apart, `2.5x` past `RenderFarClip = 256 m`, with
+near-black matte closed studio shells around indoor lighting/leak bays). Each render profile
+(`raster`, `high_rt`, `ultra`, parsed directly from `indra/newview/app_settings/graphic/*.xml`) runs
+in a single viewer launch, capturing frozen stills, per-segment GPU timers, and 45 automated
+assertions:
 
     python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> --scenes all --profiles raster,high_rt,ultra
     python scripts/bench/alpha_suite.py compare <OUT_DIR_A> <OUT_DIR_B>
@@ -341,6 +342,14 @@ Bays covered:
   promotion.
 - `fill`: 24 low-triangle stepped translucent layers over color checkerboard isolating pure
   pixel-fill / ROP cost for FullRes vs HalfRes AVBOIT.
+- `shadow_contact`: close-up portrait bust under raking sun with opaque bangs and side locks
+  verifying Raster screen-space contact shadow smoothness (`stipple_score` at `q1_med` and `q3_pcss`).
+- `rig_crowd` (standalone stress bay via `--scenes rig_crowd`, kept outside `all` so animated replay
+  armatures do not affect static bay timings): 48 animated 6-bone rigged avatars (~1.21M verts, 50%
+  idle / 50% 30 Hz posed), 480 hidden `tint.a=0` alpha-cut faces, and 12 local lights.
+- `rt_noise` (standalone multi-light interior bay via `--scenes rt_noise`): glossy and matte
+  surfaces lit by 8 local lights and projectors, reporting still PSNR, temporal variance, and max
+  pixel variance across `raster`, `high_rt`, and `ultra`.
 
 Use `--scenes edge` (or any comma-separated subset) for targeted single-bay runs and
 `--extra-perf-loops 2` when dedicated multi-loop timing runs without stills are needed. Always place

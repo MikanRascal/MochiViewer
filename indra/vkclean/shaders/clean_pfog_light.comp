@@ -3,6 +3,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef PFOG_RT
+#extension GL_EXT_ray_query : require
+#endif
 // vkclean -- PARTICLE FOG (#1003): LIGHT GRID. One invocation per coarse voxel of every
 // brick (PF_NC^3 per slot, twice the fine voxel size), after the fine resolve:
 //
@@ -47,6 +50,10 @@ layout(set = 1, binding = 0) uniform sampler2D uTextures[];
 #include "clean_light_eval.glsl"   // legacyAtten, projDiffuse
 layout(set = 0, binding = 18) uniform sampler2DShadow uProjShadowAtlas;
 #include "clean_projshadow.glsl"
+#ifdef PFOG_RT
+#define RT_WALK_FIXTURE
+#include "clean_rt_common.glsl"
+#endif
 
 layout(set = PF_SET, binding = 9, rgba16f) uniform image3D uVelW;
 layout(set = PF_SET, binding = 10, rgba16f) writeonly uniform image3D uLightW;
@@ -87,6 +94,42 @@ float pfProjShadowMap(Light L, ProjShadow s, vec3 P)
     const vec2 lo = s.rect.xy + t * 0.5, hi = s.rect.xy + s.rect.zw - t * 0.5;
     return texture(uProjShadowAtlas, vec3(clamp(s.rect.xy + uv * s.rect.zw, lo, hi), ndc.z));
 }
+
+#ifdef PFOG_RT
+float pfProjShadowRay(uint li, vec3 P, float nearPlane)
+{
+    const vec3  O = lights[li].proj_origin.xyz;
+    const vec3  A = lights[li].proj_axis.xyz;
+    const vec3  toL = O - P;
+    const float len = length(toL);
+    if (len <= 1e-4) return 1.0;
+    const vec3  dir = toL / len;
+    const float da = dot(dir, A);
+    const float dp = dot(P - O, A);
+    float tmax = (da < -1e-6) ? (nearPlane - dp) / da : len;
+    tmax = min(tmax, len) - 0.002;
+    if (!(tmax > 0.0)) return 1.0;
+    return traceShadowRayOpaque(P, dir, 0.0, tmax, RT_MASK_SHADOW & ~RT_MASK_BLEND);
+}
+
+float pfPointShadowRay(uint li, vec3 P, float fixMax)
+{
+    const vec3  C = lights[li].pos_radius.xyz;
+    const float nearClip = min(clamp(lights[li].proj_axis.x, 0.0, 0.5 * lights[li].pos_radius.w), RS_POINT_NEAR_MAX);
+    const vec3  toL = C - P;
+    const float len = length(toL);
+    const float tmax = len - nearClip - 0.002;
+    if (!(tmax > 0.0)) return 1.0;
+    rt_fix_on = fixMax > 0.0;
+    rt_fix_P = C;
+    rt_fix_max = fixMax;
+    rtFacingCullSet(ssr.foliage_rt);
+    const float v = rtVisTrace(P, toL / len, tmax, RT_MASK_SHADOW & ~RT_MASK_BLEND, RT_WALK_OPAQUE).x;
+    rtFoliageEnd();
+    rt_fix_on = false;
+    return v;
+}
+#endif
 
 // Optical depth from P along unit direction D to the brick's surface, at most maxLen (taps).
 float pfOpticalDepth(PfBrick br, vec3 P, vec3 D, float maxLen, int taps)
@@ -165,7 +208,14 @@ vec3 pfLocalLights(PfBrick br, vec3 P, out vec4 ldir)
         const float atten = lightReach(lights[li].pos_radius, cf, P, lv, dist);
         if (atten <= 0.0) continue;
         vec3 E = vec3(0.0);
-        if (lights[li].proj_origin.w < 0.5) E = cf.rgb * atten;
+        if (lights[li].proj_origin.w < 0.5)
+        {
+            E = cf.rgb * atten;
+#ifdef PFOG_RT
+            if (lights[li].proj_axis.y < 0.5 && pfLum(E) > 1e-6)
+                E *= pfPointShadowRay(li, P, uintBitsToFloat(pp.q.z));
+#endif
+        }
         else
         {
             const Light L = lights[li];
@@ -173,11 +223,18 @@ vec3 pfLocalLights(PfBrick br, vec3 P, out vec4 ldir)
             if (!lightProjFrustum(L.proj_mat, P, ptc)) continue;
             const float l_dist = -dot(lv, L.proj_axis.xyz);
             E = projDiffuse(L, l_dist, ptc.xy) * atten;
+            bool smDone = false;
+            float nearP = 0.05;
             if (L.tex.z != 0u && L.tex.z - 1u < nrec)
             {
                 const ProjShadow s = pshadow[L.tex.z - 1u];
-                if (!(s.params.w < 0.5) && s.params.z < 1.5) E *= pfProjShadowMap(L, s, P);
+                nearP = s.params.y;
+                if (!(s.params.w < 0.5) && s.params.z < 1.5) { E *= pfProjShadowMap(L, s, P); smDone = true; }
             }
+#ifdef PFOG_RT
+            if (!smDone && pfLum(E) > 1e-6)
+                E *= pfProjShadowRay(li, P, nearP);
+#endif
         }
         if (any(isnan(E)) || any(isinf(E))) continue;
         const float lum = pfLum(E);
@@ -213,7 +270,9 @@ vec3 pfLocalLights(PfBrick br, vec3 P, out vec4 ldir)
         const float dist = length(dl);
         const vec3 D = dl / max(dist, 1e-3);
         const float od = pfOpticalDepth(br, P, D, dist, 8) * shK;
-        const float T = max(exp(-od), 0.25 * exp(-0.25 * od));
+        // 3-octave Wrenninge multiple-scattering transmittance (matching the sun's multi-scatter octaves)
+        // so dense bright mist puffs keep internal glow under local lights instead of extinguishing dark.
+        const float T = 0.45 * exp(-od) + 0.35 * exp(-0.35 * od) + 0.20 * exp(-0.10 * od);
         sum += topE[k] * T;
         dsum += topL[k] * T * D;
         lsum += topL[k] * T;
@@ -221,8 +280,8 @@ vec3 pfLocalLights(PfBrick br, vec3 P, out vec4 ldir)
     }
     ldir = lsum > 1e-6 ? vec4(dsum / lsum, odsum / lsum) : vec4(0.0);
     if (any(isnan(sum)) || any(isinf(sum)) || any(isnan(ldir))) { sum = vec3(0.0); ldir = vec4(0.0); }
-    // pi x E x the isotropic phase 1 / (4 pi)
-    return min(sum, vec3(1e4)) * 0.25;
+    // Multiple-scattering isotropic in-scatter gain (0.55 vs single-scattering 0.25) matching SL mist luminance.
+    return min(sum, vec3(1e4)) * 0.55;
 }
 
 

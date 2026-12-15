@@ -1,36 +1,46 @@
 #!/usr/bin/env python3
 """Deterministic synthetic rendering benchmark and visual edge-case suite for Mochi Viewer.
 
-Builds 4 static Format-v2 captures (zero animation drift, fixed exposure, BenchFreezeStills=1)
-using scripts/bench/sl_capture_core.py and cycles through shipping render profiles
+Builds static Format-v2 captures (fixed exposure, BenchFreezeStills=1) using
+scripts/bench/sl_capture_core.py and cycles through shipping render profiles
 (raster, high_rt, ultra) parsed directly from indra/newview/app_settings/graphic/*.xml:
 
-  1. edge       (16-tile 4x4 SL UGC alpha/material matrix, front-lit):
-                feathered legacy matte hair, legacy specular-sheen hair (glareAvatarMask),
-                PBR rough hair with normal map, smooth PBR glass over hair, 16 stacked panes,
-                untextured opaque-always blend, hidden tint.a=0 legacy-spec body alpha-cut,
-                zero-alpha glowing cyan halo, clear legacy specular-glint glass, worn-rigid
-                over rigged hair, alpha-mask vs alpha-blend lace, FLAG_SELF hero avatar,
-                near-opaque 0.99 core + soft fringe seam, fullbright neon alpha in shadow,
-                single-sided vs double-sided cull parity, and glossy PBR mirror + glass.
-  2. light_part (Opaque + blended alpha lighting/shadow interaction, sealed-wall leak test,
-                12-light cluster strip, alpha-mask projector shadow, and ALL SL particle types:
-                lit alpha smoke, emissive additive glowing sparks, velocity streaks, mitered
-                ribbon trail, target-linear beam piercing opaque + glass, custom multiply blend
-                pair, and dense volumetric particle-fog emitter). Compares AVBOIT FullRes,
-                AVBOIT HalfRes, Sorted reference (MBOIT=0), and Full Front-Split.
-  3. crowd      (Front-lit 50-avatar rigged crowd: 1 FLAG_SELF + 1 close focused other +
-                48 background rigged avatars with dense hair, hidden tint.a=0 body cuts,
-                glasses, and worn-rigid lace). Tests modes 0/1/2 + FlyCam zoom promotion.
-  4. fill       (24 low-triangle stepped full-screen translucent layers over colorful checker
-                isolating pure pixel-fill / ROP cost for FullRes vs HalfRes AVBOIT).
-  5. hair_head  (3 curved-skull avatar busts testing back-of-head backlight leak through opaque
-                skull onto front hair bangs, matched-albedo opaque vs blended hair patchwork seam,
-                and sharp 90-degree side-grazing light leak).
+  1. edge           (16-tile 4x4 SL UGC alpha/material matrix, front-lit):
+                    feathered legacy matte hair, legacy specular-sheen hair (glareAvatarMask),
+                    PBR rough hair with normal map, smooth PBR glass over hair, 16 stacked panes,
+                    untextured opaque-always blend, hidden tint.a=0 legacy-spec body alpha-cut,
+                    zero-alpha glowing cyan halo, clear legacy specular-glint glass, worn-rigid
+                    over rigged hair, alpha-mask vs alpha-blend lace, FLAG_SELF hero avatar,
+                    near-opaque 0.99 core + soft fringe seam, fullbright neon alpha in shadow,
+                    single-sided vs double-sided cull parity, and glossy PBR mirror + glass.
+  2. light_part     (Opaque + blended alpha lighting/shadow interaction, sealed-wall leak test,
+                    12-light cluster strip, alpha-mask projector shadow, and ALL SL particle types:
+                    lit alpha smoke, emissive additive glowing sparks, velocity streaks, mitered
+                    ribbon trail, target-linear beam piercing opaque + glass, custom multiply blend
+                    pair, and dense volumetric particle-fog emitter). Compares AVBOIT FullRes,
+                    AVBOIT HalfRes, Sorted reference (MBOIT=0), and Full Front-Split.
+  3. crowd          (Front-lit 50-avatar rigged crowd: 1 FLAG_SELF + 1 close focused other +
+                    48 background rigged avatars with dense hair, hidden tint.a=0 body cuts,
+                    glasses, and worn-rigid lace). Tests modes 0/1/2 + FlyCam zoom promotion.
+  4. fill           (24 low-triangle stepped full-screen translucent layers over colorful checker
+                    isolating pure pixel-fill / ROP cost for FullRes vs HalfRes AVBOIT).
+  5. hair_head      (3 curved-skull avatar busts testing back-of-head backlight leak through opaque
+                    skull onto front hair bangs, matched-albedo opaque vs blended hair patchwork seam,
+                    and sharp 90-degree side-grazing light leak).
+  6. shadow_contact (Close-up portrait bust under raking sun with opaque bangs and side locks
+                    testing Raster screen-space contact shadow stippling at q1/q3).
+  7. rig_crowd      (Standalone stress bay via --scenes rig_crowd: 48 animated 6-bone rigged
+                    avatars, ~1.21M verts, 50% idle / 50% 30 Hz posed, 480 hidden tint.a=0
+                    alpha-cut faces, and 12 local lights).
+  8. rt_noise       (Standalone temporal noise bay via --scenes rt_noise, BenchFreezeStills=0,
+                    still=32: closed dark multi-light indoor room with glossy/rough dark floor,
+                    glass wall + lit hallway, rough metallic wall, shadowed GI alcove, curved
+                    normal-mapped bust, and 18 partially occluded point/projector lights;
+                    measures whole-frame PSNR dB and temporal variance across RT denoiser frames).
 
 Usage:
   python scripts/bench/alpha_suite.py make --out <OUT_DIR>
-  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes edge,light_part,hair_head,crowd,fill] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
+  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes all|edge,light_part,hair_head,crowd,fill,shadow_contact,rig_crowd,rt_noise] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
   python scripts/bench/alpha_suite.py compare <OUT_DIR_A> <OUT_DIR_B>
 
 OUT_DIR must lie outside the git checkout.
@@ -63,7 +73,9 @@ PROFILE_XMLS = {
 
 PROFILE_KEYS = (
     "RenderShadowDetail", "RenderVKSunShadows", "RenderVKProjectorShadows",
-    "RenderVKShadowResolution", "RenderVKRTShadowMaskScale", "RenderVKGI",
+    "RenderVKShadowResolution", "SlipstreamRenderShadowFilterQuality",
+    "RenderVKTranslucentShadows", "RenderDeferredSSAO", "RenderScreenSpaceReflections",
+    "RenderVKSkinSSS", "RenderVKRTShadowMaskScale", "RenderVKGI",
     "RenderVKGITraceEvery", "RenderVKRTReflections", "RenderVKAOMethod",
     "RenderVKGTAOQuality", "RenderVKDenoiseAtrous", "RenderVKDlssRayReconstruction",
     "RenderVKUpscaler", "RenderVKBlendSplitFront", "RenderVKBlendSplitVolumeQuality",
@@ -125,6 +137,13 @@ ALPHA_PASS_KEYS = [
     "g_p2_mb_cutoff", "g_p2_mb_cutoff_post",
     "g_p2_mb_shade", "g_p2_mb_shade_post",
     "g_p2_pre_static_av", "g_p2_post_static_av",
+]
+
+CORE_PASS_KEYS = [
+    "c_skin_pal", "c_preskin", "g_pre_rigged", "g_pre_static",
+    "c_shadows", "c_cull", "c_vis_shade",
+    "c_rig_copy@async", "c_blas_refit@async",
+    "q_defer_light@async", "c_defer_shadow_cls@async", "c_defer_local@async", "c_defer_base@async",
 ]
 
 
@@ -974,6 +993,10 @@ def build_light_part_scene(origin=None, enclosed=False):
             [ox + 2.0, oy - 1.5, oz + 3.2], [ox + 2.0, oy - 4.8, oz + 3.2],
             [ox + 2.0, oy - 4.8, oz + 0.5], [ox + 2.0, oy - 1.5, oz + 0.5],
         ],
+        "pfog_dome_corners": [
+            [ox + 3.2, oy - 2.8, oz + 1.4], [ox + 3.2, oy - 4.4, oz + 1.4],
+            [ox + 3.2, oy - 4.4, oz + 0.3], [ox + 3.2, oy - 2.8, oz + 0.3],
+        ],
     }
     return scene, path, meta
 
@@ -1350,14 +1373,472 @@ def build_hair_head_scene(origin=None, enclosed=False):
     return scene, path, meta
 
 
+def make_rigged_cylinder_face(material=0, radius=0.14, height=1.50, stacks=24, slices=24,
+                              z_center=0.0, bone_z_lo=-0.75, bone_z_hi=0.75, n_bones=6):
+    """High-poly multi-bone rigged cylinder/limb mesh with smooth 2-to-4 bone LBS weights."""
+    pos, nrm, uvs, tan, idx, jnts, wts = [], [], [], [], [], [], []
+    for i in range(stacks + 1):
+        v = i / float(stacks)
+        z = z_center + (v - 0.5) * height
+        # Smooth multi-bone weight distribution across bones 0..(n_bones-1)
+        u_b = np.clip((z - bone_z_lo) / max(bone_z_hi - bone_z_lo, 1e-4), 0.0, 1.0) * (n_bones - 1)
+        b0 = int(math.floor(u_b))
+        b1 = min(n_bones - 1, b0 + 1)
+        b2 = max(0, b0 - 1)
+        b3 = min(n_bones - 1, b1 + 1)
+        f = u_b - b0
+        w0 = (1.0 - f) * 0.72
+        w1 = f * 0.72
+        w2 = 0.14
+        w3 = 0.14
+        ws = w0 + w1 + w2 + w3
+        w_vec = [w0 / ws, w1 / ws, w2 / ws, w3 / ws]
+        j_vec = [b0, b1, b2, b3]
+        for j in range(slices + 1):
+            u = j / float(slices)
+            theta = u * math.tau
+            ct, st = math.cos(theta), math.sin(theta)
+            pos.append([ct * radius, st * radius, z])
+            nrm.append([ct, st, 0.0])
+            uvs.append([u, v])
+            tan.append([-st, ct, 0.0, 1.0])
+            jnts.append(j_vec)
+            wts.append(w_vec)
+    for i in range(stacks):
+        for j in range(slices):
+            a = i * (slices + 1) + j
+            b = a + 1
+            c = a + (slices + 1)
+            d = c + 1
+            idx += [a, b, d, a, d, c]
+    return {
+        "material": material, "positions": pos, "normals": nrm, "uvs": uvs,
+        "tangents": tan, "indices": idx, "joints": jnts, "weights": wts,
+    }
+
+
+def make_animated_armature(name, base_mat, n_bones=6, n_samples=30, phase=0.0):
+    """6-bone animated armature with 30 Hz breathing/sway motion so preskin + motion vectors run live."""
+    base = np.asarray(base_mat, dtype=float)
+    track = []
+    for s in range(n_samples):
+        ang = (s / float(n_samples)) * math.tau + phase
+        mats = np.zeros((n_bones, 4, 4), dtype=float)
+        cur = base.copy()
+        for b in range(n_bones):
+            sway = 0.06 * math.sin(ang + b * 0.45)
+            twist = 0.04 * math.cos(ang * 2.0 + b * 0.30)
+            cur = cur @ rot_y(sway * 0.25) @ rot_z(twist * 0.25)
+            mats[b] = cur
+        track.append(mats)
+    return {"name": name, "joint_count": n_bones, "track": track}
+
+
+def make_multi_bone_skin(name, armature_idx, n_bones=6):
+    I = np.eye(4, dtype=float)
+    return {
+        "name": name, "armature": armature_idx,
+        "joint_nums": list(range(n_bones)),
+        "inv_bind": [I] * n_bones,
+        "bind_shape": I,
+    }
+
+
+def build_shadow_contact_scene(origin=None):
+    """Scene 6: Close-up portrait bust reproducing raster contact-shadow stippling under bangs, nose, collar, and fingers."""
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    head_c = [ox + 0.35, oy, oz + 1.55]
+    eye = [ox - 0.50, oy, oz + 1.52]
+    target = [ox + 0.35, oy, oz + 1.44]
+    fov = 0.62
+
+    materials = [
+        {"name": "studio_bg", "base_color": [0.14, 0.17, 0.19, 1.0], "roughness": 0.90, "alpha_mode": "OPAQUE"},
+        {"name": "skin_smooth", "base_color": [0.88, 0.77, 0.72, 1.0], "roughness": 0.58, "alpha_mode": "OPAQUE"},
+        {"name": "hair_bangs_opq", "base_color": [0.82, 0.81, 0.80, 1.0], "roughness": 0.62, "alpha_mode": "OPAQUE",
+         "double_sided": True},
+        {"name": "collar_band", "base_color": [0.76, 0.78, 0.80, 1.0], "roughness": 0.55, "alpha_mode": "OPAQUE"},
+        {"name": "hoodie_white", "base_color": [0.90, 0.90, 0.92, 1.0], "roughness": 0.78, "alpha_mode": "OPAQUE"},
+    ]
+    meshes = {
+        "wall": [make_cube_face(0)],
+        "head": [make_sphere_face(1, radius=0.145, stacks=24, slices=32)],
+        "neck": [make_sphere_face(1, radius=0.068, stacks=14, slices=20)],
+        "chest": [make_sphere_face(1, radius=0.22, stacks=20, slices=28)],
+        "nose": [make_sphere_face(1, radius=0.022, stacks=12, slices=16)],
+        "bang_strand": [make_sphere_face(2, radius=0.022, stacks=10, slices=12)],
+        "collar": [make_sphere_face(3, radius=0.082, stacks=12, slices=20)],
+        "hoodie": [make_cube_face(4)],
+        "finger": [make_sphere_face(1, radius=0.011, stacks=10, slices=12)],
+    }
+
+    objects = [
+        {"name": "BgWall", "mesh": "wall", "matrix": box_matrix([ox + 1.2, oy - 3.0, oz], [ox + 1.4, oy + 3.0, oz + 3.2])},
+        {"name": "Floor", "mesh": "wall", "matrix": box_matrix([ox - 2.0, oy - 3.0, oz - 0.1], [ox + 2.0, oy + 3.0, oz])},
+        # Curved head, nose, neck, upper chest, white hoodie
+        {"name": "Head", "mesh": "head", "matrix": translate(*head_c) @ scale(0.95, 0.88, 1.12)},
+        {"name": "Nose", "mesh": "nose", "matrix": translate(head_c[0] - 0.135, head_c[1], head_c[2] - 0.015) @ scale(1.25, 0.75, 1.15)},
+        {"name": "Neck", "mesh": "neck", "matrix": translate(head_c[0] + 0.01, head_c[1], head_c[2] - 0.17) @ scale(0.95, 0.95, 1.55)},
+        {"name": "Chest", "mesh": "chest", "matrix": translate(head_c[0] + 0.03, head_c[1], head_c[2] - 0.34) @ scale(0.85, 1.25, 0.95)},
+        {"name": "Collar", "mesh": "collar", "matrix": translate(head_c[0] + 0.005, head_c[1], head_c[2] - 0.185) @ scale(1.02, 1.02, 0.34)},
+        {"name": "Hoodie", "mesh": "hoodie", "matrix": box_matrix([head_c[0] - 0.15, head_c[1] - 0.28, oz], [head_c[0] + 0.15, head_c[1] + 0.28, head_c[2] - 0.30])},
+    ]
+    # 11 overhanging bang strands floating ~2.2-3.5 cm in front of forehead/cheeks
+    for k in range(11):
+        u = (k / 10.0) - 0.5
+        ang = u * 1.15
+        bx = head_c[0] - 0.158 * math.cos(ang) - 0.018
+        by = head_c[1] + 0.138 * math.sin(ang)
+        bz = head_c[2] + 0.085 - 0.010 * (u * u)
+        objects.append({
+            "name": f"Bang_{k:02d}", "mesh": "bang_strand",
+            "matrix": translate(bx, by, bz) @ rot_y(0.18) @ scale(0.55, 0.80, 3.60),
+        })
+    # Side locks casting vertical near-field shadow onto cheeks
+    for side_i, sy in enumerate((-1.0, 1.0)):
+        objects.append({
+            "name": f"SideLock_{side_i}", "mesh": "bang_strand",
+            "matrix": translate(head_c[0] - 0.115, head_c[1] + sy * 0.125, head_c[2] - 0.04) @ scale(0.65, 0.75, 7.5),
+        })
+    # 4 fingers hovering ~2.5 cm in front of the white hoodie
+    for f_i in range(4):
+        objects.append({
+            "name": f"Finger_{f_i}", "mesh": "finger",
+            "matrix": translate(head_c[0] - 0.185, head_c[1] + 0.07 - f_i * 0.022, head_c[2] - 0.34 - f_i * 0.012)
+            @ rot_z(0.25) @ scale(1.1, 4.2, 0.85),
+        })
+
+    # Steep upper-front-left sun + close local point light matching close-up portrait lighting
+    sun_portrait = {
+        "direction": [-0.46, 0.24, 0.85],
+        "color": [1.0, 0.98, 0.96],
+        "ambient": [0.20, 0.21, 0.24],
+        "sky_horizon": [0.35, 0.40, 0.48],
+        "sky_zenith": [0.16, 0.24, 0.38],
+    }
+    lights = [
+        {"name": "PortraitKey", "type": "point",
+         "matrix": translate(head_c[0] - 0.95, head_c[1] + 0.45, head_c[2] + 0.85) @ scale(0.12, 0.12, 0.12),
+         "color": [1.0, 0.97, 0.94], "intensity": 0.95, "radius": 4.5, "falloff": 0.4},
+    ]
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "shadow_contact_portrait",
+        "seconds": 1.0,
+        "track_hz": 30.0,
+        "textures": [],
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": lights,
+        "sun": sun_portrait,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "q1_med",
+             "set": {"SlipstreamRenderShadowFilterQuality": 1}},
+            {"t": 0.35, "pos": eye, "rot": rot_q, "fov": fov, "segment": "q1_med", "still": 6},
+            {"t": 0.40, "pos": eye, "rot": rot_q, "fov": fov, "segment": "q3_pcss",
+             "set": {"SlipstreamRenderShadowFilterQuality": 3}},
+            {"t": 0.75, "pos": eye, "rot": rot_q, "fov": fov, "segment": "q3_pcss", "still": 6},
+        ],
+    }
+    # Cheek penumbra box directly below the overhanging bangs
+    cheek_corners = [
+        [head_c[0] - 0.145, head_c[1] + 0.095, head_c[2] + 0.015],
+        [head_c[0] - 0.145, head_c[1] - 0.095, head_c[2] + 0.015],
+        [head_c[0] - 0.145, head_c[1] - 0.095, head_c[2] - 0.075],
+        [head_c[0] - 0.145, head_c[1] + 0.095, head_c[2] - 0.075],
+    ]
+    meta = {"eye": eye, "target": target, "fov": fov, "cheek_penumbra": cheek_corners}
+    return scene, path, meta
+
+
+def build_rig_crowd_scene(origin=None):
+    """Scene 7: High-complexity animated SL rigged-avatar crowd (48 multi-bone avatars, hidden alpha cuts, local lights)."""
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 5.5, oy, oz + 2.1]
+    target = [ox + 12.0, oy, oz + 1.3]
+    fov = 0.92
+
+    textures = [
+        tex_feathered_hair("rc_hair_a", (220, 185, 130)),
+        tex_feathered_hair("rc_hair_b", (110, 75, 55)),
+        tex_hair_normal("rc_hair_nrm"),
+        tex_checker("rc_floor", (145, 150, 158), (110, 115, 125)),
+    ]
+    materials = [
+        {"name": "ground", "base_color": [0.9, 0.9, 0.9, 1.0], "roughness": 0.88, "alpha_mode": "OPAQUE",
+         "textures": {"base": "rc_floor"}},
+        {"name": "av_skin", "base_color": [0.85, 0.72, 0.65, 1.0], "roughness": 0.62, "alpha_mode": "OPAQUE"},
+        {"name": "av_outfit", "base_color": [0.22, 0.30, 0.48, 1.0], "roughness": 0.55, "alpha_mode": "OPAQUE"},
+        {"name": "av_hair_a", "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.70, "alpha_mode": "BLEND",
+         "double_sided": True, "textures": {"base": "rc_hair_a", "normal": "rc_hair_nrm"}},
+        {"name": "av_hair_b", "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.70, "alpha_mode": "BLEND",
+         "double_sided": True, "textures": {"base": "rc_hair_b", "normal": "rc_hair_nrm"}},
+        # Hidden mesh-body alpha-cut sub-faces (tint.a == 0, modeling Maitreya/Legacy/Reborn alpha HUDs)
+        {"name": "av_hidden_cut", "base_color": [0.95, 0.25, 0.25, 0.0], "roughness": 0.60, "alpha_mode": "BLEND",
+         "double_sided": True},
+    ]
+    # ~11,200 visible body verts + ~4,600 outfit verts + ~8,800 hidden alpha-cut verts (10 sub-faces) + ~700 hair verts
+    # Total across 48 avatars: ~1.21M rigged vertices (~42% hidden alpha-cut faces), mirroring dense SL mesh-body crowds.
+    meshes = {
+        "ground": [make_cube_face(0)],
+        "rig_body": [make_rigged_cylinder_face(1, radius=0.17, height=1.55, stacks=96, slices=116, z_center=0.0)],
+        "rig_outfit": [make_rigged_cylinder_face(2, radius=0.20, height=0.95, stacks=64, slices=72, z_center=-0.05)],
+        "rig_hair_a": [make_hair_stack_mesh(3, layers=6, nx=8, ny=10, sx=0.58, sy=0.82, spacing=0.025, rigged=True)],
+        "rig_hair_b": [make_hair_stack_mesh(4, layers=6, nx=8, ny=10, sx=0.58, sy=0.82, spacing=0.025, rigged=True)],
+        "rig_hidden_cut": [make_rigged_cylinder_face(5, radius=0.172, height=0.14, stacks=24, slices=36, z_center=0.0)],
+    }
+    objects = [
+        {"name": "Ground", "mesh": "ground", "matrix": box_matrix([ox - 12, oy - 24, oz - 0.2], [ox + 36, oy + 24, oz])},
+    ]
+    armatures, skins = [], []
+    rot_f = facing_cam_rot()
+    idx = 0
+    for row_i, dist_x in enumerate([1.5, 5.0, 9.0, 13.5, 18.5, 24.0]):
+        n_col = 8
+        span = 5.5 + row_i * 1.8
+        for col_i in range(n_col):
+            t = (col_i / float(n_col - 1)) - 0.5
+            ay = oy + t * span * 2.0 + (0.35 if (row_i & 1) else -0.35)
+            ax = ox + dist_x + ((col_i % 3) - 1) * 0.35
+            az = oz + 0.85
+            ai = len(armatures)
+            # Half the crowd holds an idle pose (standing/chatting) and half animates at 30 Hz, matching real SL crowds.
+            if (idx & 1) == 0:
+                armatures.append(make_animated_armature(f"rc_arm_{idx:02d}", translate(ax, ay, az) @ rot_f,
+                                                        n_bones=6, n_samples=1, phase=idx * 0.37))
+            else:
+                armatures.append(make_animated_armature(f"rc_arm_{idx:02d}", translate(ax, ay, az) @ rot_f,
+                                                        n_bones=6, n_samples=30, phase=idx * 0.37))
+            si = len(skins)
+            skins.append(make_multi_bone_skin(f"rc_skin_{idx:02d}", ai, n_bones=6))
+            common = {"skin": si, "matrix": np.eye(4), "double_sided": True}
+            if idx == 0:
+                common["self_avatar"] = True
+            objects.append({"name": f"av_{idx:02d}_body", "mesh": "rig_body", **common})
+            objects.append({"name": f"av_{idx:02d}_outfit", "mesh": "rig_outfit", **common})
+            objects.append({"name": f"av_{idx:02d}_hair", "mesh": "rig_hair_a" if (idx & 1) == 0 else "rig_hair_b", **common})
+            # 10 hidden alpha-cut mesh-body sub-faces per avatar (480 rigged hidden draws total)
+            for c_i in range(10):
+                objects.append({"name": f"av_{idx:02d}_cut_{c_i}", "mesh": "rig_hidden_cut", **common})
+            idx += 1
+
+    lights = []
+    for li in range(12):
+        lx = ox + 1.0 + (li % 4) * 6.5
+        ly = oy + ((li // 4) - 1) * 7.5
+        hue = [
+            [1.0, 0.85, 0.72], [0.75, 0.90, 1.0], [1.0, 0.78, 0.92], [0.85, 1.0, 0.80]
+        ][li % 4]
+        lights.append({
+            "name": f"CrowdLamp_{li:02d}", "type": "point",
+            "matrix": translate(lx, ly, oz + 4.2) @ scale(0.25, 0.25, 0.25),
+            "color": hue, "intensity": 0.90, "radius": 14.0, "falloff": 0.5,
+        })
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "rig_crowd_stress",
+        "seconds": 1.0,
+        "track_hz": 30.0,
+        "textures": textures,
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "skins": skins,
+        "armatures": armatures,
+        "lights": lights,
+        "sun": SKY_ENV_FRONT,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fullres",
+             "set": {"RenderVKMBOITHalfRes": 0, "RenderVKCrowdAvatarAlpha": 0}},
+            {"t": 0.55, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fullres", "still": 6},
+            {"t": 0.60, "pos": eye, "rot": rot_q, "fov": fov, "segment": "halfres",
+             "set": {"RenderVKMBOITHalfRes": 1, "RenderVKCrowdAvatarAlpha": 0}},
+            {"t": 1.15, "pos": eye, "rot": rot_q, "fov": fov, "segment": "halfres", "still": 6},
+        ],
+    }
+    return scene, path, {"eye": eye, "target": target, "fov": fov}
+
+
+def build_rt_noise_scene(origin=None):
+    """Scene 8: Standalone temporal RT noise lab (18 competing lights, glossy dark floor, glass wall, rough metal, GI alcove).
+
+    Run via --scenes rt_noise (forces BenchFreezeStills=0, still=32) to measure live temporal
+    PSNR (dB) and per-pixel temporal variance of ReSTIR DI, RT reflections, and GI denoising.
+    """
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 4.8, oy - 0.3, oz + 1.65]
+    target = [ox + 3.2, oy + 0.1, oz + 1.15]
+    fov = 0.96
+
+    textures = [
+        tex_checker("rn_floor_tex", (42, 44, 52), (24, 26, 32), size=128, cells=8),
+        tex_hair_normal("rn_bump_nrm", size=128),
+        tex_gobo_bars("rn_gobo", size=128),
+        tex_feathered_hair("rn_hair", (195, 165, 130), size=128),
+        tex_soft_pane("rn_glass", (185, 215, 240), size=64),
+    ]
+    materials = [
+        # 0: dark glossy PBR floor (left half, low roughness -> specular virtual-motion & firefly stress)
+        {"name": "floor_glossy", "base_color": [0.22, 0.23, 0.27, 1.0], "roughness": 0.14, "metallic": 0.12,
+         "alpha_mode": "OPAQUE", "textures": {"base": "rn_floor_tex", "normal": "rn_bump_nrm"}},
+        # 1: dark mid-rough PBR floor (right half -> rough RT reflection + ReSTIR specular noise)
+        {"name": "floor_rough", "base_color": [0.20, 0.21, 0.25, 1.0], "roughness": 0.36, "metallic": 0.08,
+         "alpha_mode": "OPAQUE", "textures": {"base": "rn_floor_tex", "normal": "rn_bump_nrm"}},
+        # 2: dark matte architectural shell / ceiling / alcove walls (dark-surface GI variance stress)
+        {"name": "shell_dark", "base_color": [0.10, 0.10, 0.12, 1.0], "roughness": 0.86, "alpha_mode": "OPAQUE"},
+        # 3: rough metallic right wall (rough reflection lobe & specular denoiser stress)
+        {"name": "wall_metal", "base_color": [0.58, 0.56, 0.62, 1.0], "roughness": 0.38, "metallic": 0.78,
+         "alpha_mode": "OPAQUE", "textures": {"normal": "rn_bump_nrm"}},
+        # 4: front-layer glass wall overlooking lit side corridor
+        {"name": "glass_wall", "base_color": [0.72, 0.84, 0.95, 0.34], "roughness": 0.06, "metallic": 0.05,
+         "alpha_mode": "BLEND", "double_sided": True, "textures": {"base": "rn_glass"}},
+        # 5: glossy dark pillar / mullions
+        {"name": "pillar_gloss", "base_color": [0.16, 0.17, 0.21, 1.0], "roughness": 0.22, "metallic": 0.55,
+         "alpha_mode": "OPAQUE"},
+        # 6: normal-mapped curved skin bust (local-light bump terminator + specular curve stress)
+        {"name": "bust_skin", "base_color": [0.78, 0.64, 0.56, 1.0], "roughness": 0.42, "alpha_mode": "OPAQUE",
+         "textures": {"normal": "rn_bump_nrm"}},
+        # 7: feathered hair cards over bust
+        {"name": "bust_hair", "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.65, "alpha_mode": "BLEND",
+         "double_sided": True, "textures": {"base": "rn_hair", "normal": "rn_bump_nrm"}},
+        # 8: back-corridor emissive accent strip (visible through glass wall)
+        {"name": "emissive_strip", "base_color": [0.25, 0.65, 1.0, 1.0], "emissive": [1.6, 2.8, 4.5],
+         "roughness": 0.3, "alpha_mode": "OPAQUE"},
+    ]
+    meshes = {
+        "cube0": [make_cube_face(0)],
+        "cube1": [make_cube_face(1)],
+        "cube2": [make_cube_face(2)],
+        "cube3": [make_cube_face(3)],
+        "cube4": [make_cube_face(4)],
+        "cube5": [make_cube_face(5)],
+        "bust_head": [make_sphere_face(6, radius=0.42, stacks=24, slices=32)],
+        "bust_torso": [make_sphere_face(6, radius=0.52, stacks=20, slices=28)],
+        "bust_hair": [make_hair_stack_mesh(7, layers=6, nx=6, ny=8, sx=0.72, sy=0.88, spacing=0.03, rigged=False)],
+        "cube8": [make_cube_face(8)],
+    }
+    objects = [
+        # Split glossy / mid-rough dark floor
+        {"name": "FloorGlossy", "mesh": "cube0", "matrix": box_matrix([ox - 7.0, oy - 6.0, oz - 0.25], [ox + 7.5, oy + 0.0, oz])},
+        {"name": "FloorRough",  "mesh": "cube1", "matrix": box_matrix([ox - 7.0, oy + 0.0, oz - 0.25], [ox + 7.5, oy + 6.0, oz])},
+        # Closed dark ceiling + rear + front + outer hallway walls
+        {"name": "Ceiling",     "mesh": "cube2", "matrix": box_matrix([ox - 7.0, oy - 6.0, oz + 5.2], [ox + 7.5, oy + 6.0, oz + 5.6])},
+        {"name": "BackWall",    "mesh": "cube2", "matrix": box_matrix([ox + 7.2, oy - 6.0, oz - 0.2], [ox + 7.6, oy + 6.0, oz + 5.4])},
+        {"name": "FrontWall",   "mesh": "cube2", "matrix": box_matrix([ox - 7.4, oy - 6.0, oz - 0.2], [ox - 7.0, oy + 6.0, oz + 5.4])},
+        {"name": "LeftOuter",   "mesh": "cube2", "matrix": box_matrix([ox - 7.0, oy + 5.6, oz - 0.2], [ox + 7.5, oy + 6.0, oz + 5.4])},
+        # Right rough metallic wall
+        {"name": "RightMetal",  "mesh": "cube3", "matrix": box_matrix([ox - 7.0, oy - 6.0, oz - 0.2], [ox + 7.5, oy - 5.6, oz + 5.4])},
+        # Left glass wall dividing main lounge from lit side corridor (y = +3.2)
+        {"name": "GlassWallA",  "mesh": "cube4", "matrix": box_matrix([ox - 3.0, oy + 3.16, oz + 0.05], [ox + 1.8, oy + 3.24, oz + 4.4])},
+        {"name": "GlassWallB",  "mesh": "cube4", "matrix": box_matrix([ox + 2.1, oy + 3.16, oz + 0.05], [ox + 6.4, oy + 3.24, oz + 4.4])},
+        {"name": "GlassMull0",  "mesh": "cube5", "matrix": box_matrix([ox + 1.8, oy + 3.08, oz], [ox + 2.1, oy + 3.32, oz + 5.2])},
+        {"name": "GlassHeader", "mesh": "cube5", "matrix": box_matrix([ox - 3.2, oy + 3.08, oz + 4.4], [ox + 6.6, oy + 3.32, oz + 5.2])},
+        # Emissive accent strip in corridor behind glass
+        {"name": "CorridorLED", "mesh": "cube8", "matrix": box_matrix([ox - 1.5, oy + 5.45, oz + 1.8], [ox + 5.5, oy + 5.58, oz + 2.05])},
+        # Structural pillars & ceiling baffles (partial light occlusion -> ReSTIR visibility noise)
+        {"name": "PillarA",     "mesh": "cube5", "matrix": box_matrix([ox + 0.6, oy - 2.6, oz], [ox + 1.15, oy - 2.05, oz + 5.2])},
+        {"name": "PillarB",     "mesh": "cube5", "matrix": box_matrix([ox + 3.4, oy - 1.4, oz], [ox + 4.0, oy - 0.8, oz + 5.2])},
+        {"name": "AlcoveWall",  "mesh": "cube2", "matrix": box_matrix([ox + 3.8, oy + 0.6, oz], [ox + 4.15, oy + 3.1, oz + 4.2])},
+        {"name": "BeamA",       "mesh": "cube5", "matrix": box_matrix([ox + 0.5, oy - 5.6, oz + 4.35], [ox + 1.0, oy + 3.1, oz + 5.2])},
+        {"name": "BeamB",       "mesh": "cube5", "matrix": box_matrix([ox + 3.6, oy - 5.6, oz + 4.35], [ox + 4.1, oy + 3.1, oz + 5.2])},
+        # Central normal-mapped bust + feathered hair
+        {"name": "BustTorso",   "mesh": "bust_torso", "matrix": translate(ox + 1.6, oy - 0.1, oz + 0.85) @ scale(0.95, 1.05, 1.35)},
+        {"name": "BustHead",    "mesh": "bust_head",  "matrix": translate(ox + 1.6, oy - 0.1, oz + 1.85)},
+        {"name": "BustHair",    "mesh": "bust_hair",  "matrix": translate(ox + 1.6, oy - 0.1, oz + 1.85) @ facing_cam_rot()},
+    ]
+
+    # 18 competing local lights (14 point lights + 4 gobo projectors) at varying occlusion & color
+    lights = []
+    pt_specs = [
+        (-2.2, -3.5, 3.8, [1.00, 0.72, 0.48], 1.15, 11.0),
+        (-1.0,  1.6, 3.6, [0.55, 0.82, 1.00], 1.05, 11.0),
+        ( 0.2, -0.4, 3.9, [1.00, 0.92, 0.82], 1.25, 12.0),
+        ( 1.9, -3.9, 2.8, [1.00, 0.42, 0.75], 1.20, 10.0),
+        ( 2.4,  1.8, 3.4, [0.45, 0.95, 0.85], 1.10, 10.5),
+        ( 4.6, -3.2, 3.6, [0.95, 0.80, 0.55], 1.15, 11.0),
+        ( 5.4, -0.2, 2.6, [0.65, 0.72, 1.00], 0.95, 10.0),
+        ( 6.0,  2.2, 3.4, [1.00, 0.55, 0.35], 0.90,  9.5),
+        # Corridor lights behind left glass wall
+        (-0.5,  4.4, 3.2, [0.35, 0.75, 1.00], 1.35,  9.0),
+        ( 2.8,  4.5, 3.0, [1.00, 0.45, 0.85], 1.30,  9.0),
+        ( 5.2,  4.4, 3.2, [0.55, 1.00, 0.75], 1.10,  9.0),
+        # Low accent / floor bounce lights
+        ( 0.8, -4.6, 1.1, [1.00, 0.62, 0.30], 0.85,  8.5),
+        ( 3.2, -4.6, 1.2, [0.45, 0.70, 1.00], 0.85,  8.5),
+        ( 2.5, -1.9, 1.8, [0.95, 0.85, 0.70], 0.75,  8.0),
+    ]
+    for i, (lx, ly, lz, col, inten, rad) in enumerate(pt_specs):
+        lights.append({
+            "name": f"RnPt_{i:02d}", "type": "point",
+            "matrix": translate(ox + lx, oy + ly, oz + lz) @ scale(0.2, 0.2, 0.2),
+            "color": col, "intensity": inten, "radius": rad, "falloff": 0.5,
+        })
+    proj_specs = [
+        (-1.2, -1.5, 4.1, [ 1.6, -0.1, 1.2], [1.00, 0.88, 0.74], 1.35, 12.0, 0.75),
+        ( 2.8,  0.9, 4.1, [ 0.8, -2.2, 0.3], [0.60, 0.82, 1.00], 1.25, 12.0, 0.72),
+        ( 4.8, -2.5, 4.1, [ 1.6, -0.2, 1.4], [1.00, 0.58, 0.80], 1.15, 12.0, 0.70),
+        ( 0.4,  2.4, 4.0, [ 4.5, -1.5, 0.4], [0.78, 0.96, 0.82], 1.10, 12.0, 0.74),
+    ]
+    for i, (px, py, pz, tgt, col, inten, rad, pfov) in enumerate(proj_specs):
+        p_pos = [ox + px, oy + py, oz + pz]
+        p_tgt = [ox + tgt[0], oy + tgt[1], oz + tgt[2]]
+        lights.append({
+            "name": f"RnProj_{i:02d}", "type": "spot",
+            "matrix": spot_matrix(p_pos, p_tgt),
+            "color": col, "intensity": inten, "radius": rad, "falloff": 0.5,
+            "fov": pfov, "focus": 0.0, "ambiance": 0.0, "gobo": "rn_gobo",
+        })
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "rt_noise_indoor",
+        "seconds": 2.0,
+        "track_hz": 30.0,
+        "textures": textures,
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": lights,
+        "sun": SKY_ENV_DIM,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "settle"},
+            {"t": 0.60, "pos": eye, "rot": rot_q, "fov": fov, "segment": "indoor_noise", "still": 32},
+            {"t": 1.20, "pos": eye, "rot": rot_q, "fov": fov, "segment": "indoor_noise"},
+        ],
+    }
+    return scene, path, {"eye": eye, "target": target, "fov": fov}
+
+
 def build_mega_scene():
-    """Single-launch skybox mega-capture stacking all 5 isolated bays 650 m apart vertically (Z = 50..2650 m)."""
+    """Single-launch skybox mega-capture stacking 6 isolated bays 650 m apart vertically (Z = 50..3300 m).
+
+    Keep rig_crowd standalone (--scenes rig_crowd) so animated replay armatures do not inflate
+    skinning/prepass timings in unrelated static bays.
+    """
     bays = [
-        ("edge",       lambda: build_edge_scene([128.0, 128.0, 50.0])),
-        ("light_part", lambda: build_light_part_scene([128.0, 128.0, 700.0], enclosed=True)),
-        ("hair_head",  lambda: build_hair_head_scene([128.0, 128.0, 1350.0], enclosed=True)),
-        ("crowd",      lambda: build_crowd_scene([128.0, 128.0, 2000.0])),
-        ("fill",       lambda: build_fill_scene([128.0, 128.0, 2650.0])),
+        ("edge",           lambda: build_edge_scene([128.0, 128.0, 50.0])),
+        ("light_part",     lambda: build_light_part_scene([128.0, 128.0, 700.0], enclosed=True)),
+        ("hair_head",      lambda: build_hair_head_scene([128.0, 128.0, 1350.0], enclosed=True)),
+        ("crowd",          lambda: build_crowd_scene([128.0, 128.0, 2000.0])),
+        ("fill",           lambda: build_fill_scene([128.0, 128.0, 2650.0])),
+        ("shadow_contact", lambda: build_shadow_contact_scene([128.0, 128.0, 3300.0])),
     ]
     textures, tex_seen = [], set()
     materials, meshes, objects, skins, armatures, lights, particles = [], {}, [], [], [], [], []
@@ -1471,7 +1952,24 @@ BUILDERS = {
     "hair_head": build_hair_head_scene,
     "crowd": build_crowd_scene,
     "fill": build_fill_scene,
+    "shadow_contact": build_shadow_contact_scene,
+    "rig_crowd": build_rig_crowd_scene,
+    "rt_noise": build_rt_noise_scene,
 }
+
+
+def stipple_score(rgb_crop):
+    """High-frequency salt-and-pepper stipple energy: mean |luma - 3x3_neighbor_mean|."""
+    if rgb_crop.shape[0] < 4 or rgb_crop.shape[1] < 4:
+        return 0.0
+    luma = (0.299 * rgb_crop[:, :, 0] + 0.587 * rgb_crop[:, :, 1] + 0.114 * rgb_crop[:, :, 2]).astype(np.float32)
+    nbr = (
+        luma[:-2, :-2] + luma[:-2, 1:-1] + luma[:-2, 2:]
+        + luma[1:-1, :-2] + luma[1:-1, 2:]
+        + luma[2:, :-2] + luma[2:, 1:-1] + luma[2:, 2:]
+    ) * (1.0 / 8.0)
+    hf = np.abs(luma[1:-1, 1:-1] - nbr)
+    return round(float(np.mean(hf)), 3), round(float(np.percentile(hf, 95)), 3)
 
 
 def read_png_rgb(path):
@@ -1585,12 +2083,14 @@ def extract_segment_perf(jr):
             continue
         passes = seg.get("passes", {})
         ap = {k: round(passes[k]["avg"], 3) for k in ALPHA_PASS_KEYS if k in passes and passes[k].get("n")}
+        cp = {k: round(passes[k]["avg"], 3) for k in CORE_PASS_KEYS if k in passes and passes[k].get("n")}
         out[name] = {
             "frame_p50": round(seg.get("frame_ms", {}).get("p50", 0.0), 3),
             "gpu_avg": round(seg.get("gpu_ms", {}).get("avg", 0.0), 3),
             "gpu_p95": round(seg.get("gpu_ms", {}).get("p95", 0.0), 3),
             "alpha_sum_ms": round(sum(ap.values()), 3),
             "alpha_passes": ap,
+            "core_passes": cp,
         }
     return out
 
@@ -1634,9 +2134,10 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                 meta = json.load(f)
 
             still_rep = os.path.join(out_dir, f"still_{prof}_{sc}.json")
+            extra_flags = ["--set", "BenchFreezeStills", "0"] if sc == "rt_noise" else []
             rc = launch_viewer(viewer, [
                 "--bench", cap_dir, "--bench-path", path_file, "--bench-loops", "1", "--bench-report", still_rep,
-            ] + prof_flags, home_dir)
+            ] + prof_flags + extra_flags, home_dir)
             sc_out = {"still_rc": rc, "checks": {}, "perf": {}}
             record_assert(f"{prof}/{sc}/still_exit", rc == 0 and os.path.exists(still_rep), f"rc={rc}")
             if rc == 0 and os.path.exists(still_rep):
@@ -1706,6 +2207,17 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                             mx_p = int(np.max(ia[y0:y1, x0:x1]))
                             bchk["particles_max_luma"] = mx_p
                             record_assert(f"{prof}/light_part/particles_rendered", mx_p >= 120, f"max_rgb={mx_p}")
+                        if "pfog_dome_corners" in bay_meta:
+                            r_pf = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"], bay_meta["pfog_dome_corners"], w, h)
+                            if r_pf:
+                                x0, y0, x1, y1 = r_pf
+                                crop = ia[y0:y1, x0:x1].astype(np.float32)
+                                mr, mg, mb = float(np.mean(crop[:, :, 0])), float(np.mean(crop[:, :, 1])), float(np.mean(crop[:, :, 2]))
+                                ml = (mr + mg + mb) / 3.0
+                                bchk["pfog_dome_rgb"] = [round(mr, 1), round(mg, 1), round(mb, 1)]
+                                record_assert(f"{prof}/light_part/pfog_dome_luminous",
+                                              ml >= 100.0 and (mg - mr) >= -8.0,
+                                              f"rgb=({mr:.1f},{mg:.1f},{mb:.1f}) luma={ml:.1f}")
                     elif bay_name == "hair_head" and all(k in bsegs for k in ("avboit_full", "sorted_ref")):
                         ia, isr = read_png_rgb(bsegs["avboit_full"]), read_png_rgb(bsegs["sorted_ref"])
                         h, w, _ = ia.shape
@@ -1758,6 +2270,35 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                         bchk["zoom_focus_promo_m0_vs_m1"] = dz
                         record_assert(f"{prof}/crowd/zoom_focus_promotion", dz["mean"] < 2.5,
                                       f"zoom m0->m1 mean={dz['mean']}, psnr={dz['psnr']}")
+                    elif bay_name == "shadow_contact" and "q1_med" in bsegs:
+                        im_q1 = read_png_rgb(bsegs["q1_med"])
+                        h, w, _ = im_q1.shape
+                        r_chk = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"],
+                                             bay_meta["cheek_penumbra"], w, h)
+                        if r_chk:
+                            x0, y0, x1, y1 = r_chk
+                            m1, p95_1 = stipple_score(im_q1[y0:y1, x0:x1])
+                            bchk["q1_cheek_stipple"] = {"mean": m1, "p95": p95_1}
+                            record_assert(f"{prof}/shadow_contact/q1_no_stipple", p95_1 < 6.0,
+                                          f"cheek_hf mean={m1}, p95={p95_1}")
+                            if "q3_pcss" in bsegs:
+                                im_q3 = read_png_rgb(bsegs["q3_pcss"])
+                                m3, p95_3 = stipple_score(im_q3[y0:y1, x0:x1])
+                                bchk["q3_cheek_stipple"] = {"mean": m3, "p95": p95_3}
+                                record_assert(f"{prof}/shadow_contact/q3_no_stipple", p95_3 < 8.0,
+                                              f"cheek_hf mean={m3}, p95={p95_3}")
+                    elif bay_name == "rt_noise":
+                        for nrec in jr.get("noise", []):
+                            if nrec.get("segment") == "indoor_noise":
+                                psnr = round(float(nrec.get("psnr_db", 0.0)), 2)
+                                tvar = round(float(nrec.get("temporal_variance", 0.0)), 6)
+                                mvar = round(float(nrec.get("max_pixel_variance", 0.0)), 5)
+                                bchk["indoor_noise"] = {
+                                    "psnr_db": psnr, "temporal_variance": tvar, "max_pixel_variance": mvar,
+                                    "frames": int(nrec.get("frames", 0)),
+                                }
+                                record_assert(f"{prof}/rt_noise/psnr_finite", psnr > 15.0,
+                                              f"psnr={psnr} dB, tvar={tvar}, max_var={mvar}")
 
             if loops > 0 and sc in ("crowd", "fill", "light_part"):
                 if sc == "crowd":

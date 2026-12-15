@@ -39,7 +39,7 @@ struct DrawViewP {          // = clean_draw_view.glsl DrawView / C++ VKDrawPush 
     vec4 water_fog;
     vec4 origin;            // #555: 0 for probe faces (world-space view_proj)
 };
-struct CullParamsP {        // = clean_cull.comp CullParams / C++ VKCullPush (224 B)
+struct CullParamsP {        // = clean_cull.comp CullParams / C++ VKCullPush (240 B)
     vec4  planes[6];
     vec4  cam_pos;
     vec4  lod_cam_pos;
@@ -67,6 +67,10 @@ struct CullParamsP {        // = clean_cull.comp CullParams / C++ VKCullPush (22
     uint  rig_off_pad0;
     uint  rig_off_pad1;
     uint  rig_off_pad2;
+    uint  vs_inst_lo;
+    uint  vs_inst_hi;
+    uint  vs_inst_count;
+    uint  vs_inst_pad;
 };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer DrawViewRef { DrawViewP v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer PrbJobRW { PrbJob jobs[]; };

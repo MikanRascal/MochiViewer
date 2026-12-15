@@ -15887,17 +15887,6 @@ newui:upload</string></map>
     <key>Value</key>
     <integer>128</integer>
   </map>
-  <key>RenderVKSkinningCoR</key>
-  <map>
-    <key>Comment</key>
-    <string>Vulkan (#1581): optimised centre-of-rotation skinning (Le and Hodgins, SIGGRAPH 2016) for rigged mesh instead of linear blend skinning: twisted wrists and forearms, shoulders, hips, elbows, knees, necks and tails keep their volume instead of pinching (the "candy wrapper"), without the bulge of dual quaternion skinning. Bone scale (shape sliders, fitted-mesh collision volumes, animated scale) stays on the linear path, so fitted mesh and sliders behave as before. One switch for every avatar, local only (others see their own viewer's skinning). Centres are computed per avatar over all of its rigged meshes (so a button, a collar or a head moves with the surface under it), off the main thread; a mesh shows linear blend skinning until its avatar is ready. Costs about 65 MB of video memory while on (freed about 10 s after it is turned off). Held off while Cluster LOD (RenderVKClusterLOD) draws the avatars. Off (default) = exactly the linear blend skinning output, at no cost. Log tag VKCoR. Live</string>
-    <key>Persist</key>
-    <integer>1</integer>
-    <key>Type</key>
-    <string>Boolean</string>
-    <key>Value</key>
-    <integer>0</integer>
-  </map>
   <key>RenderVKJointRowStream</key>
   <map>
     <key>Comment</key>
@@ -16810,17 +16799,6 @@ newui:upload</string></map>
     <string>Boolean</string>
     <key>Value</key>
     <integer>1</integer>
-  </map>
-  <key>RenderVKOcclusionCull</key>
-  <map>
-    <key>Comment</key>
-    <string>Vulkan (#167): after the depth pre-pass, build a Hi-Z pyramid from its depth and skip pass-1 drawing of static opaque/mask objects that are completely hidden behind it (exact for the current frame: no popping). Counters occlTested / occlCulled appear in the hitch-log averages. Experimental, off by default.</string>
-    <key>Persist</key>
-    <integer>0</integer>
-    <key>Type</key>
-    <string>Boolean</string>
-    <key>Value</key>
-    <integer>0</integer>
   </map>
   <key>RenderVKOcclusion2Phase</key>
   <map>

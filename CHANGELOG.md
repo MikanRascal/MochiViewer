@@ -1,5 +1,48 @@
 # Mochi Viewer Changelog
 
+## v1.9.0 (2026-12-15)
+
+### Rigged Pipeline, Two-Phase Hi-Z Culling, Denoiser & Shadow Overhaul, Dead Subsystem Removal
+- **All-avatar held-pose pelvis-local skin cache, chunked multi-workgroup pre-skinning & RTX-Raster `skip_prev_nrm` (`llcleanrenderervk.{h,cpp}`, `clean_cull.comp`, `clean_preskin_expand.comp`, `clean_preskin.comp`, `regen_world_spv.py`):**
+  - Enabled `kAvVisHeldCache` across all GPU-driven avatars (including non-rate-limited and replay avatars) with pelvis-local caching and RT BLAS refit gating on held poses.
+  - Added `clean_preskin_expand.comp` (`kWorldPreskinExpandSpv`) to split large rigged meshes into `<= 2048`-vertex chunks into `mPreskinChunkList` / `mPreskinChunkState` with atomic posed-AABB merge and indirect dispatch, eliminating single-workgroup tail stalls on high-poly avatar meshes (`c_preskin` `-49%` to `-67%` on `rig_crowd`).
+  - Fixed `skip_prev_nrm` (`u_flags` bit 1) to check `RenderVKRayTracing` in addition to `mMotionFormat`, skipping unused previous-frame normal/tangent skinning and cutting `prev_v` write bandwidth by `40%` on Raster presets running on RT-capable GPUs.
+- **Unified static, worn-rigid, and rigged two-phase Hi-Z occlusion culling + rigged alpha-blend Hi-Z culling (`clean_occl2.comp`, `llcleanrenderervk.{h,cpp}`, `clean_vis_shade.comp`):**
+  - Extended `clean_occl2.comp` to 12 rows (`static 0..3`, `rigged 4..7`, `static alpha 8..9`, `rigged alpha 10..11`), added a 1-workgroup Mode 3 (`PREP`) pass computing tight GPU indirect dispatch dimensions (`pcount[12..15]`) from active bucket counters, and replaced Phase 1's 6-barrier Kogge-Stone scan with a 1-barrier `subgroupExclusiveAdd` scan (`c_occl_split` / `c_occl_p2` `-53%` to `-95%`, e.g., `0.554 -> 0.030 ms` on High RT `rig_crowd`).
+  - Added main-view rigged alpha-blend Hi-Z culling (`plist[8..9]` + lockstep `cmd_alpha_pick`/`cmd_alpha_front` compaction, keeping off-main-view buffers untouched) feeding `recordAlphaPrune`, AVBOIT moments/shade, BlendSplit front/pick, and alpha depth passes.
+- **Raster shadow overlay pruning & scissoring (`llcleanrenderervk.{h,cpp}`, `clean_cull.comp`):**
+  - Pruned sub-texel rigged alpha-mask shadow draws on far cascades (`c >= 2`), skipped per-cascade dynamic shadow overlay copy/draw when intersecting avatars have clean poses, and scissored dynamic shadow overlays to dirty caster bounds.
+- **Visible-pixel subgroup software sampler feedback (`clean_vis_shade.comp`, `clean_cull.comp`, `llcleanrenderervk.{h,cpp}`):**
+  - Added subgroup-coalesced visible-pixel mip demand (`vis_tex_demand`, set 2 b12) in `clean_vis_shade.comp`, capped `clean_cull.comp` AABB pre-warm demand at `256` texels under `VISBUF_DEMAND_CULL`, and deferred `flushTexDemandReadback()`.
+- **Lighting, RT noise, denoiser & volumetric particle-fog upgrades (`clean_surface_light.glsl`, `clean_draw_common.glsl`, `clean_deferred_light.comp`, `clean_dn_temporal.comp`, `clean_dn_atrous.comp`, `clean_pfog_light.comp`, `clean_pfog_march.comp`, `llcleanrenderervk.cpp`):**
+  - Extended Chiang, Li & Burley bump-terminator softening (`localTerminatorG`) to shadowed local lights and projectors.
+  - Lowered `PDN_RAD_FIREFLY` (`32 -> 16`), added leave-one-out specular firefly clamping in `clean_dn_temporal.comp`, fixed RT reflection `L >= 2` sparse-lattice history wipes in `clean_deferred_light.comp` Pass 13 (`rt_noise` High RT `-0.96 ms` / `+0.17 dB` PSNR, Ultra `-8.60 ms` / `+0.21 dB` PSNR), and added `dnSunRaw()` early-outs in `clean_dn_temporal.comp` (`-0.496 ms` / `-15.4%` on Ultra) and `clean_dn_atrous.comp` (`-0.303 ms` / `-8.2%` on Ultra).
+  - Replaced single-octave particle-fog extinction with Wrenninge 3-octave multi-scattering transmittance and added `PFOG_RT` opaque wall occlusion (`light_part` bay dome luma parity restored across Raster, High RT, and Ultra).
+  - Bound placeholder descriptors on set 5 (`mDsetRtFront`) in `mRtReflLayout` for `recordDeferRtRefl` and `flushProbeWave`, eliminating `VUID-vkCmdDispatch*-None-08600` under Vulkan validation.
+- **Dead and broken subsystem removal (`llcleanrenderervk.{h,cpp}`, `regen_world_spv.py`, `settings.xml`, preferences XUI & catalog):**
+  - Removed broken experimental Center-of-Rotation skinning (`RenderVKSkinningCoR`, `llcleanrigcor.{h,cpp}`, `clean_preskin_cor.comp`, and all associated UI/catalog entries) which caused cross-`inv_bind` vertex explosions on rigged avatars.
+  - Removed dead legacy single-phase occlusion culling (`RenderVKOcclusionCull`, `clean_occl.comp`, `ensureOcclusion`/`recordOcclusion`) and unused `clean_sea_probe.comp` (replaced by unified two-phase Hi-Z `clean_occl2.comp`).
+- **Multi-preset verification (RTX-class GPU, 1080p-class window / DLSS Quality, `unfocused_frames == 0`):**
+  - 77-avatar crowd (`2 - Mid Fast Raster` vs `v1.8.5` Raster baseline): frame avg `16.07 -> 13.63 ms` (`62.2 -> 73.4 FPS`, `+17.9%`), p50 `15.89 -> 13.57 ms` (`-14.6%`), p95 `21.21 -> 17.46 ms` (`-17.6%`), p99 `26.87 -> 22.00 ms` (`-18.1%`), GPU avg `15.08 -> 12.54 ms` (`-16.9%`), GPU p95 `16.34 -> 14.07 ms` (`-13.9%`), `c_preskin` `4.135 -> 0.445 ms` (`-89.2%`), `g_pre_rigged` `3.047 -> 2.183 ms` (`-28.4%`).
+  - 77-avatar crowd (`5 - Crowd Events`): frame avg `12.49 ms` (`80.1 FPS`, `+28.6%` vs baseline), p50 `12.40 ms`, p95 `16.26 ms`, p99 `18.76 ms` (`-30.2%`), GPU avg `11.52 ms`, `c_preskin` `0.360 ms` (`-91.3%`), `g_pre_rigged` `2.080 ms` (`-31.7%`).
+  - 77-avatar crowd (`3 - High RT Daily`): frame avg `22.09 ms` (`45.3 FPS`), p50 `22.04 ms`, GPU avg `20.75 ms`, `g_pre_rigged` `2.182 ms`.
+  - Deterministic synthetic suite (`scripts/bench/alpha_suite.py`): `45/45` assertions passing across `--scenes all` (6 bays x 3 presets) plus `15/15` passing across `--scenes rt_noise,rig_crowd` (`raster`, `high_rt`, `ultra`), and zero viewer-side Vulkan sync validation errors.
+
+### Raster Contact-Shadow Stippling Fix, Rigged Pipeline Culling & Skinning Optimizations, Preset Tuning
+- **Raster screen-space contact-shadow stippling fix (`clean_deferred_light.comp`):**
+  - Replaced the 8-step IGN-jittered binary depth march in `deferContactShadow()` (which had no spatial/temporal denoiser on `uVisSun` or local lights and produced speckled dots on close-up face/hair shadows) with a deterministic zero-jitter screen-bounded march (`[[dont_unroll]]`, `screenLen < 1.25 px` early-out, smooth `nearFade` / `thickFade` / `tailFade` ramps, and zero-fetch `prevDelta`-interpolated crossing `tHit`): `16` steps over `14-18 px` (`<= 1.1 px/step`) for sun and `10` steps over `10-13 px` (`camDist < 14 m`) for local lights.
+  - Verified on the `shadow_contact` synthetic bay (`raster`): cheek penumbra high-frequency stipple p95 dropped `7.788 -> 2.173` (`-72.1%`) at `q1_med` and `8.321 -> 2.235` (`-73.1%`) at `q3_pcss`, eliminating both stipple dots and echo arcs while cutting `c_defer_local@async` (`0.340 -> 0.284 ms`, `-16.5%`).
+- **Early `VSI_BLEND_INVISIBLE` culling, identical-palette `prevSkin` skip & skin-palette tail broadcast (`llcleanrenderervk.{h,cpp}`, `clean_cull.comp`, `clean_probe_patch.comp`, `clean_preskin.comp`, `clean_skin_palette.comp`):**
+  - Extended `VKCullPush`, `CullParams`, and `CullParamsP` (`224 -> 240 B`) with `vs_inst_lo/hi/count` (zeroed when Highlight Transparent is active) so `clean_cull.comp` drops hidden `VSI_BLEND_INVISIBLE` faces across all shadow/probe/mirror passes and main-view rigged draws before `c_preskin`, `g_pre_rigged`, shadows, and RT BLAS refit, while keeping static world rows in main view for `clean_pick.frag` cursor picking.
+  - Added `shared uint s_prev_diff` during `clean_preskin.comp` palette staging to skip redundant `prevSkin` vertex/normal/tangent/COR skinning when previous and current `mPalEye` palettes match bit-for-bit (idle avatars and 30 Hz held-pose frames at 60+ FPS).
+  - Broadcasted tail-joint matrices (`j >= clamp(jc, 1u, MAX_JOINTS)`) via shared memory in `clean_skin_palette.comp`, eliminating redundant global loads and `mat4 * mat4` multiplies on inactive bone lanes.
+- **Graphics preset tuning (`1 - Low Max FPS.xml` through `6 - AFK Low Power.xml`):**
+  - Switched `RenderVKMBOITHalfRes` from `1` to `0` on `2 - Mid Fast Raster.xml`, `3 - High RT Daily.xml`, and `5 - Crowd Events.xml` (faster and sharper on desktop GPUs; kept `1` on `1 - Low Max FPS.xml` and `6 - AFK Low Power.xml` for VRAM savings).
+  - Enabled `RenderVKCrowdAvatarAlpha = 1` (Background Only) in `5 - Crowd Events.xml` and declared `RenderVKCrowdAvatarAlpha = 0` explicitly in the other five presets so switching presets resets it.
+  - Measured combined Raster gain on a 77-avatar crowd (`2 - Mid Fast Raster`, RTX-class GPU, 1080p-class window / DLSS Quality, `unfocused_frames == 0`): `62.2 -> 68.0 FPS` (`+9.3%`), frame avg `16.07 -> 14.72 ms`, p50 `15.89 -> 14.66 ms`, p95 `21.21 -> 18.83 ms` (`-11.2%`), p99 `26.87 -> 23.49 ms` (`-12.6%`), GPU avg `15.08 -> 13.87 ms`, peak VRAM `4490 -> 4240 MB` (`-250 MB`), `c_preskin` `4.135 -> 2.366 ms` (`-42.8%`), `g_pre_rigged` `3.047 -> 1.857 ms` (`-39.1%`), `c_skin_pal` `0.280 -> 0.137 ms` (`-51.1%`, p95 `1.322 -> 0.136 ms`, `-89.7%`).
+- **Synthetic suite expansion & README attribution (`scripts/bench/alpha_suite.py`, `doc/bench.md`, `doc/TODO.md`, `README.md`):**
+  - Added the `shadow_contact` bay (`stipple_score` assertions at `q1_med` and `q3_pcss`, bringing `--scenes all` to 6 isolated bays / 42 assertions) and standalone `--scenes rig_crowd` 48-avatar animated stress bay, and restored explicit Slipstream Viewer LGPL 2.1 attribution in `README.md`.
+
 ## v1.8.5 (2026-12-15)
 
 ### Pass-2 Alpha-Blend Optimizations, Focus-Aware Crowd Avatar Alpha & Deterministic Synthetic Suite

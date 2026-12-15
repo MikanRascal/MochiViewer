@@ -128,6 +128,8 @@ public:
         VkDeviceContext*      ctx = nullptr;
         VkDescriptorSetLayout dslDraw0 = VK_NULL_HANDLE;   // draw set 0 (frame info, lights, cascades, 45, 46)
         VkDescriptorSetLayout dslDraw1 = VK_NULL_HANDLE;   // draw set 1 (bindless)
+        VkDescriptorSetLayout dslRT = VK_NULL_HANDLE;      // RT consumer set 3 (optional: opaque wall occlusion)
+        float rtFixSize = 1.5f;                            // RenderVKReSTIRFixtureSize (m)
         VkFormat hdrFormat = VK_FORMAT_UNDEFINED;          // render pass 2's attachments
         VkFormat glowFormat = VK_FORMAT_UNDEFINED;
         VkFormat reactFormat = VK_FORMAT_UNDEFINED;
@@ -178,10 +180,11 @@ public:
     // shadow_params.w; lightCount: this frame's local lights. markFn(cmd, name): sub-marks.
     template <class MarkFn>
     void recordCompute(VkCommandBuffer cmd, const VkDescriptorSet draw01[2], bool partLitNow, float shadowMode,
-                       uint32_t lightCount, MarkFn&& markFn, LLCleanRendererVK* timerRenderer = nullptr)
+                       uint32_t lightCount, MarkFn&& markFn, LLCleanRendererVK* timerRenderer = nullptr,
+                       VkDescriptorSet rtSet = VK_NULL_HANDLE)
     {
         recordComputeImpl(cmd, draw01, partLitNow, shadowMode, lightCount,
-                          [&](const char* n) { markFn(cmd, n); }, timerRenderer);
+                          [&](const char* n) { markFn(cmd, n); }, timerRenderer, rtSet);
     }
     // Inside render pass 2's first scope, right after the froxel fog's apply (viewport /
     // scissor set). No-op unless recordCompute ran this recording.
@@ -241,7 +244,8 @@ public:
 
 private:
     void recordComputeImpl(VkCommandBuffer cmd, const VkDescriptorSet draw01[2], bool partLitNow, float shadowMode,
-                           uint32_t lightCount, const std::function<void(const char*)>& mark, LLCleanRendererVK* timerRenderer);
+                           uint32_t lightCount, const std::function<void(const char*)>& mark, LLCleanRendererVK* timerRenderer,
+                           VkDescriptorSet rtSet);
     bool ensurePipelines(const Frame& f);
     bool ensureFixed(VkCommandBuffer cmd);                    // samplers' partners: rings, list, results, noise
     void destroyFixed();
@@ -312,13 +316,14 @@ private:
     VkDescPool mPool;
     VkDescriptorSet mDset[2][2] = {};       // [history parity][frame slot]
     VkDescriptorSet mCompSet[3][2] = {};    // [0 raw march, 1 + p history p][frame slot]
-    VkPipelineLayout mLayout = VK_NULL_HANDLE, mCompLayout = VK_NULL_HANDLE;
-    enum { P_TEX, P_BIN, P_SPLAT, P_RESOLVE, P_LIGHT, P_NOISE, P_MARCH, P_TEMPORAL, P_COMP, P_COUNT };
+    VkPipelineLayout mLayout = VK_NULL_HANDLE, mLayoutRt = VK_NULL_HANDLE, mCompLayout = VK_NULL_HANDLE;
+    enum { P_TEX, P_BIN, P_SPLAT, P_RESOLVE, P_LIGHT, P_LIGHT_RT, P_NOISE, P_MARCH, P_TEMPORAL, P_COMP, P_COUNT };
     VkPipeline mPipe[P_COUNT] = {};
     VkPipeline mStage[P_COUNT] = {};
     PipelineJobSlot mJob;
     bool mPipeReady = false, mPipeFailed = false;
     VkDescriptorSetLayout mPipeDsl[2] = {};
+    VkDescriptorSetLayout mPipeDslRt = VK_NULL_HANDLE;
     VkFormat mPipeFormats[4] = {};
     uint32_t mViews = 1;   // (#1608: the view count the targets / pipelines were made for)
 
@@ -363,6 +368,7 @@ private:
     bool      mFloorClear[kMaxBricks] = {};  // this recording clears the brick's floor columns
     uint32_t  mBrickSys[kMaxBricks] = {};    // the brick's system (mSys key)
     uint32_t  mShadowLights = 0;
+    float     mRtFixSize = 1.5f;
     uint32_t  mFrame = 0;
     uint32_t  mLiveSlots = 0, mCapSlots = 0;
     float     mPrevVP[16] = {};

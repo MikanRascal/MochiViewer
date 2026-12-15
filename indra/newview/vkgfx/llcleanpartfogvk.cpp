@@ -229,7 +229,12 @@ bool LLCleanPartFogVK::ensurePipelines(const Frame& f)
     {
         if (!mJob.poll()) return false;
         bool ok = true;
-        for (int i = 0; i < P_COUNT; ++i) { mPipe[i] = mStage[i]; mStage[i] = VK_NULL_HANDLE; ok = ok && mPipe[i]; }
+        for (int i = 0; i < P_COUNT; ++i)
+        {
+            mPipe[i] = mStage[i]; mStage[i] = VK_NULL_HANDLE;
+            if (i == P_LIGHT_RT && !mPipeDslRt) continue;
+            ok = ok && mPipe[i];
+        }
         if (!ok)
         {
             LL_WARNS("VKPartFog") << "particle fog pipelines failed to build; effect disabled" << LL_ENDL;
@@ -240,7 +245,8 @@ bool LLCleanPartFogVK::ensurePipelines(const Frame& f)
         mPipeReady = true;
         LL_INFOS("VKPartFog") << "particle fog pipelines built (background)" << LL_ENDL;
     }
-    const bool same = mPipeDsl[0] == f.dslDraw0 && mPipeDsl[1] == f.dslDraw1 && mPipeFormats[0] == f.hdrFormat
+    const bool same = mPipeDsl[0] == f.dslDraw0 && mPipeDsl[1] == f.dslDraw1 && mPipeDslRt == f.dslRT
+                   && mPipeFormats[0] == f.hdrFormat
                    && mPipeFormats[1] == f.glowFormat && mPipeFormats[2] == f.reactFormat && mPipeFormats[3] == f.depthFormat
                    && mViews == std::max(f.views, 1u);   // (#1608: a view-count change rebuilds from scratch)
     if (mPipeReady && same) return true;
@@ -307,6 +313,14 @@ bool LLCleanPartFogVK::ensurePipelines(const Frame& f)
         pli.setLayoutCount = 3; pli.pSetLayouts = sets;
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
         VK_CHECK(vkdCreatePipelineLayout(dev, &pli, &mLayout, "mPartFogLayout"));
+        if (f.dslRT)
+        {
+            const VkDescriptorSetLayout rsets[4] = {f.dslDraw0, f.dslDraw1, mDsl, f.dslRT};
+            VkPipelineLayoutCreateInfo rli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            rli.setLayoutCount = 4; rli.pSetLayouts = rsets;
+            rli.pushConstantRangeCount = 1; rli.pPushConstantRanges = &pr;
+            VK_CHECK(vkdCreatePipelineLayout(dev, &rli, &mLayoutRt, "mPartFogLayoutRt"));
+        }
         const VkDescriptorSetLayout cs[2] = {f.dslDraw0, mCompDsl};
         VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         cli.setLayoutCount = 2; cli.pSetLayouts = cs;
@@ -334,6 +348,12 @@ bool LLCleanPartFogVK::ensurePipelines(const Frame& f)
             createComputePipelineInto(dev, m, mLayout, 0, layered ? pfViewSpec(mViews) : nullptr, &mStage[c.slot], c.name);
             destroyShaderModuleDeferred(dev, m, nullptr);
         }
+        if (f.dslRT && mLayoutRt)
+        {
+            VkShaderModule m = pfModule(dev, kWorldPFogLightRtSpv, kWorldPFogLightRtSpv_bytes, "kWorldPFogLightRtSpv");
+            createComputePipelineInto(dev, m, mLayoutRt, 0, nullptr, &mStage[P_LIGHT_RT], "kWorldPFogLightRtSpv");
+            destroyShaderModuleDeferred(dev, m, nullptr);
+        }
         // Composite: render pass 2's attachments, scene' = src + dst x src.a (its alpha kept),
         // glow / reactive write-masked, no depth test (the froxel apply's state).
         VkShaderModule vs = pfModule(dev, kWorldGlowCombineVertSpv, kWorldGlowCombineVertSpv_bytes, "kWorldGlowCombineVertSpv");
@@ -356,7 +376,7 @@ bool LLCleanPartFogVK::ensurePipelines(const Frame& f)
         o.gate = false;   // optional effect: never holds the login screen
         mJob.start(pipelineBatchFlushAsync(dev, o));
     }
-    mPipeDsl[0] = f.dslDraw0; mPipeDsl[1] = f.dslDraw1;
+    mPipeDsl[0] = f.dslDraw0; mPipeDsl[1] = f.dslDraw1; mPipeDslRt = f.dslRT;
     mPipeFormats[0] = f.hdrFormat; mPipeFormats[1] = f.glowFormat;
     mPipeFormats[2] = f.reactFormat; mPipeFormats[3] = f.depthFormat;
     LL_INFOS("VKPartFog") << "particle fog pipelines compiling in the background (the effect starts when they land)" << LL_ENDL;
@@ -1388,6 +1408,7 @@ bool LLCleanPartFogVK::prepare(VkCommandBuffer cmd, const Frame& f)
     P.erode[0] = erosion; P.erode[1] = kLumpPerErosion * std::min(erosion, 1.5f); P.erode[2] = kPowder; P.erode[3] = kBackLobe;
     P.settle[0] = kRollGain; P.settle[1] = kSettleDelay; P.settle[2] = kSquashMin; P.settle[3] = kLocalShadowK;
     mShadowLights = std::min<U32>(quality == 0 ? std::min<U32>(s_shadowL, 1u) : quality == 2 ? s_shadowL + 2u : (U32)s_shadowL, 4u);
+    mRtFixSize = f.rtFixSize;
 
     if (!f.offscreen)
     {
@@ -1408,7 +1429,8 @@ bool LLCleanPartFogVK::prepare(VkCommandBuffer cmd, const Frame& f)
 }
 
 void LLCleanPartFogVK::recordComputeImpl(VkCommandBuffer cmd, const VkDescriptorSet draw01[2], bool partLitNow,
-                                         float shadowMode, uint32_t lightCount, const std::function<void(const char*)>& mark, LLCleanRendererVK* timerRenderer)
+                                         float shadowMode, uint32_t lightCount, const std::function<void(const char*)>& mark, LLCleanRendererVK* timerRenderer,
+                                         VkDescriptorSet rtSet)
 {
     mRanNow = false;
     if (!mRunning || !mPipeReady || !draw01[0] || !draw01[1] || mSetsDirty) return;
@@ -1572,14 +1594,30 @@ void LLCleanPartFogVK::recordComputeImpl(VkCommandBuffer cmd, const VkDescriptor
     mark("c_pfog_resolve");
     memBarrier(cmd, C, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, C, RW | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
-    // Light grid (push y: the self-shadowed local lights).
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPipe[P_LIGHT]);
-    push(0u, mShadowLights);
+    // Light grid (push y: self-shadowed local lights, z: floatBits(rtFixSize) for PFOG_RT wall occlusion).
+    const bool useRtLight = rtSet != VK_NULL_HANDLE && mPipe[P_LIGHT_RT] && mLayoutRt;
+    if (useRtLight)
+    {
+        uint32_t fixBits = 0u;
+        std::memcpy(&fixBits, &mRtFixSize, sizeof(fixBits));
+        const VkDescriptorSet rsets[4] = {draw01[0], draw01[1], mDset[mHistCur][mSlot], rtSet};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPipe[P_LIGHT_RT]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mLayoutRt, 0, 4, rsets, 0, nullptr);
+        const uint32_t rq[4] = {0u, mShadowLights, fixBits, 0u};
+        vkCmdPushConstants(cmd, mLayoutRt, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, rq);
+    }
+    else
+    {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mPipe[P_LIGHT]);
+        push(0u, mShadowLights);
+    }
     {
         std::optional<LLCleanRendererVK::GpuPassScope> scope;
         if (timerRenderer) scope.emplace(*timerRenderer, cmd, "c_pfog_light");
         vkCmdDispatch(cmd, kNC / 4u, kNC / 4u, (kNC / 4u) * mNumBricks);
     }
+    if (useRtLight)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mLayout, 0, 3, sets, 0, nullptr);
     mark("c_pfog_light");
     memBarrier(cmd, C, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, C, RW | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
@@ -1667,7 +1705,7 @@ void LLCleanPartFogVK::destroy(VkDevice dev)
     destroyTargets();
     destroyAtlas();
     destroyFixed();
-    for (VkPipelineLayout* l : {&mLayout, &mCompLayout})
+    for (VkPipelineLayout* l : {&mLayout, &mLayoutRt, &mCompLayout})
     {
         if (*l) vkDestroyPipelineLayout(dev, *l, nullptr);
         *l = VK_NULL_HANDLE;
@@ -1685,7 +1723,7 @@ void LLCleanPartFogVK::destroy(VkDevice dev)
         if (*s) vkDestroySampler(dev, *s, nullptr);
         *s = VK_NULL_HANDLE;
     }
-    mPipeDsl[0] = mPipeDsl[1] = VK_NULL_HANDLE;
+    mPipeDsl[0] = mPipeDsl[1] = mPipeDslRt = VK_NULL_HANDLE;
     for (VkFormat& fm : mPipeFormats) fm = VK_FORMAT_UNDEFINED;
     mPipeReady = mPipeFailed = false;
     mRunning = mRanNow = mTemporalNow = false;

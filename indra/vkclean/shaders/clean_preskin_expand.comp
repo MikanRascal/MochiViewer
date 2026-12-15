@@ -1,0 +1,83 @@
+#version 450
+// vkclean - Expand rigged pre-skin work items into <= CHUNK_VERTS chunks so large SL rigged
+// mesh faces (20k-65k verts) skin across multiple SMs in parallel instead of starving on 1 WG.
+//
+// Reads rig_alloc[0] (work item count) and WorkItem items[] without mutating them (preserving
+// work_items[] untouched for weld, shadow/probe rig culls, and RT). Writes indirect dispatch
+// header hdr = {chunk_count, 1, 1, chunk_cap} at offset 0 of ChunkBuf followed by uvec2 chunks[].
+// Single-chunk items (vert_count <= CHUNK_VERTS) skip ChunkState entirely (0 global atomics).
+
+layout(local_size_x = 256) in;
+
+struct WorkItem {
+    uint dst_vert_base;
+    uint src_vert_base;
+    uint vert_count;
+    uint skin_id;
+    uint src_weight_base;
+    uint _pad1;
+    uint inst1;
+    uint _pad3;
+};
+
+layout(std430, binding = 0) readonly  buffer RigAlloc   { uint rig_alloc[]; };
+layout(std430, binding = 1) readonly  buffer Work       { WorkItem items[]; };
+layout(std430, binding = 2) buffer           ChunkBuf   { uvec4 hdr; uvec2 chunks[]; };
+layout(std430, binding = 3) writeonly buffer ChunkState { uint chunk_state[]; };
+
+layout(push_constant) uniform Push {
+    uint u_skin_count;
+    uint u_work_cap;
+    uint u_chunk_cap;
+    uint u_chunk_verts;
+} pc;
+
+void main()
+{
+    const uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u)
+    {
+        hdr = uvec4(0u, 1u, 1u, pc.u_chunk_cap);
+    }
+    barrier();
+
+    const uint wc = min(rig_alloc[0], pc.u_work_cap);
+    for (uint wi = lid; wi < wc; wi += gl_WorkGroupSize.x)
+    {
+        const uint vc  = items[wi].vert_count;
+        const uint sid = items[wi].skin_id;
+        if (vc == 0u || sid == 0xFFFFFFFFu || sid >= pc.u_skin_count) continue;
+
+        const uint nchunks = (vc + pc.u_chunk_verts - 1u) / pc.u_chunk_verts;
+        const uint base = atomicAdd(hdr.x, nchunks);
+        if (base >= pc.u_chunk_cap) continue;
+        if (base + nchunks > pc.u_chunk_cap)
+        {
+            // Capacity overflow safety fallback: process the full item in 1 WG so 0 verts are dropped.
+            chunks[base] = uvec2(wi, 0x40000000u);
+            continue;
+        }
+        if (nchunks == 1u)
+        {
+            chunks[base] = uvec2(wi, 0u);
+        }
+        else
+        {
+            const uint sb = wi * 7u;
+            chunk_state[sb + 0u] = 0xFFFFFFFFu;
+            chunk_state[sb + 1u] = 0xFFFFFFFFu;
+            chunk_state[sb + 2u] = 0xFFFFFFFFu;
+            chunk_state[sb + 3u] = 0u;
+            chunk_state[sb + 4u] = 0u;
+            chunk_state[sb + 5u] = 0u;
+            chunk_state[sb + 6u] = nchunks;
+            for (uint c = 0u; c < nchunks; ++c)
+                chunks[base + c] = uvec2(wi, (c * pc.u_chunk_verts) | 0x80000000u);
+        }
+    }
+    barrier();
+    if (lid == 0u)
+    {
+        hdr.x = min(hdr.x, pc.u_chunk_cap);
+    }
+}

@@ -11,6 +11,7 @@
 #endif
 #define CLEAN_PROBE_JOB_REF
 #include "clean_probe_job.glsl"   // (first: it enables the buffer-reference extensions)
+#include "clean_vs_inst.glsl"
 // vkclean — native Vulkan port of the clean pipeline's GPU cull.
 //
 // This is a faithful transliteration of the REAL viewer shader
@@ -425,6 +426,10 @@ struct CullParams {
     uint  u_cluster_owned_lo;
     uint  u_cluster_owned_hi;
     uint  u_cluster_owned_words;
+    uint  u_vs_inst_lo;
+    uint  u_vs_inst_hi;
+    uint  u_vs_inst_count;
+    uint  u_vs_inst_pad;
 };
 layout(std430, binding = 25) readonly buffer CullParamsRing { CullParams cull_params[]; };
 layout(push_constant) uniform CullPush {
@@ -458,11 +463,18 @@ uint rigOffCap() { return pc.u_rig_off_cap; }
 // their rig-cache state (main cull only): every rigged pass whose cluster rig list is drawn
 // this frame drops them (u_sky_zenith.w = 1, clean_draw_rigged.vert).
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ClusterOwnedRef { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VsInstRef { VsInst r[]; };
 bool clusterOwned(uint id)
 {
     if ((g_cull_push.mode & CULL_MODE_CLUSTER) == 0u || (id >> 5u) >= pc.u_cluster_owned_words) return false;
     ClusterOwnedRef r = ClusterOwnedRef(uvec2(pc.u_cluster_owned_lo, pc.u_cluster_owned_hi));
     return ((r.w[id >> 5u] >> (id & 31u)) & 1u) != 0u;
+}
+bool vsBlendInvisible(uint id)
+{
+    if (id >= pc.u_vs_inst_count || (pc.u_vs_inst_lo | pc.u_vs_inst_hi) == 0u) return false;
+    VsInstRef vr = VsInstRef(uvec2(pc.u_vs_inst_lo, pc.u_vs_inst_hi));
+    return (vr.r[id].aux & VSI_BLEND_INVISIBLE) != 0u;
 }
 // Probe funnel counts, past the per-view counters of view 0 (the probe counter blocks
 // are MV_CTR_STRIDE words; other counter buffers are shorter and never get these).
@@ -579,6 +591,7 @@ uint detailFromTan(float tan_angle)
 #define HEADLESS_SELF        2097152u
 #define PROTECT_BAD_LOD      4194304u   // u_flags bit 22 (C++ kCullProtectBadLod; pass 0 only)
 #define SMALL_ATTACH_CULL    8388608u   // u_flags bit 23 (C++ kCullSmallAttach)
+#define VISBUF_DEMAND_CULL   16777216u  // u_flags bit 24 (C++ kCullVisBufDemand: cap opaque AABB demand to pre-warm)
 #define SELF_HEAD_FLAG       262144u   // instance bit 18 (LLCleanInstanceStore::kSelfHeadFlag)
 bool vegIsGrass(uint id) { return instances[id].uv_matrix[3][3] < 0.0; }
 // LL's LLVOTree::idleUpdate trunk LOD (0 best) as a group level (3 best): the apparent
@@ -695,6 +708,20 @@ void demandWrite(uint id, uint v)
     uint cap = (uint(tex_demand.length()) / 33u) * 32u;
     if (mid < cap && v > tex_demand[mid]) atomicMax(tex_demand[mid], v);
 }
+// When clean_vis_shade.comp provides exact visible-pixel texel demand for opaque/mask surfaces,
+// cap clean_cull.comp's AABB estimate to a 256 px pre-warm mip so occluded avatar/interior
+// textures do not over-allocate 1024/2048 px VRAM while visible pixels promote to full res.
+bool demandVisBufCapped(uint id)
+{
+    if (pc.u_hud_pass != 0u || (pc.u_flags & VISBUF_DEMAND_CULL) == 0u) return false;
+    const uint f = instances[id].flags;
+    return (f & (2u | 8u | 32u | 2048u | 8192u | EXCL_FLAG)) == 0u;
+}
+void demandWriteVis(uint id, uint v)
+{
+    if (demandVisBufCapped(id)) v = min(v, 256u);
+    demandWrite(id, v);
+}
 // #1422: this instance's material is on screen (main view) this frame.
 void demandSeen(uint id)
 {
@@ -705,6 +732,10 @@ void demandSeen(uint id)
         uint w = cap + (mid >> 5u), b = 1u << (mid & 31u);
         if ((tex_demand[w] & b) == 0u) atomicOr(tex_demand[w], b);
     }
+}
+void demandSeenVis(uint id)
+{
+    if (!demandVisBufCapped(id)) demandSeen(id);
 }
 
 // UV SPAN across the face: how many texture-widths the face's UVs cover along its
@@ -851,8 +882,8 @@ void demandAt(uint id, float dist, float diam, float scale)
     float size = wpu > 0.0 ? wpu : diam / uvSpan(id);
     // orthographic (CULL_ORTHO): the same px per metre at every depth
     float texels = size * pc.u_lod_cam_pos.w / ((pc.u_flags & CULL_ORTHO) != 0u ? 1.0 : dist) * scale * q.x;
-    demandWrite(id, uint(clamp(texels, 0.0, float(DEMAND_FULL))));
-    if (scale >= 1.0) demandSeen(id);   // (callers pass 1 in view, 0.25 off screen)
+    demandWriteVis(id, uint(clamp(texels, 0.0, float(DEMAND_FULL))));
+    if (scale >= 1.0) demandSeenVis(id);   // (callers pass 1 in view, 0.25 off screen)
 }
 
 // Texels needed at the NEAREST point of the (unpadded) world AABB. Camera inside the
@@ -866,7 +897,7 @@ void demandFromBounds(uint id, vec3 wmin, vec3 wmax, float scale)
     vec3 cam = pc.u_lod_cam_pos.xyz;
     float diam = length(hi - lo);
     float dist = length(max(max(lo - cam, cam - hi), vec3(0.0)));
-    if (dist < 0.05) { demandWrite(id, DEMAND_FULL); demandSeen(id); return; }
+    if (dist < 0.05) { demandWriteVis(id, DEMAND_FULL); demandSeenVis(id); return; }
     demandAt(id, dist, diam, scale);
 }
 
@@ -1213,6 +1244,13 @@ uint cullOne(uint id, out DrawCmd c)
     // exclusion mask: no probe capture, shadow or mirror draws them (#27).
     if ((pc.u_hud_pass == 2u || pc.u_hud_pass == 3u || pc.u_hud_pass == 4u) && (_flags & EXCL_FLAG) != 0u)
         return 0xFFu;
+    // Drop guaranteed-invisible alpha-blend faces (faceA < 1/255, non-glowing, Highlight Transparent off)
+    // before rigged work-item allocation, pre-skinning, prepass, shadow maps, and RT BLAS refits.
+    // Keep static non-rigged world rows in main-view cand[] so GPU cursor pick still hits invisible prims.
+    if (!g_sel_only && (_flags & 2u) != 0u && pc.u_hud_pass != 1u
+        && (pc.u_hud_pass != 0u || (_flags & 1u) != 0u)
+        && vsBlendInvisible(id))
+        return 0xFFu;
     // Shadow cascades (3): no rigged here -- skinned casters are drawn from the main
     // cull's pre-skinned buckets -- and no water surface (bit 11); worn rigid
     // attachments do cast.
@@ -1549,8 +1587,8 @@ uint cullOne(uint id, out DrawCmd c)
                 // orthographic (CULL_ORTHO): the same px per metre at every depth
                 const float texels = adiam * pc.u_lod_cam_pos.w / ((pc.u_flags & CULL_ORTHO) != 0u ? 1.0 : adist) / uvSpan(id) * scale
                                    * texDemandParams().x;
-                demandWrite(id, uint(clamp(texels, 0.0, float(DEMAND_FULL))));
-                if (scale >= 1.0) demandSeen(id);
+                demandWriteVis(id, uint(clamp(texels, 0.0, float(DEMAND_FULL))));
+                if (scale >= 1.0) demandSeenVis(id);
             }
             else
                 demandAt(id, adist, adiam, scale);   // worn rigid: model_matrix carries the prim scale

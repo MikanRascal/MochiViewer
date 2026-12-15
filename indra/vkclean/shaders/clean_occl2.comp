@@ -72,9 +72,15 @@ struct DrawCmd {
 };
 struct LodGroup { uint slot[4]; };
 #define LOD_SENTINEL 0xFFFFFFFFu
-#define NROWS 6u
-#define NCOL  12u          // wg_counts columns per workgroup: row * 2 + {0 keep, 1 revealed}
+#define NROWS 12u
+#define NCOL  24u          // wg_counts columns per workgroup: row * 2 + {0 keep, 1 revealed}
 #define DROP  0xFFFFFFFFu
+#include "clean_av_slots.glsl"
+#define AV_VIS_SLOTS    AV_SLOT_CAP
+#define CASTER_BASE     (AV_VIS_SLOTS + 4u)
+#define AV_DEM_BASE     (CASTER_BASE + 102u)
+#define AV_BOX_BASE     (AV_DEM_BASE + 2u * AV_VIS_SLOTS)
+#define SKIN_META_WORDS 1892u
 
 layout(std430, binding = 0) readonly buffer Instances { Instance instances[]; };
 layout(std430, binding = 1) readonly buffer Slots     { SlotInfo slots[]; };
@@ -124,6 +130,14 @@ struct Material {
 layout(std430, binding = 20) readonly buffer Materials { Material materials[]; };
 layout(std430, binding = 21) writeonly buffer CmdAlphaFront { DrawCmd cmd_alpha_front[]; };
 layout(std430, binding = 22) writeonly buffer CmdAlphaAv { DrawCmd cmd_alpha_av[]; };
+layout(std430, binding = 23) readonly  buffer AvVis     { uint av_vis[]; };
+layout(std430, binding = 24) readonly  buffer SkinMetaW { uint skin_meta_w[]; };
+layout(std430, binding = 25) readonly  buffer Cmd3      { DrawCmd cmd3[]; };    // bucket 3 rigged opaque (read-only)
+layout(std430, binding = 26) readonly  buffer Cmd4      { DrawCmd cmd4[]; };    // bucket 4 rigged mask (read-only)
+layout(std430, binding = 27) readonly  buffer Cmd8      { DrawCmd cmd8[]; };    // bucket 8 ds rigged opaque (read-only)
+layout(std430, binding = 28) readonly  buffer Cmd9      { DrawCmd cmd9[]; };    // bucket 9 ds rigged mask (read-only)
+layout(std430, binding = 29) readonly  buffer Cmd5      { DrawCmd cmd5[]; };    // bucket 5 rigged alpha pre-water (read-only)
+layout(std430, binding = 30) readonly  buffer CmdRAP    { DrawCmd cmdRAP[]; };  // rigged alpha post-water (read-only)
 const uint OCCL2_REFL_ONLY = 1u;
 const uint AV_PRE_SLOT     = 19u;
 const uint AV_POST_SLOT    = 20u;
@@ -183,7 +197,10 @@ layout(push_constant) uniform Push {
 
 uint counterSlotOfRow(uint row)
 {
-    return row == 0u ? 0u : row == 1u ? 1u : row == 2u ? 8u : row == 3u ? 9u : row == 4u ? 2u : 6u;
+    if (row < 4u) return row == 0u ? 0u : row == 1u ? 1u : row == 2u ? 8u : 9u;
+    if (row < 8u) return row == 4u ? 3u : row == 5u ? 4u : row == 6u ? 10u : 11u;
+    if (row < 10u) return row == 8u ? 2u : 6u;
+    return row == 10u ? 5u : 7u;
 }
 DrawCmd loadCmd(uint row, uint i)
 {
@@ -191,8 +208,14 @@ DrawCmd loadCmd(uint row, uint i)
     if (row == 1u) return cmd1[i];
     if (row == 2u) return cmd6[i];
     if (row == 3u) return cmd7[i];
-    if (row == 4u) return cmdA[i];
-    return cmdAP[i];
+    if (row == 4u) return cmd3[i];
+    if (row == 5u) return cmd4[i];
+    if (row == 6u) return cmd8[i];
+    if (row == 7u) return cmd9[i];
+    if (row == 8u) return cmdA[i];
+    if (row == 9u) return cmdAP[i];
+    if (row == 10u) return cmd5[i];
+    return cmdRAP[i];
 }
 void storeCmd(uint row, uint i, DrawCmd c)
 {
@@ -200,8 +223,8 @@ void storeCmd(uint row, uint i, DrawCmd c)
     else if (row == 1u) cmd1[i] = c;
     else if (row == 2u) cmd6[i] = c;
     else if (row == 3u) cmd7[i] = c;
-    else if (row == 4u) cmdA[i] = c;
-    else                cmdAP[i] = c;
+    else if (row == 8u) cmdA[i] = c;
+    else if (row == 9u) cmdAP[i] = c;
 }
 
 // The cull's world bounds (clean_cull.comp worldAABB: every resident LOD's bounds, +1 m),
@@ -274,22 +297,54 @@ bool occludedIn(vec3 wmin, vec3 wmax, mat4 vp, vec3 org, int layer)
     return znear < far_depth;
 }
 
+bool avBoxLoad(uint av, out vec3 wmin, out vec3 wmax)
+{
+    wmin = vec3(0.0);
+    wmax = vec3(0.0);
+    if (av >= AV_VIS_SLOTS || AV_BOX_BASE + 6u * av + 5u >= uint(av_vis.length())) return false;
+    const uint b = AV_BOX_BASE + 6u * av;
+    wmin = vec3(uintBitsToFloat(av_vis[b]), uintBitsToFloat(av_vis[b + 1u]), uintBitsToFloat(av_vis[b + 2u]));
+    wmax = vec3(uintBitsToFloat(av_vis[b + 3u]), uintBitsToFloat(av_vis[b + 4u]), uintBitsToFloat(av_vis[b + 5u]));
+    return (wmin.x <= wmax.x) && !any(isnan(wmin)) && !any(isnan(wmax)) && !any(isinf(wmin)) && !any(isinf(wmax));
+}
+
 // true = provably hidden behind P1's depth (REVERSED-Z: the Hi-Z holds the farthest =
 // smallest depth per texel; the box's nearest depth is its largest).
-bool occluded(uint id)
+bool occluded(uint id, bool riggedRow)
 {
     uint f = instances[id].flags;
-    // Not world bounds (rigged 1, worn rigid 512, own attachment 8192, unknown 128), HUD (8),
-    // water (2048), water-exclusion invisiprims (65536): always drawn.
-    if ((f & (1u | 8u | 128u | 512u | 2048u | 8192u | 65536u)) != 0u) return false;
-    // GPU spinners sweep a volume the static box doesn't cover.
-    if (dot(instances[id].spin_axis.xyz, instances[id].spin_axis.xyz) > 0.0) return false;
-    mat4 mm = instances[id].model_matrix;
-    for (int c = 0; c < 4; ++c)
-        if (any(isnan(mm[c])) || any(isinf(mm[c]))) return false;
-
     vec3 wmin, wmax;
-    worldAABB(id, wmin, wmax);
+    if (riggedRow)
+    {
+        // Never cull HUD (8), unknown bounds (128), own avatar (8192), or flexi chains (524288).
+        if ((f & (8u | 128u | 8192u | 524288u)) != 0u) return false;
+        const uint sid = instances[id].skin_id;
+        if (sid == 0xFFFFFFFFu || AV_VIS_SLOTS >= uint(av_vis.length()) || av_vis[AV_VIS_SLOTS] == 0u
+            || sid * SKIN_META_WORDS >= uint(skin_meta_w.length()))
+            return false;
+        const uint av = skin_meta_w[sid * SKIN_META_WORDS];
+        if (!avBoxLoad(av, wmin, wmax)) return false;
+    }
+    else
+    {
+        // Not world bounds (rigged 1, own attachment 8192, unknown 128), HUD (8),
+        // water (2048), water-exclusion invisiprims (65536): always drawn.
+        if ((f & (1u | 8u | 128u | 2048u | 8192u | 65536u)) != 0u) return false;
+        if ((f & 512u) != 0u)
+        {
+            // Worn rigid attachment: skin_id holds wearer's joint-table slot; test wearer's posed world AABB.
+            if (!avBoxLoad(instances[id].skin_id, wmin, wmax)) return false;
+        }
+        else
+        {
+            // GPU spinners sweep a volume the static box doesn't cover.
+            if (dot(instances[id].spin_axis.xyz, instances[id].spin_axis.xyz) > 0.0) return false;
+            mat4 mm = instances[id].model_matrix;
+            for (int c = 0; c < 4; ++c)
+                if (any(isnan(mm[c])) || any(isinf(mm[c]))) return false;
+            worldAABB(id, wmin, wmax);
+        }
+    }
 
     // (#1608 LAYERED STEREO: one draw list serves every view, so an instance is culled only when EVERY view's Hi-Z
     //  hides it -- the OR of the views' visibility (design §5). One view: the push's matrix, layer 0, as before.)
@@ -302,18 +357,62 @@ bool occluded(uint id)
     return occludedIn(wmin, wmax, pc.u_view_proj, vec3(0.0), 0);
 }
 
+bool frontDropRiggedFar(uint instId)
+{
+    if ((instances[instId].flags & 8192u) != 0u) return false;
+    const uint sid = instances[instId].skin_id;
+    if (sid == 0xFFFFFFFFu || AV_VIS_SLOTS >= uint(av_vis.length()) || av_vis[AV_VIS_SLOTS] == 0u
+        || sid * SKIN_META_WORDS >= uint(skin_meta_w.length()))
+        return false;
+    vec3 wmin, wmax;
+    if (!avBoxLoad(skin_meta_w[sid * SKIN_META_WORDS], wmin, wmax)) return false;
+    const vec3 d = 0.5 * (wmin + wmax) - ssr.cam_origin.xyz;
+    return dot(d, d) > 36.0;
+}
+bool frontKeepRiggedNear(uint instId)
+{
+    const uint f = instances[instId].flags;
+    if ((f & (2048u | 8u)) != 0u) return false;
+    const uint mid = instances[instId].material_id;
+    if (mid >= uint(materials.length())) return false;
+    if (materials[mid].base_color_factor.a * instances[instId].tint.a < 0.004) return false;
+    return !frontDropRiggedFar(instId);
+}
+
 shared uint s_sgKeep[16];
 shared uint s_sgRev[16];
-shared uint s_scan[NCOL * 64u];
+shared uint s_sgScan[NCOL * 16u];
 
 void main()
 {
     const uint lid = gl_LocalInvocationID.x;
 
+    if (pc.u_mode == 3u)
+    {
+        // ---- PREP (1 workgroup): compute tight max bucket count across active rows for indirect
+        // dispatch (pcount[12..14] = {groups, u_rows, 1}, pcount[15] = active_limit). ----
+        const uint n = (lid < pc.u_rows) ? min(counters[counterSlotOfRow(lid)], pc.u_cap) : 0u;
+        const uint sgMax = subgroupMax(n);
+        if (subgroupElect()) s_sgKeep[gl_SubgroupID] = sgMax;
+        barrier();
+        if (lid == 0u)
+        {
+            uint maxN = 0u;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) maxN = max(maxN, s_sgKeep[s]);
+            const uint lim = min(maxN, pc.u_limit);
+            const uint grps = max((lim + 63u) / 64u, 1u);
+            pcount[12] = grps;
+            pcount[13] = pc.u_rows;
+            pcount[14] = 1u;
+            pcount[15] = lim;
+        }
+        return;
+    }
+
     if (pc.u_mode == 2u)
     {
-        // ---- SEED (rows 0..3, phase 0 only): a camera-cut frame draws the plain
-        // (untested) pre-pass; mark every static entry of this frame's main cull as
+        // ---- SEED (rows 0..7, phase 0 only): a camera-cut frame draws the plain
+        // (untested) pre-pass; mark every static/rigged entry of this frame's main cull as
         // visible so the next frame's P1 starts from the frustum set instead of empty.
         // The buckets, P list and stats are not touched. ----
         const uint srow = gl_WorkGroupID.y;
@@ -329,29 +428,30 @@ void main()
 
     if (pc.u_phase == 1u)
     {
-        // One workgroup, parallel scan (as clean_cull.comp phase 1): lane l owns K
-        // consecutive workgroups; lane sums are scanned across the 64 lanes in shared
-        // memory, then each lane rewrites its range with running offsets.
-        const uint groups = pc.u_groups;
+        // One workgroup, subgroup-accelerated parallel scan over tight active group count pcount[12].
+        const uint groups = pcount[12];
         const uint K  = (groups + 63u) / 64u;
         const uint w0 = min(lid * K, groups);
         const uint w1 = min(w0 + K, groups);
         const uint ncol = pc.u_rows * 2u;
         uint run[NCOL];
-        for (uint c = 0u; c < NCOL; ++c) run[c] = 0u;
+        for (uint c = 0u; c < ncol; ++c) run[c] = 0u;
         for (uint w = w0; w < w1; ++w)
             for (uint c = 0u; c < ncol; ++c) run[c] += wg_counts[w * NCOL + c];
-        for (uint c = 0u; c < NCOL; ++c) s_scan[c * 64u + lid] = run[c];
-        barrier();
-        for (uint off = 1u; off < 64u; off <<= 1u)
+        uint sgOff[NCOL];
+        for (uint c = 0u; c < ncol; ++c)
         {
-            uint add[NCOL];
-            for (uint c = 0u; c < NCOL; ++c) add[c] = lid >= off ? s_scan[c * 64u + lid - off] : 0u;
-            barrier();
-            for (uint c = 0u; c < NCOL; ++c) s_scan[c * 64u + lid] += add[c];
-            barrier();
+            sgOff[c] = subgroupExclusiveAdd(run[c]);
+            const uint sgTot = subgroupAdd(run[c]);
+            if (subgroupElect()) s_sgScan[c * 16u + gl_SubgroupID] = sgTot;
         }
-        for (uint c = 0u; c < NCOL; ++c) run[c] = s_scan[c * 64u + lid] - run[c];
+        barrier();
+        for (uint c = 0u; c < ncol; ++c)
+        {
+            uint sgBase = 0u;
+            for (uint s = 0u; s < gl_SubgroupID; ++s) sgBase += s_sgScan[c * 16u + s];
+            run[c] = sgBase + sgOff[c];
+        }
         for (uint w = w0; w < w1; ++w)
             for (uint c = 0u; c < ncol; ++c)
             {
@@ -362,7 +462,8 @@ void main()
         if (lid < ncol)
         {
             const uint row = lid >> 1u, k = lid & 1u;
-            const uint total = s_scan[lid * 64u + 63u];
+            uint total = 0u;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) total += s_sgScan[lid * 16u + s];
             if (pc.u_mode == 0u)
             {
                 // SPLIT: column 0 = the P1 draws of this row.
@@ -374,19 +475,30 @@ void main()
             }
             else if (k == 0u)
             {
-                // TEST: survivors replace the row (only ever shrinks the cull's count).
-                const uint s = counterSlotOfRow(row);
-                const uint rowTotal = min(total, min(counters[s], pc.u_cap));
-                counters[s] = rowTotal;
-                if (row >= 4u)
+                // TEST: static (0..3) and static alpha (8..9) compact in place;
+                // rigged opaque/mask (4..7) leave mCmd/counters untouched;
+                // rigged alpha (10..11) write compacted main-view counts to pcount[8..9].
+                if (row < 4u || row == 8u || row == 9u)
                 {
-                    const uint avTotal = s_scan[(row * 2u + 1u) * 64u + 63u];
-                    counters[row == 4u ? AV_PRE_SLOT : AV_POST_SLOT] = avTotal > 0u ? rowTotal : 0u;
+                    const uint s = counterSlotOfRow(row);
+                    const uint rowTotal = min(total, min(counters[s], pc.u_cap));
+                    counters[s] = rowTotal;
+                    if (row == 8u || row == 9u)
+                    {
+                        uint avTotal = 0u;
+                        for (uint s2 = 0u; s2 < gl_NumSubgroups; ++s2) avTotal += s_sgScan[(row * 2u + 1u) * 16u + s2];
+                        counters[row == 8u ? AV_PRE_SLOT : AV_POST_SLOT] = avTotal > 0u ? rowTotal : 0u;
+                    }
+                }
+                else if (row >= 10u)
+                {
+                    const uint s = counterSlotOfRow(row);
+                    pcount[row - 2u] = min(total, min(counters[s], pc.u_cap));
                 }
             }
-            else if (row < 4u)
+            else if (row < 8u)
             {
-                pcount[row] = min(total, pc.u_cap);   // P2 draws
+                pcount[row] = min(total, pc.u_cap);   // P2 draws (static 0..3, rigged 4..7)
                 atomicAdd(stats[pc.u_stats_slot * 8u + 2u], total);
             }
         }
@@ -398,13 +510,23 @@ void main()
     const uint i   = wg * 64u + lid;
     const uint flat_id = row * pc.u_cap + i;
     const uint prev = pc.u_stamp - 1u;
+    const uint active_lim = pcount[15];
 
     if (pc.u_mode == 0u)
     {
-        // ---- SPLIT (rows 0..3): the P1 list = entries whose instance was visible last
+        // ---- SPLIT (rows 0..7): the P1 list = entries whose instance was visible last
         // frame. The rows are not modified, so phase 2 recomputes the same keep / rank
         // from them (no per-entry scratch). ----
         const uint n = min(counters[counterSlotOfRow(row)], pc.u_cap);
+        if (wg * 64u >= n)
+        {
+            if (pc.u_phase == 0u && lid == 0u)
+            {
+                wg_counts[wg * NCOL + row * 2u] = 0u;
+                wg_counts[wg * NCOL + row * 2u + 1u] = 0u;
+            }
+            return;
+        }
         DrawCmd c;
         uint keep = 0u;
         if (i < n)
@@ -437,24 +559,35 @@ void main()
         return;
     }
 
-    // ---- TEST (rows 0..5) ----
+    // ---- TEST (rows 0..11) ----
     if (pc.u_phase == 0u)
     {
         const uint n = min(counters[counterSlotOfRow(row)], pc.u_cap);
+        if (wg * 64u >= n)
+        {
+            if (i < active_lim) meta[flat_id] = uvec2(0u, DROP);
+            if (lid == 0u)
+            {
+                wg_counts[wg * NCOL + row * 2u] = 0u;
+                wg_counts[wg * NCOL + row * 2u + 1u] = 0u;
+            }
+            return;
+        }
         uint keep = 0u, rev = 0u, id = 0u;
         if (i < n)
         {
             DrawCmd c = loadCmd(row, i);
             id = c.firstInstance;
             // (an id past the instance capacity is not a live draw: dropped)
-            if (id < uint(cand_cmd.length()) && id < uint(vis.length()) && !occluded(id))
+            const bool isRigRow = (row >= 4u && row < 8u) || (row >= 10u);
+            if (id < uint(cand_cmd.length()) && id < uint(vis.length()) && !occluded(id, isRigRow))
             {
                 cand_cmd[id] = c;
                 keep = 1u;
-                // Revealed: a static survivor P1 did not draw.
-                // Rows 4 / 5 reuse column 1 to count surviving avatar-attachment draws.
-                if (row < 4u) { if (vis[id] != prev) rev = 1u; }
-                else if (avatarStaticFace(instances[id].flags)) rev = 1u;
+                // Revealed: a static/rigged survivor P1 did not draw.
+                // Rows 8 / 9 reuse column 1 to count surviving avatar-attachment draws.
+                if (row < 8u) { if (vis[id] != prev) rev = 1u; }
+                else if (row < 10u && avatarStaticFace(instances[id].flags)) rev = 1u;
             }
         }
         const uint sgKeep = subgroupExclusiveAdd(keep);
@@ -467,9 +600,9 @@ void main()
             s_sgRev[gl_SubgroupID] = sgSumR;
         }
         barrier();
-        // Every entry below the limit is (re)written, so phase 2 never sees a previous
+        // Every entry below active_lim is (re)written, so phase 2 never sees a previous
         // frame's meta past this frame's count.
-        if (i < pc.u_limit)
+        if (i < active_lim)
         {
             uint rk = sgKeep, rr = sgRev;
             for (uint s = 0u; s < gl_SubgroupID; ++s) { rk += s_sgKeep[s]; rr += s_sgRev[s]; }
@@ -484,7 +617,7 @@ void main()
             const uint tested = n > wg * 64u ? min(n - wg * 64u, 64u) : 0u;
             if (tested != 0u)
             {
-                const uint base = pc.u_stats_slot * 8u + (row < 4u ? 0u : 4u);
+                const uint base = pc.u_stats_slot * 8u + (row < 8u ? 0u : 4u);
                 atomicAdd(stats[base + 0u], tested);
                 atomicAdd(stats[base + 1u], tested - ck);
             }
@@ -492,15 +625,15 @@ void main()
         return;
     }
 
-    // phase 2: survivors back into the row in their original order; revealed static
-    // draws into the P list (P2); static survivors are visible for the next frame.
-    if (i >= pc.u_limit) return;
+    // phase 2: survivors back into static rows in their original order; revealed static/rigged
+    // draws into P2; surviving rigged alpha draws into plist[8..9] + alpha pick/front lists.
+    if (i >= active_lim) return;
     const uvec2 m = meta[flat_id];
     if (m.y == DROP) return;
     const DrawCmd c = cand_cmd[m.x];
     const uint dst = wg_counts[wg * NCOL + row * 2u] + (m.y & 0xFFu);
-    storeCmd(row, dst, c);
-    if (row < 4u)
+    if (row < 4u || row == 8u || row == 9u) storeCmd(row, dst, c);
+    if (row < 8u)
     {
         vis[m.x] = pc.u_stamp;
         if ((m.y & 0x10000u) != 0u)
@@ -509,25 +642,43 @@ void main()
             if (o < pc.u_cap) plist[row * pc.u_cap + o] = c;
         }
     }
-    else
+    else if (row < 10u)
     {
-        // Rows 4 (pre-water static, region 0) and 5 (post-water static, region 2): keep the front-to-back
+        // Rows 8 (pre-water static, region 0) and 9 (post-water static, region 2): keep the front-to-back
         // pick list (g_bs_pick) compacted in exact reverse of the compacted back-to-front list [0, total),
         // and (with OCCL2_REFL_ONLY) emit matte-filtered copies for both g_bs_pick and g_bs_front.
         const uint total = counters[counterSlotOfRow(row)];
         if (dst < total)
         {
-            const uint pick_base = (row == 4u ? 0u : 2u) * pc.u_cap;
+            const uint pick_base = (row == 8u ? 0u : 2u) * pc.u_cap;
             DrawCmd cf = c;
             const bool refl_only = (pc.u_flags & OCCL2_REFL_ONLY) != 0u;
             if (refl_only && !drawMayReflect(c.firstInstance) && !frontKeepAvatarNear(c.firstInstance))
                 cf.instanceCount = 0u;
             cmd_alpha_pick[pick_base + (total - 1u - dst)] = cf;
             if (refl_only) cmd_alpha_front[pick_base + dst] = cf;
-            const uint av_base = (row == 4u ? 0u : 1u) * pc.u_cap;
+            const uint av_base = (row == 8u ? 0u : 1u) * pc.u_cap;
             DrawCmd cav = c;
             if (!avatarStaticFace(instances[c.firstInstance].flags)) cav.instanceCount = 0u;
             cmd_alpha_av[av_base + dst] = cav;
+        }
+    }
+    else
+    {
+        // Rows 10 (pre-water rigged alpha -> plist[8], region 1) and 11 (post-water rigged alpha -> plist[9], region 3).
+        // Leaves mCmd[5], mAlphaPost[1], and mCounters[5,7] untouched for off-main-view consumers.
+        const uint pRow = (row == 10u) ? 8u : 9u;
+        const uint total = pcount[pRow];
+        if (dst < total)
+        {
+            plist[pRow * pc.u_cap + dst] = c;
+            const uint pick_base = (row == 10u ? 1u : 3u) * pc.u_cap;
+            DrawCmd cf = c;
+            const bool refl_only = (pc.u_flags & OCCL2_REFL_ONLY) != 0u;
+            if (refl_only && ((!drawMayReflect(c.firstInstance) || frontDropRiggedFar(c.firstInstance)) && !frontKeepRiggedNear(c.firstInstance)))
+                cf.instanceCount = 0u;
+            cmd_alpha_pick[pick_base + (total - 1u - dst)] = cf;
+            if (refl_only) cmd_alpha_front[pick_base + dst] = cf;
         }
     }
 }

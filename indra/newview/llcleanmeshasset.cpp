@@ -9,7 +9,6 @@
 #include "llcleanrigdecimate.h"   // #561: decimated rigged steps live in this store
 #include "llcleanphysshape.h"     // #1176: physics shapes live in this store
 #include "llcleanrigshadowlod.h"   // #564: their shadow-caster renumbering
-#include "llcleanrigcor.h"         // #1581: their centres of rotation
 #include "llcleaninvhull.h"       // inverted-hull outline faces (Slot::inside_out)
 #include <glm/gtc/packing.hpp>
 #include "meshoptimizer.h"
@@ -719,7 +718,6 @@ void LLCleanMeshAsset::stopDecodes()
     mDecodesStopped = true;
     LLCleanRigDecimator::instance().stop();   // #561: its workers too
     LLCleanRigShadowLod::instance().stop();   // #564: its matcher thread too
-    LLCleanRigCoR::instance().stop();         // #1581: its precompute thread too
     if (mDecodePool) { mDecodePool->close(); mDecodePool.reset(); }
     // Async capture workers likewise; then drop their jobs (and volume references)
     // here, on the render thread.
@@ -745,7 +743,6 @@ void LLCleanMeshAsset::shutdown()
     stopDecodes();
     LLCleanRigDecimator::instance().reset();   // #561: its step slots go with the store
     LLCleanRigShadowLod::instance().reset();   // #564: slot ids are meaningless now
-    LLCleanRigCoR::instance().reset();         // #1581: likewise
     LLCleanPhysShapeStore::instance().reset();   // #1176: its shape slots go with the store
     std::lock_guard<std::mutex> lk(mMutex);
     mLodGroups.clear();

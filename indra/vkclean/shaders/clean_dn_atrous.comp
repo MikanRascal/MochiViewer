@@ -177,60 +177,64 @@ void main()
     if (sunActive)
     {
         sunC = dnSrc(m, 2);
-        PdnSunHist h = pdnUnpackSunHist(dnSunHistImg() ? imageLoad(uDnSunHist, ivec3(m, DN_L(int(par)))) : uvec4(0u));
-        h.len = dnAges(m, par).z / HT_REF_MS;
-        if (!dnSunHistImg() && k == 0u)
-        {
-            bool dyn0;
-            pdnSunDecA(imageLoad(uDnIn, ivec3(m, DN_L(2))).a, h.r, dyn0);
-        }
-        sunLenc = max(h.len, 1.0);
-        sunYoung = h.len < 4.0;
-        sunMyoung = sunYoung && h.cnt > 0u;
-        float rpen = h.r;
-        if (sunMyoung)
-        {
-            if (k == 0u)
-            {
-                const float mm = clamp(dnLum3(sunC.rgb), 0.0, 1.0);
-                sunC.a = mm * (1.0 - mm) / dnSunRays() / sunLenc;
-            }
-        }
-        else if (sunYoung && (k == 0u || dnSunHistImg()))
-        {
-            float s1 = 0.0, s2 = 0.0, nn = 0.0;
-            for (int j = -1; j <= 1; ++j)
-                for (int i = -1; i <= 1; ++i)
-                {
-                    const ivec2 o = ivec2(i, j);
-                    const ivec2 q = clamp(m + o, ivec2(0), D - 1);
-                    if (o != ivec2(0))
-                    {
-                        float qz; vec3 qn; float qr;
-                        dnTapSurf(q, par, qz, qn, qr);
-                        const float zp = dnSurfaceDepthAt(g, m, q);
-                        if (dnShadowPlane() && !(zp > 0.0)) continue;
-                        if (qz <= 0.0 || abs(qz - zp) > max(0.04 * g.z, 0.02)) continue;
-                        if (dnSunHistImg()) rpen = max(rpen, pdnUnpackSunHist(imageLoad(uDnSunHist, ivec3(q, DN_L(int(par))))).r);
-                    }
-                    if (k == 0u)
-                    {
-                        const float l = dnLum3((o == ivec2(0)) ? sunC.rgb : dnSrc(q, 2).rgb);
-                        s1 += l; s2 += l * l; nn += 1.0;
-                    }
-                }
-            if (k == 0u && nn > 0.0) sunC.a = max(sunC.a, max(s2 / nn - (s1 / nn) * (s1 / nn), 0.0) / sunLenc);
-        }
-        float r = dnSunBlurRadius(rpen, h.len);
-        if (sunMyoung) r = max(r, min(1.0, dp.sun1.x));
-        const bool want = dnSunPartial(sunC.rgb) || sunYoung || sunC.a > 1e-5;
-        runSunLoop = !dnSunRaw() && dp.sun1.x > 0.0 && want && r >= (stepK == 1 ? 0.5 : float(stepK));
         sunO = sunC;
-        if (runSunLoop)
+        if (!dnSunRaw())
         {
-            sunLc = dnLum3(sunC.rgb);
-            const float sunPhi = dp.dims.x < dp.dims.z ? 2.5 : 4.0;
-            sunSl = sunPhi * sqrt(max(sunC.a, 0.0)) + 1e-3;
+            PdnSunHist h = pdnUnpackSunHist(dnSunHistImg() ? imageLoad(uDnSunHist, ivec3(m, DN_L(int(par)))) : uvec4(0u));
+            h.len = dnAges(m, par).z / HT_REF_MS;
+            if (!dnSunHistImg() && k == 0u)
+            {
+                bool dyn0;
+                pdnSunDecA(imageLoad(uDnIn, ivec3(m, DN_L(2))).a, h.r, dyn0);
+            }
+            sunLenc = max(h.len, 1.0);
+            sunYoung = h.len < 4.0;
+            sunMyoung = sunYoung && h.cnt > 0u;
+            float rpen = h.r;
+            if (sunMyoung)
+            {
+                if (k == 0u)
+                {
+                    const float mm = clamp(dnLum3(sunC.rgb), 0.0, 1.0);
+                    sunC.a = mm * (1.0 - mm) / dnSunRays() / sunLenc;
+                }
+            }
+            else if (sunYoung && (k == 0u || dnSunHistImg()))
+            {
+                float s1 = 0.0, s2 = 0.0, nn = 0.0;
+                for (int j = -1; j <= 1; ++j)
+                    for (int i = -1; i <= 1; ++i)
+                    {
+                        const ivec2 o = ivec2(i, j);
+                        const ivec2 q = clamp(m + o, ivec2(0), D - 1);
+                        if (o != ivec2(0))
+                        {
+                            float qz; vec3 qn; float qr;
+                            dnTapSurf(q, par, qz, qn, qr);
+                            const float zp = dnSurfaceDepthAt(g, m, q);
+                            if (dnShadowPlane() && !(zp > 0.0)) continue;
+                            if (qz <= 0.0 || abs(qz - zp) > max(0.04 * g.z, 0.02)) continue;
+                            if (dnSunHistImg()) rpen = max(rpen, pdnUnpackSunHist(imageLoad(uDnSunHist, ivec3(q, DN_L(int(par))))).r);
+                        }
+                        if (k == 0u)
+                        {
+                            const float l = dnLum3((o == ivec2(0)) ? sunC.rgb : dnSrc(q, 2).rgb);
+                            s1 += l; s2 += l * l; nn += 1.0;
+                        }
+                    }
+                if (k == 0u && nn > 0.0) sunC.a = max(sunC.a, max(s2 / nn - (s1 / nn) * (s1 / nn), 0.0) / sunLenc);
+            }
+            float r = dnSunBlurRadius(rpen, h.len);
+            if (sunMyoung) r = max(r, min(1.0, dp.sun1.x));
+            const bool want = dnSunPartial(sunC.rgb) || sunYoung || sunC.a > 1e-5;
+            runSunLoop = dp.sun1.x > 0.0 && want && r >= (stepK == 1 ? 0.5 : float(stepK));
+            sunO = sunC;
+            if (runSunLoop)
+            {
+                sunLc = dnLum3(sunC.rgb);
+                const float sunPhi = dp.dims.x < dp.dims.z ? 2.5 : 4.0;
+                sunSl = sunPhi * sqrt(max(sunC.a, 0.0)) + 1e-3;
+            }
         }
     }
 

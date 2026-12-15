@@ -4092,11 +4092,12 @@ vec3 deferPosition(ivec2 px)
 }
 
 #if DEFER_SHADOW || CLEAN_DEFER_PASS == 8
-// Non-RT near-field screen-space contact shadow (8 IGN-jittered projective steps against uDepthG).
-// Uses exact eye-relative reversed-Z linearization (kz = deferInvVP[2][3]) with a tight world-space
-// thickness window so close details (boots, furniture legs, collars, bangs) ground without
-// dark silhouettes behind foreground objects. Runs only on the async lighting queue when RT is off.
-float deferContactShadow(vec3 P, vec3 Ng, vec3 L, float maxDist, float maxDarken, ivec2 px)
+// Non-RT near-field screen-space contact shadow (deterministic screen-bounded depth march against uDepthG).
+// Uses exact eye-relative reversed-Z linearization (kz = deferInvVP[2][3]) with smooth depth-band
+// ramps and a screen-pixel stride cap (~1-1.75 px/step, zero IGN jitter) so close details (boots,
+// furniture legs, collars, bangs) ground smoothly without monochrome stipple dots or dark halos.
+float deferContactShadow(vec3 P, vec3 Ng, vec3 L, float maxDist, float maxDarken, ivec2 px,
+                         int maxSteps, float maxPxLo, float maxPxHi, float maxPxFrac)
 {
     const float kz = deferInvVP[2][3];
     if (linfo.cam_fwd.w > 0.5 || abs(kz) < 1e-12) return 1.0;   // orthographic camera
@@ -4120,17 +4121,31 @@ float deferContactShadow(vec3 P, vec3 Ng, vec3 L, float maxDist, float maxDarken
         c1 = mix(c0, c1, tClip);
     }
 
-    const float jitter = shadowIGN(shadowNoisePx());
     const vec2 res = vec2(float(g_draw_push.width), float(g_draw_push.height));
     const ivec2 maxPx = ivec2(int(g_draw_push.width) - 1, int(g_draw_push.height) - 1);
+    const vec2 p0 = (c0.xy / c0.w * 0.5 + 0.5) * res;
+    const vec2 p1 = (c1.xy / c1.w * 0.5 + 0.5) * res;
+    float screenLen = length(p1 - p0);
+    if (screenLen < 1.25) return 1.0;
+    const float maxScreenPx = clamp(res.y * maxPxFrac, maxPxLo, maxPxHi);
+    if (screenLen > maxScreenPx)
+    {
+        // Keep close-up marches at <= ~1.1-1.3 px/step; beyond this span cascade 0 covers cast shadows.
+        c1 = mix(c0, c1, maxScreenPx / screenLen);
+        screenLen = maxScreenPx;
+    }
+
     const float minDelta = clamp(0.004 + 0.0012 * camDist, 0.004, 0.025);
     const float maxThick = clamp(0.035 + 0.010 * camDist, 0.035, 0.16);
+    const float dt = max(1.0 / screenLen, 1.0 / float(maxSteps));
 
     float occ = 0.0;
-    [[unroll]] for (int i = 0; i < 8; ++i)
+    float prevDelta = 0.0;
+    [[dont_unroll]] for (int i = 0; i < maxSteps; ++i)
     {
-        const float t = (float(i) + jitter) * (1.0 / 8.0);
-        const vec4 c = mix(c0, c1, t);
+        const float t = (float(i) + 1.0) * dt;
+        if (t > 1.001) break;
+        const vec4 c = mix(c0, c1, min(t, 1.0));
         if (c.w <= 1e-4) break;
         const float invW = 1.0 / c.w;
         const vec2 uv = c.xy * invW * 0.5 + 0.5;
@@ -4138,21 +4153,27 @@ float deferContactShadow(vec3 P, vec3 Ng, vec3 L, float maxDist, float maxDarken
         const ivec2 q = clamp(ivec2(uv * res), ivec2(0), maxPx);
         if (q == px) continue;
         const float dScene = defTexel(uDepthG, q).r;
-        if (!(dScene > 0.0)) continue;
+        if (!(dScene > 0.0)) { prevDelta = 0.0; continue; }
         const float zRay = c.z * invW;
-        if (dScene <= zRay) continue;
+        if (dScene <= zRay) { prevDelta = 0.0; continue; }
         const float iwScene = invW + kz * (dScene - zRay);
-        if (!(iwScene > 1e-6)) continue;
+        if (!(iwScene > 1e-6)) { prevDelta = 0.0; continue; }
         const float delta = c.w - (1.0 / iwScene);
         if (delta > minDelta && delta < maxThick)
         {
+            const float frac = (i > 0 && prevDelta < minDelta)
+                             ? clamp((minDelta - prevDelta) / max(delta - prevDelta, 1e-4), 0.0, 1.0)
+                             : 1.0;
+            const float tHit = t - (1.0 - frac) * dt;
             const vec2 edge = min(uv, 1.0 - uv);
             const float edgeFade = smoothstep(0.0, 0.04, min(edge.x, edge.y));
-            const float tailFade = 1.0 - smoothstep(0.70, 1.0, t);
-            const float thickFade = 1.0 - smoothstep(maxThick * 0.65, maxThick, delta);
-            occ = max(occ, edgeFade * tailFade * thickFade);
-            if (occ > 0.95) break;
+            const float nearFade = smoothstep(minDelta, minDelta * 2.5, delta);
+            const float thickFade = 1.0 - smoothstep(maxThick * 0.45, maxThick, delta);
+            const float tailFade = 1.0 - smoothstep(0.35, 1.0, tHit);
+            occ = max(occ, edgeFade * nearFade * thickFade * tailFade);
+            if (occ > 0.96) break;
         }
+        prevDelta = delta;
     }
     return 1.0 - occ * maxDarken * faceFade * distFade;
 }
@@ -4166,7 +4187,7 @@ float deferLocalContactShadow(vec3 P, vec3 L, float dist, float strength)
     if (g_sscs_budget == 0u || deferPstochOn() || !(strength > 0.08)) return 1.0;
     if (dot(g_sscs_Ng, L) <= 0.02) return 1.0;
     --g_sscs_budget;
-    return deferContactShadow(P, g_sscs_Ng, L, min(0.20, dist * 0.5), 0.85, g_sscs_px);
+    return deferContactShadow(P, g_sscs_Ng, L, min(0.20, dist * 0.5), 0.85, g_sscs_px, 10, 10.0, 13.0, 0.010);
 }
 #endif
 
@@ -6837,7 +6858,7 @@ void DEFER_MAIN()
         {
             vis = sunShadowT(P, Ng, tint);
             if (specSunOn() && !specSunTraced() && vis > 0.02)
-                vis *= deferContactShadow(P, Ng, atmosLightDir(), 0.25, 1.0, px);
+                vis *= deferContactShadow(P, Ng, atmosLightDir(), 0.25, 1.0, px, 16, 14.0, 18.0, 0.015);
         }
     }
     CLK_MARK(SUNVIS);
@@ -10562,6 +10583,34 @@ void rtrResolveCount(bool empty, bool emptyHist, bool darkFlip)
 #define RTR_GUIDE_T0   2.0
 #define RTR_GUIDE_MISS 65000.0
 float rtrGuideEncode(float t) { return -(RTR_GUIDE_T0 + clamp(t, 0.0, RTR_GUIDE_MISS)); }
+// Isolated 1-pixel specular firefly clamp over the 8x8+border shared uRtTrace neighborhood:
+// suppresses single-texel stochastic hit-shading spikes without softening 2+ pixel highlights
+// (a real reflected light or bright edge hits at least one neighbor, so lOwn <= 2.5 * maxOther).
+vec3 rtrClampIsolatedFirefly(vec3 v, ivec2 px, vec3 P, vec3 Ng, float vz)
+{
+    const float lv = rrtLum(v);
+    if (!(lv > 0.15)) return v;
+    float sumL = 0.0, maxL = 0.0;
+    uint cnt = 0u;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            if (dx == 0 && dy == 0) continue;
+            const vec4 rt = s_rtr_trace[int(gl_LocalInvocationID.y) + 1 + dy][int(gl_LocalInvocationID.x) + 1 + dx];
+            if (!(rt.a > 0.0)) continue;
+            if (any(isnan(rt.rgb)) || any(isinf(rt.rgb)) || any(lessThan(rt.rgb, vec3(0.0)))) continue;
+            float g;
+            if (!rtrGeomW(px + ivec2(dx, dy), px, P, Ng, vz, g)) continue;
+            const float lq = rrtLum(rt.rgb);
+            sumL += lq;
+            maxL = max(maxL, lq);
+            ++cnt;
+        }
+    if (cnt < 3u) return v;
+    const float meanL = sumL / float(cnt);
+    const float capL = max(2.5 * maxL, 4.0 * meanL);
+    return (lv > capL && lv > 1e-5) ? v * (capL / lv) : v;
+}
 void DEFER_MAIN()
 {
     const uint entry = rttEntry();
@@ -10586,12 +10635,9 @@ void DEFER_MAIN()
             else if (lid < 28u) { sx = 0u;        sy = lid - 19u; }
             else                { sx = 9u;        sy = lid - 27u; }
             vec4 v = vec4(0.0, 0.0, 0.0, -1.0);
-            if (!((rtt_param3.x & 4u) != 0u && rtrDense()))
-            {
-                const ivec2 q = (px - ivec2(gl_LocalInvocationID.xy)) + ivec2(int(sx) - 1, int(sy) - 1);
-                if (q.x >= 0 && q.y >= 0 && q.x < sz.x && q.y < sz.y && rtrTileListed(q))
-                    v = imageLoad(uRtTrace, DS_TEXEL(q));
-            }
+            const ivec2 q = (px - ivec2(gl_LocalInvocationID.xy)) + ivec2(int(sx) - 1, int(sy) - 1);
+            if (q.x >= 0 && q.y >= 0 && q.x < sz.x && q.y < sz.y && rtrTileListed(q))
+                v = imageLoad(uRtTrace, DS_TEXEL(q));
             s_rtr_trace[sy][sx] = v;
         }
         barrier();
@@ -10643,9 +10689,10 @@ void DEFER_MAIN()
         g_rtr_R = reflect(-V, dot(s.N, V) < 0.0 ? -s.N : s.N);
     }
     // DENSITY GRADIENT: this pixel's ray lattice (its own density after this frame's budget scale,
-    // pass 11's); L >= 4 adds the lattice taps below and widens the filter to the ray spacing.
+    // pass 11's); L >= 2 adds the lattice taps below and widens the filter to the ray spacing so
+    // L = 2 lattice sites also gather their (2, 0)/(0, 2) neighbors instead of seeing only 1 sample.
     const int L = rtrLattice(rtrRhoEff(rtrRho(m.w), rtrGradScaleNow()));
-    const float sL = L >= 4 ? 0.6 * float(L) : 0.0;
+    const float sL = L >= 2 ? 0.6 * float(L) : 0.0;
     // (LATTICE ROTATION: the lattice sits at -phase mod L -- the selection's rtrRank(p + phase); px + phase >= 0)
     const ivec2 lph = ivec2(rtrLatticeOff(m.w));
     const ivec2 lbase = ((px + lph) / L) * L - lph;   // (the lattice cell holding px)
@@ -10744,11 +10791,12 @@ void DEFER_MAIN()
             if (hit) hS += ws * rt.rgb; else mS += ws;
             wS += ws;
         }
-    // DENSITY GRADIENT, sparse (L >= 4): the 4 x 4 lattice pixels around this one (the cell holding
+    // DENSITY GRADIENT, sparse (L >= 2): the 4 x 4 lattice pixels around this one (the cell holding
     // it and its ring: +-1.5 L) -- where the rays are -- with the plane / normal weights and the
-    // filter widened to the spacing (sL); the sharp sum takes them too without an own ray. The
-    // gather radius thus grows as 1 / sqrt(rho); the lobe disc below adds its footprint.
-    if (L >= 4 && !rawOwn)
+    // filter widened to the spacing (sL); the sharp sum takes them too without an own ray. At L = 2
+    // this supplies the 4 cardinal/diagonal lattice neighbors at (+-2, 0)/(0, +-2) that fall outside
+    // the 3 x 3 window around a lattice site, preventing 1-sample sigma=0 periodic dot rows.
+    if (L >= 2 && !rawOwn)
     {
         const float maxD2 = 6.0 * sB * sB;
         for (int j = -1; j <= 2; ++j)
@@ -10830,7 +10878,12 @@ void DEFER_MAIN()
         // (2026-11-24, the RR black flecks) a non-finite or negative own sample is spliced as a miss (the env), never
         // as the black the RR input guard would turn it into (rtrHistFetch rejects such values; this splice did not)
         const bool ownGood = !any(isnan(own.rgb)) && !any(isinf(own.rgb)) && all(greaterThanEqual(own.rgb, vec3(0.0)));
-        if (own.a > 0.0 && ownGood) { hB = own.rgb; hS = own.rgb; } else { mB = 1.0; mS = 1.0; }
+        if (own.a > 0.0 && ownGood)
+        {
+            const vec3 cl = rtrClampIsolatedFirefly(own.rgb, px, P, Ng, vz);
+            hB = cl; hS = cl;
+        }
+        else { mB = 1.0; mS = 1.0; }
     }
     CLK_MARK(SHADE);
     // The splices (exact: see the header), x the receiver distance fade (the mark passes gated at
@@ -10911,12 +10964,16 @@ void DEFER_MAIN()
             //  the same share -- a sharp history against the blurred gather mean reset at every reflected edge --
             //  while sigma / nEff stay the gather's (its noise estimate). Mirror rays only: a lobe sample is noise
             //  the gather averages.)
-            if (!sharp && ownOk && !rawOwn)
+            // Mirror own-ray pass-through and 3x3 neighbourhood history clamp require L == 1 (dense
+            // lattice where 3x3 neighbors also have rays); on sparse lattices (L >= 2) a lattice
+            // site has 0 other rays in its 3x3, so nbMin == nbMax == own.rgb would wipe its history
+            // every frame and create periodic 2x2 dotted noise rows.
+            if (!sharp && ownOk && !rawOwn && L == 1)
             {
                 const vec4 own = s_rtr_trace[gl_LocalInvocationID.y + 1u][gl_LocalInvocationID.x + 1u];
                 so = rrtOwnShare(max(rB, sAA)) * (1.0 - lobeT);
                 const bool og = !any(isnan(own.rgb)) && !any(isinf(own.rgb)) && all(greaterThanEqual(own.rgb, vec3(0.0)));
-                ownV = (own.a > 0.0 && og) ? own.rgb : envS;
+                ownV = (own.a > 0.0 && og) ? rtrClampIsolatedFirefly(own.rgb, px, P, Ng, vz) : envS;
                 res = mix(res, ownV, so);
             }
         }
@@ -11621,7 +11678,7 @@ vec3 pdnRadSpec(bool pbr, vec3 specularColor, LegacySpec ls) { return pdnSpecFac
 // peak, nor a reused reservoir's light under a neighbour's weight. A pick whose demodulated term exceeds
 // PDN_RAD_FIREFLY x its own target is scaled down to it (both shares alike). RIS picks only: an exact list
 // (weight 1, no selection noise) keeps its terms. 32: a legacy glint (~15 x its diffuse) passes.
-#define PDN_RAD_FIREFLY 32.0
+#define PDN_RAD_FIREFLY 16.0
 void pdnRadClamp(float pp, vec3 dfac, vec3 sfac, inout vec3 dt, inout vec3 st)
 {
     if (!(pp > 0.0)) return;
@@ -14670,6 +14727,7 @@ bool pdnVisRecv(ivec2 m, ivec2 D, uint frame, out SurfaceLit s, out vec3 P, out 
     const vec3 Ng = dot(s.Ng, V) < 0.0 ? -s.Ng : s.Ng;
     vz = dot(P - linfo.cam_pos.xyz, linfo.cam_fwd.xyz);
     g_cel = s.cel;
+    g_local_Ng = Ng;
     const vec3 cam = CL_VIEW_EYE(linfo, P, pc.u_cam_time.xyz);
     const vec3 Nf = pdnFacetNormal(rp, P, cam, Ng, ngOnPlane);
     Rv.P = P; Rv.Ng = Nf; Rv.cam = cam; Rv.rp = rp;
@@ -15549,6 +15607,7 @@ void DEFER_MAIN()
     // The LOCAL pass's own localLights inputs (lightSurface's common tail).
     s.cel = s.cel && specCelOn();
     g_cel = s.cel;
+    g_local_Ng = Ng;
     const bool pbr = s.model == SURF_PBR;
     LegacySpec ls = legacySpecNone();
     float metal = 0.0, rough = 1.0;
@@ -16523,9 +16582,9 @@ void DEFER_MAIN()
         }
         return;
     }
-    if (pdnExactSpecular()) imageStore(uPdnIn, ivec3(m, PDN_L(PDN_LAYERS(uPdnIn) - 1)), vec4(exactSpecular, 0.0));
-    imageStore(uPdnIn, ivec3(m, PDN_L(0)), vec4(l0, a0));
-    imageStore(uPdnIn, ivec3(m, PDN_L(1)), vec4(l1, a1));
+    if (pdnExactSpecular()) imageStore(uPdnIn, ivec3(m, PDN_L(PDN_LAYERS(uPdnIn) - 1)), vec4(pdnSane(exactSpecular), 0.0));
+    imageStore(uPdnIn, ivec3(m, PDN_L(0)), vec4(pdnSane(l0), a0));
+    imageStore(uPdnIn, ivec3(m, PDN_L(1)), vec4(pdnSane(l1), a1));
     // (#869 SPLIT) the split lights' ids + this frame's samples (SELECT already stored GEOM)
     if (spLayers)
     {
@@ -17477,7 +17536,8 @@ void DEFER_MAIN()
     g_local_diff = vec3(0.0);
     g_sscs_px = px;
     g_sscs_Ng = s.Ng;
-    g_sscs_budget = (!deferPstochOn() && length(P - pc.u_cam_time.xyz) < 20.0) ? 2u : 0u;
+    g_local_Ng = dot(s.Ng, V) < 0.0 ? -s.Ng : s.Ng;
+    g_sscs_budget = (!deferPstochOn() && length(P - pc.u_cam_time.xyz) < 14.0) ? 2u : 0u;
     const vec3 local = localLights(P, s.N, V, pbr, s.albedo, metal, rough, ls, glare);   // (marks LOCAL / FROXEL)
     CLK_MARK(LOCAL);
     // No light reached this pixel: BASE's output is already this pixel's (an exact + 0).
@@ -17658,6 +17718,7 @@ void DEFER_MAIN()
     CLK_MARK(GBUF);
     s.cel = s.cel && specCelOn();
     g_cel = s.cel;
+    g_local_Ng = dot(s.Ng, V) < 0.0 ? -s.Ng : s.Ng;
     const bool pbr = s.model == SURF_PBR;
     LegacySpec ls = legacySpecNone();
     float metal = 0.0, rough = 1.0;

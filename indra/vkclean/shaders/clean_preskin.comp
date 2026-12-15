@@ -125,6 +125,12 @@ layout(std430, binding = 10) readonly buffer PrevAvJoints { AvatarJoints prev_av
 // (clean_cluster_preskin.comp's skinned boxes -> clean_cluster_alpha.comp). Keyed by the range
 // (dst_vert_base + 1): a held cache range keeps its centre while it is not re-skinned.
 layout(std430, binding = 11) buffer RigCache { uint rig_cache[]; };
+// Chunked multi-WG pre-skin dispatch (clean_preskin_expand.comp): each WG reads one chunk
+// (work_item index + vertex start offset). Multi-chunk items atomically reduce their posed
+// AABB into chunk_state[wi * 7 + 0..5] and the last finishing chunk writes rig_cache.
+layout(std430, binding = 12) readonly  buffer ChunkBuf   { uvec4 chunk_hdr; uvec2 chunks[]; };
+layout(std430, binding = 13) coherent  buffer ChunkState { uint chunk_state[]; };
+const uint PRESKIN_CHUNK_VERTS = 2048u;
 // Order-preserving float -> uint (as clean_cluster_skin_common.glsl clOrderEnc, own names:
 // clean_cluster_preskin.comp includes both): atomicMin / atomicMax on the words = on the floats.
 uint psOrderEnc(float f) { const uint u = floatBitsToUint(f); return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); }
@@ -154,180 +160,9 @@ layout(push_constant) uniform Push {
 // same floats, the same operation order. The PREVIOUS palette (u_prev 1) stays a buffer read.
 shared vec4 s_pal[MAX_JOINTS * 3];   // joint j = columns 3j .. 3j + 2 (mat3x4: rotation .xyz, translation .w)
 bool g_pal_staged = false;           // (workgroup-uniform: set from the item's vertex count)
-#ifndef PRESKIN_COR
+shared uint s_prev_diff;             // 0 when prev_skins[skin_id] is bit-identical to skins[skin_id]
 shared vec4 s_prev_pal[MAX_JOINTS * 3];   // previous-frame palette staged on u_prev == 1 motion frames
 bool g_prev_pal_staged = false;           // (workgroup-uniform: g_pal_staged && pc.u_prev == 1u)
-#endif
-
-#ifdef PRESKIN_COR
-// ---- #1581 CENTRE-OF-ROTATION SKINNING (RenderVKSkinningCoR; Le & Hodgins 2016) -------------------
-// This variant (kWorldPreskinCorSpv) is bound only while the option is on; the default pipeline is
-// compiled from this file WITHOUT PRESKIN_COR, so with the option off nothing here exists.
-// The maths and its CPU reference (unit tested): llcleancormath.h. Per vertex, with p* its centre of
-// rotation (bind space; LLCleanRigCoR integrates it over ALL of the avatar's rigged meshes, so a
-// button and the shirt under it, or a head and a body at the neck, share centres):
-//   palette A_j = R_j S_j (R_j the closest rotation, S_j = R_j^T A_j: bone scale / shear),
-//   q = normalize(sum w_j q_j) sign-aligned to the largest weight's, M = R(q) sum w_j S_j,
-//   rot = M, trans = sum w_j (A_j p* + t_j) - M p*   (pos = M (v - p*) + LBS(p*); nrm = M n),
-//   eased to LBS's rot / trans where |sum w_j q_j| shows the bones' rotations disagreeing.
-// Scale-only palettes and single-bone vertices skin exactly as LBS. An item without a centre table
-// entry (not computed yet, evicted, a morphed system body, a moved slot until re-keyed) is skinned
-// by LBS: the lookup below must match the item's weight base, skin, source vertex base and size.
-// CENTRE TABLE (LLCleanRigCoR, open-addressed, keyed by (weight-arena base, skin id)): 2 uvec4
-// {weight base (EMPTY / TOMB), skin id, source vertex base, vertex count}, {first word in cor_w, -}.
-layout(std430, binding = 12) readonly buffer CorTab  { uvec4 cor_tab[]; };
-// CENTRES: 3 words (fp32 xyz, bind space) per slot vertex.
-layout(std430, binding = 13) readonly buffer CorData { uint cor_w[]; };
-#define COR_TAB_CAP     32768u   // = LLCleanRigCoR::kTableCap (power of two)
-#define COR_TAB_BITS    15u
-#define COR_PROBES      16u      // = LLCleanRigCoR::kProbes
-#define COR_EMPTY       0xFFFFFFFFu
-#define COR_NONE        0xFFFFFFFFu
-#define COR_POLAR_ITERS 8        // = LLCleanCoR::kPolarIters
-
-shared uint s_cor;                   // this item's first centre word, or COR_NONE
-shared vec4 s_cq[MAX_JOINTS];        // current palette: R_j (quaternion xyzw)
-shared mat3 s_cs[MAX_JOINTS];        //                  S_j
-shared vec4 s_pq[MAX_JOINTS];        // previous palette (u_prev 1)
-shared mat3 s_ps[MAX_JOINTS];
-bool g_cor_v = false;                // this vertex is CoR-skinned (its centre below, bind space)
-vec3 g_cor_c = vec3(0.0);
-
-mat3 corQuatToMat(vec4 q)
-{
-    const float x = q.x, y = q.y, z = q.z, w = q.w;
-    return mat3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),       2.0 * (x * z - w * y),
-                2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
-                2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y));
-}
-
-// m: a rotation (m[col][row]).
-vec4 corMatToQuat(mat3 m)
-{
-    const float m00 = m[0][0], m11 = m[1][1], m22 = m[2][2];
-    const float m10 = m[0][1], m20 = m[0][2], m01 = m[1][0], m21 = m[1][2], m02 = m[2][0], m12 = m[2][1];
-    const float tr = m00 + m11 + m22;
-    if (tr > 0.0)
-    {
-        const float s = sqrt(tr + 1.0) * 2.0;
-        return vec4((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s);
-    }
-    if (m00 > m11 && m00 > m22)
-    {
-        const float s = sqrt(1.0 + m00 - m11 - m22) * 2.0;
-        return vec4(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s);
-    }
-    if (m11 > m22)
-    {
-        const float s = sqrt(1.0 + m11 - m00 - m22) * 2.0;
-        return vec4((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s);
-    }
-    const float s = sqrt(1.0 + m22 - m00 - m11) * 2.0;
-    return vec4((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s);
-}
-
-// A = R S (llcleancormath.h decompose): a Gram-Schmidt start, then the rotation maximising
-// tr(R^T A) (Mueller et al. 2016). Any A: singular (a zero-scale hidden bone: R = I, S = 0) and
-// reflecting ones included; R S = A to rounding.
-void corDecompose(mat3 a, out vec4 q, out mat3 s)
-{
-    mat3 r = mat3(1.0);
-    vec3 x = a[0], y = a[1];
-    const float lx = length(x);
-    if (lx > 1e-12)
-    {
-        x /= lx;
-        y -= dot(y, x) * x;
-        float ly = length(y);
-        if (!(ly > 1e-12))
-        {
-            y = cross(x, abs(x.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0));
-            ly = length(y);
-        }
-        y /= ly;
-        r = mat3(x, y, cross(x, y));
-    }
-    q = corMatToQuat(r);
-    for (int it = 0; it < COR_POLAR_ITERS; ++it)
-    {
-        const mat3 rr = corQuatToMat(q);
-        vec3 om = cross(rr[0], a[0]) + cross(rr[1], a[1]) + cross(rr[2], a[2]);
-        om /= abs(dot(rr[0], a[0]) + dot(rr[1], a[1]) + dot(rr[2], a[2])) + 1e-9;
-        const float w = length(om);
-        if (!(w > 1e-9)) break;
-        const vec4 dq = vec4(om * (sin(0.5 * w) / w), cos(0.5 * w));
-        q = normalize(vec4(dq.w * q.xyz + q.w * dq.xyz + cross(dq.xyz, q.xyz), dq.w * q.w - dot(dq.xyz, q.xyz)));
-    }
-    if (any(isnan(q)) || any(isinf(q))) q = vec4(0.0, 0.0, 0.0, 1.0);
-    s = transpose(corQuatToMat(q)) * a;
-}
-
-// The item's centre range: first word, or COR_NONE (LBS).
-uint corLookup(uint wbase, uint skin, uint vbase, uint vc)
-{
-    if (wbase == 0xFFFFFFFFu || vc == 0u) return COR_NONE;
-    const uint h = ((wbase ^ (skin * 0x9E3779B9u)) * 2654435761u) >> (32u - COR_TAB_BITS);   // = LLCleanRigCoR hashKey
-    const uint tab_n = uint(cor_tab.length()), words = uint(cor_w.length());
-    for (uint k = 0u; k < COR_PROBES; ++k)
-    {
-        const uint t = (h + k) & (COR_TAB_CAP - 1u);
-        if (t * 2u + 1u >= tab_n) return COR_NONE;
-        const uvec4 e = cor_tab[t * 2u];
-        if (e.x == COR_EMPTY) return COR_NONE;
-        if (e.x == wbase && e.y == skin && e.z == vbase && vc <= e.w)
-        {
-            const uint first = cor_tab[t * 2u + 1u].x;
-            return (first < words && vc * 3u <= words - first) ? first : COR_NONE;
-        }
-    }
-    return COR_NONE;
-}
-
-// SAFEGUARD (= llcleancormath.h agreement): |sum w q| below 0.6 means the vertex's bones rotate in
-// strongly different directions (two bones never go below 0.71); the CoR operator is eased to
-// LBS's by 0.35, so neighbouring vertices never switch method abruptly.
-float corAgreement(float ql)
-{
-    return smoothstep(0.35, 0.6, ql);
-}
-
-// rot / trans of the vertex's LBS -> its CoR rot / trans (prv: the previous palette's
-// decomposition, for the motion vectors).
-void corBlend(bool prv, vec4 index, vec4 weights, vec3 c, mat3 a1, mat3 a2, mat3 a3, mat3 a4,
-              vec3 t1, vec3 t2, vec3 t3, vec3 t4, inout mat3 rot, inout vec3 trans)
-{
-    const ivec4 j = clamp(ivec4(index), ivec4(0), ivec4(MAX_JOINTS - 1));
-    const vec4 q0 = prv ? s_pq[j.x] : s_cq[j.x], q1 = prv ? s_pq[j.y] : s_cq[j.y];
-    const vec4 q2 = prv ? s_pq[j.z] : s_cq[j.z], q3 = prv ? s_pq[j.w] : s_cq[j.w];
-    int piv = 0;
-    float bw = weights.x;
-    if (weights.y > bw) { piv = 1; bw = weights.y; }
-    if (weights.z > bw) { piv = 2; bw = weights.z; }
-    if (weights.w > bw) { piv = 3; }
-    const vec4 qp = piv == 0 ? q0 : (piv == 1 ? q1 : (piv == 2 ? q2 : q3));
-    const vec4 qb = q0 * (dot(q0, qp) < 0.0 ? -weights.x : weights.x) + q1 * (dot(q1, qp) < 0.0 ? -weights.y : weights.y)
-                  + q2 * (dot(q2, qp) < 0.0 ? -weights.z : weights.z) + q3 * (dot(q3, qp) < 0.0 ? -weights.w : weights.w);
-    const float ql = length(qb);
-    const float ag = corAgreement(ql);
-    if (!(ag > 0.0)) return;   // (also a NaN blend: LBS kept)
-    const mat3 sb = (prv ? s_ps[j.x] : s_cs[j.x]) * weights.x + (prv ? s_ps[j.y] : s_cs[j.y]) * weights.y
-                  + (prv ? s_ps[j.z] : s_cs[j.z]) * weights.z + (prv ? s_ps[j.w] : s_cs[j.w]) * weights.w;
-    const mat3 m = corQuatToMat(qb / ql) * sb;
-    const vec3 lc = (a1 * c + t1) * weights.x + (a2 * c + t2) * weights.y + (a3 * c + t3) * weights.z
-                  + (a4 * c + t4) * weights.w;
-    const vec3 ct = lc - m * c;
-    if (ag < 1.0)
-    {
-        rot   = rot + (m - rot) * ag;   // (rot / trans: the LBS operator on entry)
-        trans = trans + (ct - trans) * ag;
-    }
-    else
-    {
-        rot = m;
-        trans = ct;
-    }
-}
-#endif
 
 mat3 rigidRot(mat4 m)
 {
@@ -355,28 +190,14 @@ void fetchPrevJoint(uint sid, int j, out mat3 rot, out vec3 trans)
 {
     j = clamp(j, 0, MAX_JOINTS - 1);
     mat3x4 m;
-#ifndef PRESKIN_COR
     if (g_prev_pal_staged) m = mat3x4(s_prev_pal[j * 3], s_prev_pal[j * 3 + 1], s_prev_pal[j * 3 + 2]);
-    else
-#endif
-        m = prev_skins[sid].matrices[j];
+    else                   m = prev_skins[sid].matrices[j];
     rot   = mat3(m);
     trans = vec3(m[0].w, m[1].w, m[2].w);
 }
 
 vec3 prevSkin(uint sid, vec3 bind_pos, vec4 index, vec4 weights, out mat3 previousRot)
 {
-#ifdef PRESKIN_COR
-    mat3 r1, r2, r3, r4;
-    vec3 t1, t2, t3, t4;
-    fetchPrevJoint(sid, int(index.x), r1, t1);
-    fetchPrevJoint(sid, int(index.y), r2, t2);
-    fetchPrevJoint(sid, int(index.z), r3, t3);
-    fetchPrevJoint(sid, int(index.w), r4, t4);
-    mat3 rot   = r1*weights.x + r2*weights.y + r3*weights.z + r4*weights.w;
-    vec3 trans = t1*weights.x + t2*weights.y + t3*weights.z + t4*weights.w;
-    if (g_cor_v) corBlend(true, index, weights, g_cor_c, r1, r2, r3, r4, t1, t2, t3, t4, rot, trans);
-#else
     mat3 rj;
     vec3 tj;
     fetchPrevJoint(sid, int(index.x), rj, tj);
@@ -385,62 +206,71 @@ vec3 prevSkin(uint sid, vec3 bind_pos, vec4 index, vec4 weights, out mat3 previo
     if (weights.y > 0.0) { fetchPrevJoint(sid, int(index.y), rj, tj); rot += rj * weights.y; trans += tj * weights.y; }
     if (weights.z > 0.0) { fetchPrevJoint(sid, int(index.z), rj, tj); rot += rj * weights.z; trans += tj * weights.z; }
     if (weights.w > 0.0) { fetchPrevJoint(sid, int(index.w), rj, tj); rot += rj * weights.w; trans += tj * weights.w; }
-#endif
     previousRot = rot;
     return rot * bind_pos + trans;
 }
 
 void main()
 {
-    uint wi = gl_WorkGroupID.x;
-    if (wi >= pc.u_work_cap) return;   // cull overflowed the list; item never written
+    const uint ci = gl_WorkGroupID.x;
+    if (ci >= chunk_hdr.w) return;
+    const uvec2 ch = chunks[ci];
+    const uint wi = ch.x;
+    if (wi >= pc.u_work_cap) return;
     WorkItem item = items[wi];
 
+    const bool is_multi = (ch.y & 0x80000000u) != 0u;
+    const bool is_full  = (ch.y & 0x40000000u) != 0u;
+    const uint v_start  = ch.y & 0x3FFFFFFFu;
+    const uint v_end    = (is_multi && !is_full) ? min(v_start + PRESKIN_CHUNK_VERTS, item.vert_count) : item.vert_count;
+    const uint chunk_verts = v_end > v_start ? (v_end - v_start) : 0u;
+
     uint skin_id = item.skin_id;
-    bool has_skin = (skin_id != 0xFFFFFFFFu) && (skin_id < pc.u_skin_count);
+    bool has_skin = (skin_id != 0xFFFFFFFFu) && (skin_id < pc.u_skin_count) && (chunk_verts > 0u);
     if (!has_skin) return;
-    // (both returns above depend only on the workgroup's item: uniform, so the barriers
+    // (both returns above depend only on the workgroup's chunk: uniform, so the barriers
     // around the posed-box reduction below are reached by every lane or by none)
     if (gl_LocalInvocationID.x == 0u)
     {
         s_box[0] = 0xFFFFFFFFu; s_box[1] = 0xFFFFFFFFu; s_box[2] = 0xFFFFFFFFu;
         s_box[3] = 0u; s_box[4] = 0u; s_box[5] = 0u;
-#ifdef PRESKIN_COR
-        s_cor = corLookup(item.src_weight_base, skin_id, item.src_vert_base, item.vert_count);
-#endif
+        s_prev_diff = 0u;
     }
-    // (#822) Stage the palette (the item's vertex count is workgroup-uniform: so is the branch,
+    // (#822) Stage the palette (the chunk's vertex count is workgroup-uniform: so is the branch,
     // and the barrier below -- shared with the box init -- is reached by every lane).
-    g_pal_staged = pc.u_stage_min != 0u && item.vert_count >= pc.u_stage_min;
+    // When u_prev == 1, detect bit-identical current vs previous palettes during the same pass
+    // (0 extra global loads on staged items) so static / 30 Hz held-pose frames skip prevSkin().
+    g_pal_staged = pc.u_stage_min != 0u && chunk_verts >= pc.u_stage_min;
+    bool prev_diff_lane = false;
     if (g_pal_staged)
     {
-        for (uint i = gl_LocalInvocationID.x; i < uint(MAX_JOINTS * 3); i += gl_WorkGroupSize.x)
-            s_pal[i] = skins[skin_id].matrices[i / 3u][i % 3u];
-#ifndef PRESKIN_COR
         g_prev_pal_staged = pc.u_prev == 1u;
         if (g_prev_pal_staged)
         {
             for (uint i = gl_LocalInvocationID.x; i < uint(MAX_JOINTS * 3); i += gl_WorkGroupSize.x)
-                s_prev_pal[i] = prev_skins[skin_id].matrices[i / 3u][i % 3u];
+            {
+                const vec4 cur_v = skins[skin_id].matrices[i / 3u][i % 3u];
+                const vec4 prv_v = prev_skins[skin_id].matrices[i / 3u][i % 3u];
+                s_pal[i] = cur_v;
+                s_prev_pal[i] = prv_v;
+                if (any(notEqual(cur_v, prv_v))) prev_diff_lane = true;
+            }
         }
-#endif
-    }
-    barrier();
-#ifdef PRESKIN_COR
-    // The item's palette split into R_j / S_j, once per joint (and the previous palette's on a
-    // u_prev 1 motion frame). s_cor is shared: the branch is workgroup-uniform; the barrier stays
-    // outside it.
-    const uint cor_first = s_cor;
-    if (cor_first != COR_NONE)
-    {
-        for (uint j = gl_LocalInvocationID.x; j < uint(MAX_JOINTS); j += gl_WorkGroupSize.x)
+        else
         {
-            corDecompose(mat3(skins[skin_id].matrices[j]), s_cq[j], s_cs[j]);
-            if (pc.u_prev == 1u) corDecompose(mat3(prev_skins[skin_id].matrices[j]), s_pq[j], s_ps[j]);
+            for (uint i = gl_LocalInvocationID.x; i < uint(MAX_JOINTS * 3); i += gl_WorkGroupSize.x)
+            {
+                s_pal[i] = skins[skin_id].matrices[i / 3u][i % 3u];
+            }
         }
     }
+    else if (pc.u_prev == 1u)
+    {
+        prev_diff_lane = true;
+    }
+    if (subgroupAny(prev_diff_lane) && subgroupElect()) atomicOr(s_prev_diff, 1u);
     barrier();
-#endif
+    const bool prev_same = (pc.u_prev == 1u) && (s_prev_diff == 0u);
 
     mat4 bind_shape = skins[skin_id].bind_shape;
     // Normal matrix via the COFACTOR of bind_shape's 3x3 (== transpose(inverse)
@@ -484,7 +314,7 @@ void main()
             hist_hit = e.w == pc.u_frame - 1u && e.y == item.src_vert_base && e.z == skin_id
                        && e.x + item.vert_count <= pc.u_vert_cap;
             hist_rd = (ws ^ 1u) * pc.u_vert_cap + e.x;
-            if (gl_LocalInvocationID.x == 0u)
+            if (v_start == 0u && gl_LocalInvocationID.x == 0u)
                 hist_tab[iid * 2u + ws] = uvec4(item.dst_vert_base, item.src_vert_base, skin_id, pc.u_frame);
         }
         // Cache item re-skinned over last frame's drawn pose: last frame's pelvis.
@@ -505,7 +335,7 @@ void main()
     const QvHeader qh = QV_LOAD_HEADER(src_q, max(item.src_vert_base, QV_HEADER_VERTS));
     vec3 t_lo = vec3(0.0), t_hi = vec3(0.0);
     bool t_any = false;
-    for (uint v = gl_LocalInvocationID.x; v < item.vert_count; v += gl_WorkGroupSize.x)
+    for (uint v = v_start + gl_LocalInvocationID.x; v < v_end; v += gl_WorkGroupSize.x)
     {
         uint src_idx = item.src_vert_base + v;
         uint dst_idx = item.dst_vert_base + v;
@@ -531,27 +361,6 @@ void main()
         if (ws > 0.0) weights *= (1.0 / ws);
         else          weights = vec4(1.0, 0.0, 0.0, 0.0);
 
-#ifdef PRESKIN_COR
-        mat3 r1, r2, r3, r4;
-        vec3 t1, t2, t3, t4;
-        fetchJoint(skin_id, int(index.x), r1, t1);
-        fetchJoint(skin_id, int(index.y), r2, t2);
-        fetchJoint(skin_id, int(index.z), r3, t3);
-        fetchJoint(skin_id, int(index.w), r4, t4);
-
-        mat3 rot   = r1*weights.x + r2*weights.y + r3*weights.z + r4*weights.w;
-        vec3 trans = t1*weights.x + t2*weights.y + t3*weights.z + t4*weights.w;
-        // #1581: this vertex's centre (bind space) replaces the blend (prevSkin
-        // reads g_cor_* for the previous position).
-        g_cor_v = false;
-        if (cor_first != COR_NONE)
-        {
-            const uint cw = cor_first + v * 3u;
-            g_cor_c = uintBitsToFloat(uvec3(cor_w[cw], cor_w[cw + 1u], cor_w[cw + 2u]));   // (bind space)
-            g_cor_v = !any(isnan(g_cor_c)) && !any(isinf(g_cor_c));
-            if (g_cor_v) corBlend(false, index, weights, g_cor_c, r1, r2, r3, r4, t1, t2, t3, t4, rot, trans);
-        }
-#else
         // Skip zero-weight influences (most avatar vertices carry 1-2 active bones).
         mat3 rj;
         vec3 tj;
@@ -561,7 +370,6 @@ void main()
         if (weights.y > 0.0) { fetchJoint(skin_id, int(index.y), rj, tj); rot += rj * weights.y; trans += tj * weights.y; }
         if (weights.z > 0.0) { fetchJoint(skin_id, int(index.z), rj, tj); rot += rj * weights.z; trans += tj * weights.z; }
         if (weights.w > 0.0) { fetchJoint(skin_id, int(index.w), rj, tj); rot += rj * weights.w; trans += tj * weights.w; }
-#endif
 
         // NO re-orthonormalization (LL bakes shape-slider scale into the palette).
         vec3 world_pos = rot * bind_pos + trans;
@@ -580,8 +388,9 @@ void main()
         if (any(isnan(world_pos)) || any(isinf(world_pos)))
             world_pos = (any(isnan(trans)) || any(isinf(trans))) ? vec3(0.0) : trans;
 
-        // Pack eye-relative world normal/tangent only when needed (!to_local or u_prev >= 2).
-        const bool need_w_pack = !to_local || pc.u_prev >= 2u;
+        // Pack eye-relative world normal/tangent only when needed (!to_local, or prev normal needed for u_prev).
+        const bool need_prev_nrm = (pc.u_flags & 2u) == 0u;
+        const bool need_w_pack = !to_local || (need_prev_nrm && (pc.u_prev >= 2u || prev_same));
         const uint w_nrm_u = need_w_pack ? receiverPackSkinnedNormal(world_nrm) : 0u;
         const uint w_tan_u = need_w_pack ? (tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(world_tan, tan.w)) : SV_NO_TANGENT;
 
@@ -590,14 +399,17 @@ void main()
             vec3 prev_pos = world_pos;
             uint prev_nrm_u = w_nrm_u;
             uint prev_tan_u = w_tan_u;
-            if (pc.u_prev == 1u)
+            if (pc.u_prev == 1u && !prev_same)
             {
                 mat3 previousRot;
                 prev_pos = prevSkin(skin_id, bind_pos, index, weights, previousRot);
-                const vec3 prev_nrm = previousRot * bind_nrm;
-                const vec3 prev_tan_xyz = previousRot * bind_tan;
-                prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
-                prev_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan_xyz, tan.w);
+                if (need_prev_nrm)
+                {
+                    const vec3 prev_nrm = previousRot * bind_nrm;
+                    const vec3 prev_tan_xyz = previousRot * bind_tan;
+                    prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
+                    prev_tan_u = tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan_xyz, tan.w);
+                }
             }
             else if (hist_on)
             {
@@ -605,29 +417,41 @@ void main()
                 {
                     // (read before this thread overwrites it below)
                     prev_pos = pr_rot * SV_POS(dst_v, dst_idx) + pr_t;
-                    const vec3 prev_nrm = pr_rot * SV_NRM(dst_v, dst_idx);
-                    vec4 prev_tan = SV_TAN(dst_v, dst_idx);
-                    prev_tan.xyz = pr_rot * prev_tan.xyz;
-                    prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
-                    prev_tan_u = prev_tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan.xyz, prev_tan.w);
+                    if (need_prev_nrm)
+                    {
+                        const vec3 prev_nrm = pr_rot * SV_NRM(dst_v, dst_idx);
+                        vec4 prev_tan = SV_TAN(dst_v, dst_idx);
+                        prev_tan.xyz = pr_rot * prev_tan.xyz;
+                        prev_nrm_u = receiverPackSkinnedNormal(prev_nrm);
+                        prev_tan_u = prev_tan.w == 0.0 ? SV_NO_TANGENT : svPackTangent(prev_tan.xyz, prev_tan.w);
+                    }
                 }
                 else if (hist_hit)
                 {
                     const uint hb = (hist_rd + v) * 5u;
                     prev_pos = uintBitsToFloat(uvec3(hist_pos[hb+0u], hist_pos[hb+1u], hist_pos[hb+2u])) + pc.u_eye_delta.xyz;
-                    prev_nrm_u = hist_pos[hb+3u];
-                    prev_tan_u = hist_pos[hb+4u];
+                    if (need_prev_nrm)
+                    {
+                        prev_nrm_u = hist_pos[hb+3u];
+                        prev_tan_u = hist_pos[hb+4u];
+                    }
                 }
                 const uint wb = (hist_wr + v) * 5u;
                 hist_pos[wb+0u] = floatBitsToUint(world_pos.x); hist_pos[wb+1u] = floatBitsToUint(world_pos.y); hist_pos[wb+2u] = floatBitsToUint(world_pos.z);
-                hist_pos[wb+3u] = w_nrm_u;
-                hist_pos[wb+4u] = w_tan_u;
+                if (need_prev_nrm)
+                {
+                    hist_pos[wb+3u] = w_nrm_u;
+                    hist_pos[wb+4u] = w_tan_u;
+                }
             }
             if (any(isnan(prev_pos)) || any(isinf(prev_pos))) prev_pos = world_pos;
             const uint pb = dst_idx * 5u;
             prev_v[pb+0u] = floatBitsToUint(prev_pos.x); prev_v[pb+1u] = floatBitsToUint(prev_pos.y); prev_v[pb+2u] = floatBitsToUint(prev_pos.z);
-            prev_v[pb+3u] = prev_nrm_u;
-            prev_v[pb+4u] = prev_tan_u;
+            if (need_prev_nrm)
+            {
+                prev_v[pb+3u] = prev_nrm_u;
+                prev_v[pb+4u] = prev_tan_u;
+            }
         }
 
         uint dst_nrm_u = w_nrm_u == 0x00008000u ? 0u : w_nrm_u;
@@ -669,27 +493,53 @@ void main()
             atomicMax(s_box[5], psOrderEnc(sg_hi.z));
         }
     }
-    // Lane 0: the box centre + extent -> the item's instance row (one work item per instance
-    // and frame: the main cull emits at most one rigged draw per instance). An empty item
-    // writes no key (0): the sort then falls back to the range's first vertex.
+    // Lane 0: the box centre + extent -> the item's instance row. For multi-chunk items,
+    // atomically merge into chunk_state[wi * 7] and let the last chunk publish to rig_cache.
     barrier();
     const uint iid = item.inst1 - 1u;
     const uint rb = iid * RC_WORDS;
-    if (gl_LocalInvocationID.x == 0u && item.inst1 != 0u && rb + RC_WORDS <= uint(rig_cache.length()))
+    if (gl_LocalInvocationID.x == 0u)
     {
-        const bool any_v = item.vert_count != 0u && s_box[0] != 0xFFFFFFFFu;
-        const vec3 lo = vec3(psOrderDec(s_box[0]), psOrderDec(s_box[1]), psOrderDec(s_box[2]));
-        const vec3 hi = vec3(psOrderDec(s_box[3]), psOrderDec(s_box[4]), psOrderDec(s_box[5]));
-        const vec3 ctr = 0.5 * (lo + hi);
-        const bool ok = any_v && !any(isnan(ctr)) && !any(isinf(ctr));
-        rig_cache[rb + RC_CTR + 0u] = floatBitsToUint(ok ? ctr.x : 0.0);
-        rig_cache[rb + RC_CTR + 1u] = floatBitsToUint(ok ? ctr.y : 0.0);
-        rig_cache[rb + RC_CTR + 2u] = floatBitsToUint(ok ? ctr.z : 0.0);
-        // (#835) The extent, for the sort's quarter-extent pull toward the camera.
-        const vec3 ext = ok ? max(hi - lo, vec3(0.0)) : vec3(0.0);
-        rig_cache[rb + RC_EXT + 0u] = floatBitsToUint(isinf(ext.x) ? 0.0 : ext.x);
-        rig_cache[rb + RC_EXT + 1u] = floatBitsToUint(isinf(ext.y) ? 0.0 : ext.y);
-        rig_cache[rb + RC_EXT + 2u] = floatBitsToUint(isinf(ext.z) ? 0.0 : ext.z);
-        rig_cache[rb + RC_CTR_KEY]  = ok ? item.dst_vert_base + 1u : 0u;
+        bool publish = !is_multi;
+        uint b0 = s_box[0], b1 = s_box[1], b2 = s_box[2];
+        uint b3 = s_box[3], b4 = s_box[4], b5 = s_box[5];
+        if (is_multi)
+        {
+            const uint sb = wi * 7u;
+            if (b0 != 0xFFFFFFFFu)
+            {
+                atomicMin(chunk_state[sb + 0u], b0);
+                atomicMin(chunk_state[sb + 1u], b1);
+                atomicMin(chunk_state[sb + 2u], b2);
+                atomicMax(chunk_state[sb + 3u], b3);
+                atomicMax(chunk_state[sb + 4u], b4);
+                atomicMax(chunk_state[sb + 5u], b5);
+            }
+            memoryBarrierBuffer();
+            if (atomicAdd(chunk_state[sb + 6u], 0xFFFFFFFFu) == 1u)
+            {
+                memoryBarrierBuffer();
+                b0 = chunk_state[sb + 0u]; b1 = chunk_state[sb + 1u]; b2 = chunk_state[sb + 2u];
+                b3 = chunk_state[sb + 3u]; b4 = chunk_state[sb + 4u]; b5 = chunk_state[sb + 5u];
+                publish = true;
+            }
+        }
+        if (publish && item.inst1 != 0u && rb + RC_WORDS <= uint(rig_cache.length()))
+        {
+            const bool any_v = item.vert_count != 0u && b0 != 0xFFFFFFFFu;
+            const vec3 lo = vec3(psOrderDec(b0), psOrderDec(b1), psOrderDec(b2));
+            const vec3 hi = vec3(psOrderDec(b3), psOrderDec(b4), psOrderDec(b5));
+            const vec3 ctr = 0.5 * (lo + hi);
+            const bool ok = any_v && !any(isnan(ctr)) && !any(isinf(ctr));
+            rig_cache[rb + RC_CTR + 0u] = floatBitsToUint(ok ? ctr.x : 0.0);
+            rig_cache[rb + RC_CTR + 1u] = floatBitsToUint(ok ? ctr.y : 0.0);
+            rig_cache[rb + RC_CTR + 2u] = floatBitsToUint(ok ? ctr.z : 0.0);
+            // (#835) The extent, for the sort's quarter-extent pull toward the camera.
+            const vec3 ext = ok ? max(hi - lo, vec3(0.0)) : vec3(0.0);
+            rig_cache[rb + RC_EXT + 0u] = floatBitsToUint(isinf(ext.x) ? 0.0 : ext.x);
+            rig_cache[rb + RC_EXT + 1u] = floatBitsToUint(isinf(ext.y) ? 0.0 : ext.y);
+            rig_cache[rb + RC_EXT + 2u] = floatBitsToUint(isinf(ext.z) ? 0.0 : ext.z);
+            rig_cache[rb + RC_CTR_KEY]  = ok ? item.dst_vert_base + 1u : 0u;
+        }
     }
 }

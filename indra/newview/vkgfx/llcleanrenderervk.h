@@ -290,8 +290,14 @@ struct VKCullPush
     uint32_t cluster_owned_lo = 0;
     uint32_t cluster_owned_hi = 0;
     uint32_t cluster_owned_words = 0;
+    // Slim VsInst device address (mVsInstSSBO; 0 when Highlight Transparent is active) so clean_cull.comp
+    // drops guaranteed-invisible alpha-blend rows before preskin, prepass, shadows, and RT BLAS refits.
+    uint32_t vs_inst_lo = 0;
+    uint32_t vs_inst_hi = 0;
+    uint32_t vs_inst_count = 0;
+    uint32_t vs_inst_pad = 0;
 };
-static_assert(sizeof(VKCullPush) == 224, "VKCullPush must match clean_cull.comp CullParams (std430 stride 224)");
+static_assert(sizeof(VKCullPush) == 240, "VKCullPush must match clean_cull.comp CullParams (std430 stride 240)");
 
 // The cull push constant (#238): ring slot + compaction phase.
 struct VKCullSlotPush
@@ -341,6 +347,7 @@ public:
     // u_flags bit 23 (clean_cull.comp SMALL_ATTACH_CULL): screen-pixel cull for tiny non-self
     // worn rigid attachments and distant sub-pixel static clutter.
     static constexpr uint32_t kCullSmallAttach = 8388608u;
+    static constexpr uint32_t kCullVisBufDemand = 16777216u;
     // The live orthographic view (LLVKWorldFrame::ortho_view; ported from GunMetal-DX, squeedledorf,
     // LGPL 2.1, v0.3.0 cf5f1f4): the orthographic cull / LOD (clean_cull.comp CULL_ORTHO =
     // kCullOrtho: px per metre at every depth, every LOD at its finest) in the main view; the
@@ -808,16 +815,10 @@ private:
     // already holds depth in DEPTH_READ_ONLY (the lighting compute reads it alongside) and
     // returns it to the attachment layout itself -- no depth transition here.
     void recordAO(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool depthHeld = false);
-    // Occlusion culling (#167, RenderVKOcclusionCull): Hi-Z from the pre-pass depth, then
-    // drop the main view's static opaque/mask draws that are hidden behind it (pass 1
-    // only; the pre-pass already drew them). Ends/does not own the rendering scope.
-    void recordOcclusion(VkCommandBuffer cmd, const float* view_proj);
-    bool ensureOcclusion();
-    // hiz = false: only the single-phase scratch (the Hi-Z stays for the two-phase path).
+    // Hi-Z pyramid (clean_hiz.comp) shared by two-phase occlusion culling and cluster LOD.
     // midFrame: called while a frame is being recorded -- the Hi-Z image / views are retired
     // (freed with this frame's slot), as ensureHiz does, not destroyed.
     void destroyOcclusionResources(bool hiz = true, bool midFrame = false);
-    // The Hi-Z image + its per-level sets (shared by both occlusion paths).
     bool ensureHiz();
     // #697: Hi-Z / occlusion scratch allocate SOFT; a refusal disables occlusion culling
     // (the plain cull runs) until this LLFrameTimer time -- no device wait per frame.
@@ -3325,32 +3326,20 @@ private:
     VkImageView      mAoViewZBound = VK_NULL_HANDLE;   // what AO set binding 4 points at
     bool             mAoMipsNow = false;   // latched by recordAoDepthMips for this frame's stages
 
-    // Occlusion culling (#167). Hi-Z = R32F max-depth pyramid (level 0 = half the depth
-    // buffer). Scratch buffers mirror the cull's stable compaction for the 4 static
-    // buckets (0, 1, 6, 7). Everything but the pipelines is created on first use and
-    // freed when the setting goes off.
+    // Hi-Z pyramid (R32F min-depth pyramid, level 0 = half the depth buffer) for two-phase occlusion
+    // and cluster LOD occlusion. Created on first use and freed when two-phase occlusion goes off.
     GpuImage         mHiz{};
     uint32_t         mHizW = 0, mHizH = 0, mHizMips = 0;
     static constexpr uint32_t kHizMaxMips = 16;
     VkImageView      mHizMipView[kHizMaxMips] = {};
     bool             mHizFresh = true;        // next use transitions from UNDEFINED
-    VkDescriptorSetLayout mDslHiz = VK_NULL_HANDLE, mDslOccl = VK_NULL_HANDLE;
-    VkPipelineLayout mHizLayout = VK_NULL_HANDLE, mOcclLayout = VK_NULL_HANDLE;
-    VkPipeline       mHizPipe = VK_NULL_HANDLE, mOcclPipe = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mDslHiz = VK_NULL_HANDLE;
+    VkPipelineLayout mHizLayout = VK_NULL_HANDLE;
+    VkPipeline       mHizPipe = VK_NULL_HANDLE;
     VkDescPool       mOcclPool;
     VkDescriptorSet  mDsetHiz[kHizMaxMips] = {};
-    VkDescriptorSet  mDsetOccl = VK_NULL_HANDLE;
-    GpuBuffer        mOcclCand{}, mOcclMeta{}, mOcclWg{}, mOcclStats{};
-    uint32_t         mOcclCap = 0;            // bucket capacity the scratch is sized for
-    uint32_t         mOcclFrame = 0;
-    bool             mOcclStatsValid[3] = {};
-    // Handles the descriptor sets were written with (rewritten when any changes).
-    VkBuffer         mOcclBound[8] = {};
-    uint64_t         mOcclBoundSerial[8] = {};   // GpuBuffer::serial: handles get reused
-    VkImageView      mOcclDepthView = VK_NULL_HANDLE;
     VkImageView      mHizDepthView = VK_NULL_HANDLE;   // the Hi-Z level-0 sets' depth view
     uint64_t         mHizGen = 0;
-    VkImageView      mOcclHizView = VK_NULL_HANDLE;    // mDsetOccl's Hi-Z view
 
     // Two-phase occlusion (RenderVKOcclusion2Phase). P list: 4 rows (buckets 0 1 6 7) x
     // mBucketCap draws, holding P1 (visible last frame) and then P2 (revealed) -- P2 is
@@ -3365,8 +3354,8 @@ private:
     GpuBuffer        mOccl2Cand{}, mOccl2Meta{}, mOccl2Wg{}, mOccl2List{}, mOccl2Count{}, mOccl2Vis{}, mOccl2Stats{};
     uint32_t         mOccl2Cap = 0;           // bucket capacity the per-row scratch is sized for
     uint32_t         mOccl2InstCap = 0;       // instance capacity of cand / vis
-    VkBuffer         mOccl2Bound[14] = {};
-    uint64_t         mOccl2BoundSerial[14] = {};
+    VkBuffer         mOccl2Bound[22] = {};
+    uint64_t         mOccl2BoundSerial[22] = {};
     VkImageView      mOccl2HizView = VK_NULL_HANDLE;
     uint32_t         mOccl2Stamp = 2;         // this frame's stamp (vis == stamp - 1: visible last frame)
     bool             mOccl2Valid = false;     // last frame ran the test (or a cut-frame seed) with this camera
@@ -3929,6 +3918,7 @@ private:
     GpuBuffer mTexNoOpaqueSSBO{};
     uint32_t  mVsInstCap = 0;                                    // rows of mVsInstSSBO
     uint32_t  mVsInstPrevCap = 0;                                // rows of mVsInstPrevSSBO
+    uint32_t  mVsInstLastCount = 0;                              // valid rows derived this frame by recordVsInst
     uint32_t  mTexNoOpaqueCap = 0;                               // uint32 words in mTexNoOpaqueSSBO
     uint32_t  mTexNoOpaqueGen = ~0u;                             // last mTexAlphaGen uploaded
     uint32_t  mTexNoOpaqueWords = 0;                             // active word count in mTexNoOpaqueCpu
@@ -3940,7 +3930,7 @@ private:
     void ensureVsInst();                          // (re)size to the instance capacity (device wait on change)
     void writeVsInstDescriptor();                 // draw set 0 bindings 54 / 55
     void recordVsInst(VkCommandBuffer cmd);       // after the stream + previous-row copies
-    void recordAlphaPrune(VkCommandBuffer cmd, bool pruneOpaqueAlways, bool pruneAvStochastic, bool pruneWornFromStatic);
+    void recordAlphaPrune(VkCommandBuffer cmd, bool pruneOpaqueAlways, bool pruneAvStochastic, bool pruneWornFromStatic, bool rigAlphaOccl = false);
     std::vector<std::pair<uint32_t, uint32_t>> mPrevInstRuns;   // last frame's upload runs
     std::vector<std::pair<uint32_t, uint32_t>> mInstCopyRuns;   // scratch (merged runs)
     std::vector<uint8_t> mInstLive;       // per id: live in the mirror at the last upload
@@ -4011,10 +4001,13 @@ private:
     VkDescriptorPool      mVisShadePool   = VK_NULL_HANDLE;
     VkDescriptorSet       mDsetVisShade[kVisShadeSlots] = {};
     VkImageView           mVisShadeImgViews[kVisShadeSlots][9] = {};
-    VkBuffer              mVisShadeBufs[kVisShadeSlots][15]    = {};
-    uint32_t              mVisShadeBufSerials[kVisShadeSlots][15] = {};
+    VkBuffer              mVisShadeBufs[kVisShadeSlots][16]    = {};
+    uint32_t              mVisShadeBufSerials[kVisShadeSlots][16] = {};
     uint64_t              mVisShadeGen[kVisShadeSlots]    = {};
     uint32_t              mVisShadeSlot   = 0;
+    bool                  mVisBufLastFrame = false;
+    uint32_t              mLastTexDemandWord = 0;
+    float                 mLastTexDemandDispScale = 1.f;
     bool                  ensureVisBuf(uint32_t rw, uint32_t rh);
     void                  destroyVisBuf();
     bool                  updateVisShadeSet();
@@ -5159,6 +5152,9 @@ private:
         uint32_t src = 0;       // mShadowCache[c].frame it was overlaid on
         bool     had_dyn = false;       // sampled depth layer currently contains dynamic casters
         bool     had_dyn_trans = false; // sampled translucency layers currently contain dynamic casters
+        uint64_t av_sig = 0;            // hash of intersecting shadow-casting avatar slots at last overlay
+        uint32_t prev_x0 = 0, prev_y0 = 0, prev_x1 = 0, prev_y1 = 0; // last bounded dynamic footprint in cascade px
+        bool     prev_full = true;      // true if last overlay dirtied the full cascade (forces full static restore)
     };
     ShadowOvlState mShadowOvl[NUM_CASCADES];
     bool        mShadowOvlRefresh[NUM_CASCADES] = {};   // this frame (setShadows): overlay cascade c
@@ -5168,7 +5164,11 @@ private:
     void        invalidateShadowCache()
     {
         for (ShadowCache& c : mShadowCache) c.valid = false;
-        for (ShadowOvlState& o : mShadowOvl) { o.valid = false; o.had_dyn = false; o.had_dyn_trans = false; }
+        for (ShadowOvlState& o : mShadowOvl)
+        {
+            o.valid = false; o.had_dyn = false; o.had_dyn_trans = false; o.av_sig = 0;
+            o.prev_x0 = o.prev_y0 = o.prev_x1 = o.prev_y1 = 0; o.prev_full = true;
+        }
     }
     // PER-CASCADE CASTER COUNTS (the hitch / section log: shadowDynC* rigid dynamic draws,
     // shadowRigC* rigged draws per overlaid cascade): the overlay's per-cascade counters
@@ -7315,7 +7315,7 @@ private:
     std::vector<std::array<float, 6>> mAvBoxes;
     std::vector<uint8_t>              mAvBoxRigid;   // parallel to mAvBoxes: 1 if wearer may have rigid attachments
     // All live shadow-casting avatar padded boxes (self + animesh included), for per-cascade overlay culling.
-    struct SunAvBox { float b[6]; bool has_rigid; };
+    struct SunAvBox { float b[6]; uint32_t slot; bool has_rigid; bool dirty; };
     std::vector<SunAvBox>             mSunAvBoxes;
     bool                              mSunAvUnknownBox = false;
     // ---- Planar MIRROR (LL hero reflection probe) ----
@@ -7663,26 +7663,6 @@ private:
     bool      mShadowLodAllocWanted = false, mShadowLodAllocTried = false;
     bool      mShadowLodTableInit = false;  // the GPU table holds valid keys (first full upload done)
     void      uploadShadowLod(VkCommandBuffer cmd);
-    // #1581 CENTRE-OF-ROTATION SKINNING (RenderVKSkinningCoR, LLCleanRigCoR): the centre table and
-    // arena (pre-skin bindings 12 / 13), allocated before the recording while the option is on and
-    // freed kCorFreeFrames after it goes off (rigCorPrestep); the CoR pre-skin variant; this frame's
-    // state. None of it exists, and the default pre-skin pipeline runs, while the option is off.
-    GpuBuffer mCorTable{}, mCorData{};
-    uint32_t  mCorDataWords = 0;
-    std::vector<uint32_t> mCorDirty;
-    bool      mCorTableInit = false;   // the GPU table holds valid keys (first full upload recorded)
-    bool      mCorWanted = false;      // the option is on and in force (not suppressed by the cluster path)
-    bool      mCorNow = false;         // this frame's pre-skin runs the CoR variant
-    bool      mCorWas = false;         // last frame's mCorNow (a flip re-skins the held skin caches)
-    uint32_t  mCorOffFrame = 0;        // first frame the option was off with the buffers held (0 = none)
-    uint32_t  mCorRetryFrame = 0;      // a refused allocation: the next attempt
-    uint32_t  mCorAllocFails = 0;
-    uint32_t  mCorForceUntil = 0;      // skin-cache items re-skin through this frame (0 = none)
-    static constexpr uint32_t kCorFreeFrames = 600;   // option off this long (~10 s): buffers freed
-    VkPipeline mPreskinCorPipe = VK_NULL_HANDLE;
-    void      rigCorPrestep();            // rigPrestep: the option, the buffers, the set rewrite
-    void      rigCorFrame();              // buildRiggedFrame: LLCleanRigCoR pump, mCorNow
-    void      uploadRigCoR(VkCommandBuffer cmd);   // recordWorld: centres, then table entries
     VkDescriptorSetLayout mDslShadowRig = VK_NULL_HANDLE;
     VkDescriptorSet       mDsetShadowRig = VK_NULL_HANDLE;
     VkPipelineLayout      mShadowRigLayout = VK_NULL_HANDLE;
@@ -8573,6 +8553,10 @@ private:
     VkDescriptorSet       mDsetPreskin = VK_NULL_HANDLE;
     VkPipelineLayout      mPreskinLayout = VK_NULL_HANDLE;
     VkPipeline            mPreskinPipe = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mDslPreskinExpand = VK_NULL_HANDLE;
+    VkDescriptorSet       mDsetPreskinExpand = VK_NULL_HANDLE;
+    VkPipelineLayout      mPreskinExpandLayout = VK_NULL_HANDLE;
+    VkPipeline            mPreskinExpandPipe = VK_NULL_HANDLE;
     // GPU skin palettes (clean_skin_palette.comp): avatar joints (b0) + static skin
     // meta (b1) -> palette SSBO (b2). One workgroup per skin, before the pre-skin.
     VkDescriptorSetLayout mDslSkinPal = VK_NULL_HANDLE;
@@ -8637,6 +8621,8 @@ private:
     // Bone palettes (device-local, written ONLY by the palette compute) + pre-skin work
     // list (written by the cull).
     GpuBuffer mSkinPaletteSSBO{}, mWorkSSBO{};
+    GpuBuffer mPreskinChunkList{}, mPreskinChunkState{};
+    uint32_t  mPreskinChunkCap = 0;
     // Static per-skin meta (LLCleanSkinStore::SkinMeta[]) the palette compute reads,
     // streamed only for entries the store dirtied (mSkinMetaRuns) or in full after a grow.
     GpuBuffer mSkinMetaSSBO{}, mSkinMetaStg[2]{};
@@ -8739,6 +8725,11 @@ private:
     uint32_t  mRigCacheResetFrame = 0;
     uint32_t  mAnimBuiltFrame = 0xFFFFFFFFu;   // gFrameCount of the last LLCleanAnimStore::buildFrame
     uint8_t   mRigCacheSlotDirty[kAvatarSlotCap] = {};    // skin meta changed this frame (per joint-table slot)
+    std::vector<uint8_t> mCpuPrevAvatarJoints;
+    uint32_t  mCpuPrevAvatarJointCount = 0;
+    uint8_t   mCpuJointPoseClean[kAvatarSlotCap] = {};    // CPU/replay joint row bit-identical to previous frame
+    uint8_t   mAvHeldCooldown[kAvatarSlotCap] = {};       // hysteresis frames keeping held-pose avatars in rig_cache
+    bool      cpuAvatarPoseClean(uint32_t slot) const { return slot < kAvatarSlotCap && mCpuJointPoseClean[slot] != 0u; }
     void      resetRigCache(bool clear);
     uint32_t  avatarPoseDirtyBit(uint32_t slot, uint32_t tier) const;
     uint32_t  mSkinPaletteCap = 0;   // # SkinBlocks the palette buffer holds

@@ -1,6 +1,9 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 // vkclean - 64-bit Visibility Buffer compute material shading + motion + Hanika terminator pass.
 //
 // Reads mVisBuf (R32G32_UINT) and mDepth (D32_SFLOAT) after pass 1a + g_gbuf_terrain, evaluates
@@ -25,6 +28,7 @@
 //     b9  VisIbo       (uint16 index buffer as uint[])
 //     b10 VisSkinVbo   (packed skinned vertices as uint[])
 //     b11 VisCmds[13]  (stream 0 = mOccl2Cand, 1..6 = static buckets, 7..12 = rigged buckets)
+//     b12 VisTexDemand (uint tex_demand[], PARTIALLY_BOUND: exact visible-pixel mip demand)
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -36,7 +40,11 @@ layout(push_constant) uniform VisShadePush {
     uint height;
     uint flags;       // bit 0: kNeedPrevNormal, bit 1: writeTermTri, bit 2: headlessSelf
     mat4 inv_vp_rel;  // inverse(jittered view_proj_rel) for terrain camera-only motion
-} g_draw_push;        // 80 B
+    uint dem_cap;     // mTexDemandCap (0 disables visible-pixel feedback writes)
+    uint dem_params;  // packed half2x16: x = demand bias, y = sampler anisotropy
+    float dem_disp_scale; // display_height / render_height (DLSS/FSR upscale factor)
+    uint dem_pad;
+} g_draw_push;        // 96 B
 
 struct Instance {
     mat4 model_matrix;
@@ -111,6 +119,15 @@ layout(set = 2, binding = 8, rg32ui)         writeonly uniform uimage2D      uTe
 layout(std430, set = 2, binding = 9)         readonly  buffer VisIbo         { uint ibo_words[]; };
 layout(std430, set = 2, binding = 10)        readonly  buffer VisSkinVbo     { uint skin_words[]; };
 layout(std430, set = 2, binding = 11)        readonly  buffer VisCmds        { DrawCmd cmds[]; } vis_cmds[13];
+layout(std430, set = 2, binding = 12)                  buffer VisTexDemand   { uint vis_tex_demand[]; };
+
+float visTexelReq(vec2 gx, vec2 gy, float aniso)
+{
+    const float lx = length(gx);
+    const float ly = length(gy);
+    const float rate = max(min(lx, ly), max(lx, ly) / aniso);
+    return rate > 1e-6 ? (1.0 / rate) : 0.0;
+}
 
 #include "clean_qvertex.glsl"
 #include "clean_skinvert.glsl"
@@ -337,7 +354,6 @@ void main()
             frontFacing = (vis.x & 0x08000000u) != 0u;
             const uint visIdx = vis.x & 0x07FFFFFFu;
             const uint primId = vis.y;
-            const bool isRigged = stream >= 7u;
 
             if (stream < 13u && visIdx < uint(vis_cmds[nonuniformEXT(stream)].cmds.length()))
             {
@@ -349,11 +365,16 @@ void main()
                 const uint v2 = uint(int(QV_INDEX16(ibo_words, ib0 + 2u)) + dc.vertexOffset);
 
                 const VsInst vi = vs_inst[instId];
+                const bool isRigged = (stream >= 7u) || (stream == 0u && (vi.flags & 1u) != 0u);
                 flags = vi.flags & ~16384u;
                 matId = vi.material_id;
                 m = materials[matId];
                 const bool needTan = (flags & 4096u) == 0u && ((m.flags & 2u) != 0u || legacyBumpCode(m.flags) != 0u);
+#ifdef MOTION_RG16F
+                const bool needPrevNrm = false;
+#else
                 const bool needPrevNrm = (g_draw_push.flags & 1u) != 0u;
+#endif
                 const mat4 inst_uv = mat4(vec4(vi.uvlin.xy, 0.0, 0.0), vec4(vi.uvlin.zw, 0.0, 0.0),
                                           vec4(0.0, 0.0, 1.0, 0.0), vec4(vi.uvoff, 0.0, 1.0));
                 const mat4 full_uv = (flags & 1024u) != 0u ? instances[instId].uv_matrix : inst_uv;
@@ -806,7 +827,7 @@ void main()
                 const vec4 prevClip = ssr.views[0].taa_prev_vp * vec4(prevWP - ssr.cam_origin.xyz, 1.0);
                 vec4 motionOut = receiverMotionPayload(curClip, prevClip, receiverClass);
                 const bool noTmp = noTemporalFace(flags);
-                if ((g_draw_push.flags & 1u) != 0u && receiverClass == 2u && !noTmp && prevClip.w > 1e-6)
+                if (needPrevNrm && receiverClass == 2u && !noTmp && prevClip.w > 1e-6)
                 {
                     const vec3 pwnRaw = prevWNrm[0] * b.x + prevWNrm[1] * b.y + prevWNrm[2] * b.z;
                     if (dot(pwnRaw, pwnRaw) > 1e-12)
@@ -928,6 +949,57 @@ void main()
     }
     if (glow > 0.0 && (m.flags & 64u) == 0u)
         glow *= sqrt(clamp(max(max(s.albedo.r, s.albedo.g), s.albedo.b), 0.0, 1.0));
+
+    // Visible-pixel subgroup-coalesced software sampler feedback into mTexDemand.
+    if (g_draw_push.dem_cap > 0u && matId < g_draw_push.dem_cap)
+    {
+        const vec2 dp = unpackHalf2x16(g_draw_push.dem_params);
+        const float demBias = dp.x > 0.0 ? dp.x : 1.0;
+        const float aniso = max(dp.y, 1.0);
+        const float dataScale = exp2(dataLodBias(flags));
+        const float taaScale  = exp2(taaLodBias(flags));
+        float reqF = visTexelReq(baseDX * baseLodScale, baseDY * baseLodScale, aniso);
+        if ((flags & 1024u) == 0u && matId < uint(mat_uv.length()))
+        {
+            if ((m.flags & 2u) != 0u && mat_uv[matId].rows[MAP_NORMAL * 2].w > 0.5)
+            {
+                vec2 nuv, ndx, ndy;
+                visMapUV(flags, matId, MAP_NORMAL, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, nuv, ndx, ndy);
+                reqF = max(reqF, visTexelReq(ndx * dataScale, ndy * dataScale, aniso));
+            }
+            if ((m.flags & 4u) != 0u && mat_uv[matId].rows[MAP_MR * 2].w > 0.5)
+            {
+                vec2 muv, mdx, mdy;
+                visMapUV(flags, matId, MAP_MR, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, muv, mdx, mdy);
+                reqF = max(reqF, visTexelReq(mdx * dataScale, mdy * dataScale, aniso));
+            }
+            if ((m.flags & 8u) != 0u && mat_uv[matId].rows[MAP_EMISSIVE * 2].w > 0.5)
+            {
+                vec2 euv, edx, edy;
+                visMapUV(flags, matId, MAP_EMISSIVE, rawUV, rawDX, rawDY, baseUV, baseDX, baseDY, euv, edx, edy);
+                reqF = max(reqF, visTexelReq(edx * taaScale, edy * taaScale, aniso));
+            }
+        }
+        const uint req = uint(clamp(reqF * g_draw_push.dem_disp_scale * demBias, 0.0, 2048.0));
+        if (subgroupAllEqual(matId))
+        {
+            const uint maxReq = subgroupMax(req);
+            if (subgroupElect())
+            {
+                if (maxReq > vis_tex_demand[matId]) atomicMax(vis_tex_demand[matId], maxReq);
+                const uint w = g_draw_push.dem_cap + (matId >> 5u);
+                const uint bit = 1u << (matId & 31u);
+                if ((vis_tex_demand[w] & bit) == 0u) atomicOr(vis_tex_demand[w], bit);
+            }
+        }
+        else
+        {
+            if (req > vis_tex_demand[matId]) atomicMax(vis_tex_demand[matId], req);
+            const uint w = g_draw_push.dem_cap + (matId >> 5u);
+            const uint bit = 1u << (matId & 31u);
+            if ((vis_tex_demand[w] & bit) == 0u) atomicOr(vis_tex_demand[w], bit);
+        }
+    }
 
     vec4 g0, g1, g2, g3;
     gbufferPack(s, glow, noFade, GB_OV_NONE, vec3(0.0), g0, g1, g2, g3);

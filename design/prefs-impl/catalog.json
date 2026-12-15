@@ -5591,45 +5591,6 @@
     },
     {
       "file": "floater_preferences_graphics_advanced.xml",
-      "name": "SkinningCoR",
-      "kind": "check_box",
-      "label": "Centre-of-rotation skinning (experimental)",
-      "label_source": "label",
-      "path": "Advanced Graphics / adv_tab_container / Avatars / adv_tab_avatars_scroll_panel",
-      "binding": "RenderVKSkinningCoR",
-      "scope": "global",
-      "restart_hint": false,
-      "options": [],
-      "area": "Graphics",
-      "group": "Avatars",
-      "ancestors": [
-        "adv_tab_container",
-        "adv_tab_avatars",
-        "adv_tab_avatars_scroll",
-        "adv_tab_avatars_scroll_panel"
-      ],
-      "instance_name": "SkinningCoR",
-      "occurrence": 0,
-      "tooltip": "Experimental: wrists, elbows, knees and other joints keep their volume when they bend or twist, instead of pinching. Only you see it.",
-      "restart": "",
-      "minimum": "",
-      "maximum": "",
-      "increment": "",
-      "password": false,
-      "xui_hidden": false,
-      "choices": [],
-      "owner": "prefs_graphics_advanced",
-      "feature": "",
-      "action_owner": "",
-      "numeric": false,
-      "tab": "Avatars",
-      "tip_low": "",
-      "tip_high": "",
-      "tip_cost": "Uses about 65 MB of video memory.",
-      "tip_own": true
-    },
-    {
-      "file": "floater_preferences_graphics_advanced.xml",
       "name": "AttachedLights",
       "kind": "check_box",
       "label": "Render lights attached to avatars",
@@ -57854,8 +57815,8 @@
     }
   ],
   "meta_placements": 340,
-  "source_placements": 977,
+  "source_placements": 976,
   "supplemental_placements": 4,
-  "baseline_placements": 955,
-  "baseline_keys": 653
+  "baseline_placements": 954,
+  "baseline_keys": 652
 }

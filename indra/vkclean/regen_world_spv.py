@@ -23,10 +23,8 @@ SHADERS = [
     ("clean_rmlui_post.vert", "vert", "kWorldRmlUiPostVertSpv"),
     ("clean_rmlui_post.frag", "frag", "kWorldRmlUiPostFragSpv"),
     ("clean_cull.comp",        "comp", "kWorldCullSpv"),
-    # Occlusion culling (#167): Hi-Z pyramid + in-place compaction of the static buckets.
+    # Hi-Z pyramid + two-phase occlusion (RenderVKOcclusion2Phase): split (P1 list) + Hi-Z test / compaction.
     ("clean_hiz.comp",         "comp", "kWorldHizSpv"),
-    ("clean_occl.comp",        "comp", "kWorldOcclSpv"),
-    # Two-phase occlusion (RenderVKOcclusion2Phase): split (P1 list) + Hi-Z test / compaction.
     ("clean_occl2.comp",       "comp", "kWorldOccl2Spv"),
     ("clean_draw.vert",        "vert", "kWorldVertSpv"),
     ("clean_water.frag",       "frag", "kWorldWaterFragSpv"),
@@ -47,9 +45,6 @@ SHADERS = [
     # medium's sky prefix as raw * A + B by direction, read by physkySky in every module below.
     ("clean_sky_prefix_lut.comp", "comp", "kWorldSkyPrefixLutSpv"),
     ("clean_preskin.comp",     "comp", "kWorldPreskinSpv"),
-    # #1581 centre-of-rotation skinning (RenderVKSkinningCoR): the same kernel + the CoR blend;
-    # bound only while the option is on (the default variant above has none of it).
-    ("clean_preskin.comp",     "comp", "kWorldPreskinCorSpv", ["-DPRESKIN_COR"]),
     # Rigged vertex welding (#574, RenderVKRigWeld): insert / weld / apply after the pre-skin.
     ("clean_rig_weld.comp",    "comp", "kWorldRigWeldSpv"),
     ("clean_skin_palette.comp","comp", "kWorldSkinPaletteSpv"),
@@ -364,6 +359,7 @@ SHADERS = [
     ("clean_pfog_splat.comp",         "comp", "kWorldPFogSplatSpv"),
     ("clean_pfog_resolve.comp",       "comp", "kWorldPFogResolveSpv"),
     ("clean_pfog_light.comp",         "comp", "kWorldPFogLightSpv"),
+    ("clean_pfog_light.comp",         "comp", "kWorldPFogLightRtSpv", ["-DPFOG_RT", "-DRT_SET=3"]),
     ("clean_pfog_noise.comp",         "comp", "kWorldPFogNoiseSpv"),
     ("clean_pfog_march.comp",         "comp", "kWorldPFogMarchSpv"),
     ("clean_pfog_temporal.comp",      "comp", "kWorldPFogTemporalSpv"),
@@ -914,6 +910,7 @@ SHADERS += [
     ("clean_bs_av_occ.frag",      "frag", "kWorldBsAvOccSpv"),
     ("clean_draw.frag",           "frag", "kWorldFragAvboitMomentsSpv",   ["-DCLEAN_BLEND_TOL", "-DCLEAN_MB_MOMENTS", "-DCLEAN_MB_AVBOIT", "-DMB_SET=2"]),
     ("clean_alpha_prune.comp",    "comp", "kWorldAlphaPruneSpv"),
+    ("clean_preskin_expand.comp", "comp", "kWorldPreskinExpandSpv"),
 ]
 
 # AMD FidelityFX Super Resolution 3.1 upscaler (RenderVKUpscaler 1-6): the SDK's

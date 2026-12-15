@@ -1256,6 +1256,25 @@ bool projAmbBackSelf() { return false; }
 #else
 bool projAmbBackSelf() { return (uint(ssr.foliage_rt.x + 0.5) & 16u) != 0u; }
 #endif
+// BUMP SHADOW TERMINATOR (Chiang, Li & Burley 2019, "Taming the Shadow Terminator";
+// RenderVKSunTerminatorSoften, frame info lit_dbg.w bit 4, default on). Shared across sun
+// shadows and local lights (g_local_Ng set by deferred/forward surface callers; zero vector
+// for particles/probes where Ng == N so localTerminatorG returns 1.0).
+float sunTerminatorG(vec3 N, vec3 Ng, vec3 L)
+{
+    if ((uint(ssr.lit_dbg.w + 0.5) & 16u) == 0u) return 1.0;
+    const float nl  = dot(N, L);
+    const float ngn = dot(Ng, N);
+    if (nl <= 1e-4 || ngn <= 1e-4) return 1.0;
+    const float g = clamp(dot(Ng, L) / (nl * ngn), 0.0, 1.0);
+    return ((-g + 1.0) * g + 1.0) * g;           // -g^3 + g^2 + g
+}
+vec3 g_local_Ng = vec3(0.0);
+float localTerminatorG(vec3 N, vec3 L)
+{
+    return dot(g_local_Ng, g_local_Ng) > 0.5 ? sunTerminatorG(N, g_local_Ng, L) : 1.0;
+}
+
 vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffuseColor, vec3 specularColor,
                 float rough, LegacySpec ls, inout float glare, bool st)
 {
@@ -1302,6 +1321,8 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
         // (#439, LVC stage 3b) a cube shadow-mapped point light (the non-RT tier): its shadow map's visibility, diffuse and
         // specular alike (never beside pass 15's ratio: the host maps point lights only where ReSTIR does not shadow them)
         if (!pst && pointCubeMapped(li)) { const vec3 cv = pointCubeVisibility(li, P, N); pvd *= cv; pvs *= cv; }
+        const float ptTermG = localTerminatorG(N, l);
+        pvd *= ptTermG; pvs *= ptTermG;
 #ifdef CLEAN_LOCAL_SSCS
         if (!pst)
         {
@@ -1456,6 +1477,9 @@ vec3 localLight(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 diffu
     }
 #endif
     CLK_MARK(PROJ);
+    const float projTermG = localTerminatorG(N, l);
+    vis *= projTermG;
+    visS *= projTermG;
     const vec3 dlit0 = dlit;   // (unshadowed: the stochastic path's specular share)
     dlit *= vis;
     const vec3 ambVis = ambSh ? vis : vec3(1.0);   // (stochastic: the diffuse ratio)
@@ -1573,23 +1597,24 @@ bool projDirectTerms(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 
         const float nl_raw = dot(N, l);
         if (nl_raw <= 0.0) return false;
         pdist = dist;
+        const float ptTermG = localTerminatorG(N, l);
         if (pbr)
         {
             float nl; vec3 df, sp;
             llPunctual(diffuseColor, specularColor, rough, N, V, l, nl, df, sp);
             const vec3 d = nl * df, sv = nl * sp, t = d + sv;
             const vec3 k = clamp(t, vec3(0.0), vec3(10.0)) / max(t, vec3(1e-12));
-            dterm = atten * cf.rgb * 3.25 * d * k;
-            sterm = atten * cf.rgb * 3.25 * sv * k;
+            dterm = atten * ptTermG * cf.rgb * 3.25 * d * k;
+            sterm = atten * ptTermG * cf.rgb * 3.25 * sv * k;
         }
         else
         {
-            dterm = cf.rgb * (nl_raw * atten) * base;
+            dterm = cf.rgb * (nl_raw * atten * ptTermG) * base;
             if (ls.gloss > 0.0)
             {
                 float slit;
                 const float scol = legacySpecular(N, V, l, ls.gloss, slit);
-                sterm = (slit * atten * scol) * cf.rgb * ls.spec;
+                sterm = (slit * atten * ptTermG * scol) * cf.rgb * ls.spec;
             }
         }
         return true;
@@ -1619,6 +1644,7 @@ bool projDirectTerms(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 
     }
     else
         dlit = projDiffuseT(L, l_dist, ptc.xy, gtex, glod);
+    const float projTermG = localTerminatorG(N, l);
     if (pbr)
     {
         float nlp; vec3 df, sp;
@@ -1626,7 +1652,7 @@ bool projDirectTerms(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 
         const vec3 d = nlp * df, sv = nlp * sp;
         const vec3 t = d + sv;
         const vec3 k = clamp(t, vec3(0.0), vec3(10.0)) / max(t, vec3(1e-12));   // localLight's clamp, shared
-        const vec3 c = atten * dlit * 3.25;
+        const vec3 c = atten * projTermG * dlit * 3.25;
         dterm = c * d * k;
         sterm = c * sv * k;
         // SHADOWED AMBIANCE (projAmbShadowed): localLight gives the ambiance this sampler's
@@ -1644,12 +1670,12 @@ bool projDirectTerms(uint li, vec3 P, vec3 N, vec3 V, bool pbr, vec3 base, vec3 
     else
     {
         const float nl = clamp(nl_raw, 0.000001, 1.0);
-        dterm = dlit * (nl * atten) * base;
+        dterm = dlit * (nl * atten * projTermG) * base;
         if (ls.gloss > 0.0)
         {
             float slit;
             const float scol = legacySpecular(N, V, l, ls.gloss, slit);
-            sterm = clamp(dlit * (slit * atten * scol) * ls.spec, vec3(0.0), vec3(1.0));
+            sterm = clamp(dlit * (slit * atten * projTermG * scol) * ls.spec, vec3(0.0), vec3(1.0));
         }
     }
     return true;

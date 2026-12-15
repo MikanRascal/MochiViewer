@@ -711,17 +711,6 @@ Now: [STATUS].
             width="250"
             left="334"
             top="198" />
-          <check_box
-            control_name="RenderVKSkinningCoR"
-            height="16"
-            initial_value="false"
-            label="Centre-of-rotation skinning (experimental)"
-            tool_tip="EXPERIMENTAL. Bends and twists rigged mesh around optimised centres of rotation instead of blending the bones linearly: wrists, forearms, shoulders, hips, elbows, knees, necks and tails keep their volume instead of pinching. Shape sliders and fitted mesh behave as before. Applies to every avatar, only in your viewer. A mesh keeps the old skinning until its centres are computed (a moment after it loads). Not used while Cluster LOD draws the avatars. Uses about 65 MB of video memory while on. Takes effect immediately."
-            layout="topleft"
-            name="SkinningCoR"
-            width="300"
-            left="30"
-            top="220" />
           <text
             type="string"
             length="1"
@@ -732,7 +721,7 @@ Now: [STATUS].
             name="AvatarAttachmentsText"
             width="300"
             left="10"
-            top="252">
+            top="230">
             Attachments
           </text>
           <check_box
@@ -744,7 +733,7 @@ Now: [STATUS].
             tool_tip="Draw lighted prims that are attached to avatars. Same as Develop &gt; Rendering &gt; Attached Lights."
             width="300"
             left="30"
-            top="274" />
+            top="252" />
           <check_box
             control_name="RenderAttachedParticles"
             height="16"
@@ -754,7 +743,7 @@ Now: [STATUS].
             tool_tip="Draw particle systems that are attached to avatars. Same as Develop &gt; Rendering &gt; Attached Particles."
             width="300"
             left="30"
-            top="296" />
+            top="274" />
         </panel>
       </scroll_container>
     </panel>

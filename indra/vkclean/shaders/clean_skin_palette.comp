@@ -48,6 +48,8 @@ layout(push_constant) uniform Push {
     uint pad1;
 } pc;
 
+shared vec4 s_tail[3];
+
 void main()
 {
     const uint s = gl_WorkGroupID.x;
@@ -55,19 +57,33 @@ void main()
     const uint j = gl_LocalInvocationID.x;
 
     if (j == 0u) skins[s].bind_shape = metas[s].bind_shape;
-    if (j >= uint(MAX_JOINTS)) return;
 
+    // Only active joints (< max(jc, 1)) load jointWorld / inv_bind and run mat4*mat4.
+    // Tail lanes >= active reuse the last real joint from shared memory (bit-identical).
     const uint jc = metas[s].joint_count;
-    const uint src_j = (jc > 0u) ? min(j, jc - 1u) : 0u;
-    const int  jn = clamp(metas[s].joint_nums[src_j], 0, MAX_AVATAR_JOINTS - 1);
-    const uint av = metas[s].avatar_idx;
-
-    mat4 w = (av < pc.avatar_count) ? jointWorld(avatars[av].world[jn]) : mat4(1.0);
-    // Camera-relative BEFORE the multiply: the big translation cancels once per joint.
-    w[3].xyz -= pc.eye.xyz;
-    const mat4 m = w * metas[s].inv_bind[src_j];
-
-    skins[s].matrices[j] = mat3x4(vec4(m[0].xyz, m[3].x),
-                                  vec4(m[1].xyz, m[3].y),
-                                  vec4(m[2].xyz, m[3].z));
+    const uint active_n = clamp(jc, 1u, uint(MAX_JOINTS));
+    if (j < active_n)
+    {
+        const int  jn = clamp(metas[s].joint_nums[j], 0, MAX_AVATAR_JOINTS - 1);
+        const uint av = metas[s].avatar_idx;
+        mat4 w = (av < pc.avatar_count) ? jointWorld(avatars[av].world[jn]) : mat4(1.0);
+        // Camera-relative BEFORE the multiply: the big translation cancels once per joint.
+        w[3].xyz -= pc.eye.xyz;
+        const mat4 m = w * metas[s].inv_bind[j];
+        const vec4 c0 = vec4(m[0].xyz, m[3].x);
+        const vec4 c1 = vec4(m[1].xyz, m[3].y);
+        const vec4 c2 = vec4(m[2].xyz, m[3].z);
+        skins[s].matrices[j] = mat3x4(c0, c1, c2);
+        if (j == active_n - 1u)
+        {
+            s_tail[0] = c0;
+            s_tail[1] = c1;
+            s_tail[2] = c2;
+        }
+    }
+    barrier();
+    if (j >= active_n && j < uint(MAX_JOINTS))
+    {
+        skins[s].matrices[j] = mat3x4(s_tail[0], s_tail[1], s_tail[2]);
+    }
 }

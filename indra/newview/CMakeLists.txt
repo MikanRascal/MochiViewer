@@ -391,7 +391,6 @@ set(viewer_SOURCE_FILES
     llcleanclustercache.cpp           # cluster LOD disk cache (#744)
     llcleanclustercachestore.cpp      # its segment-store backend (#715)
     llcleanrigshadowlod.cpp
-    llcleanrigcor.cpp                 # centre-of-rotation skinning centres (#1581)
     llcleanpartpick.cpp
     llcleanmaterialstore.cpp
     llcleanmeshasset.cpp
@@ -1449,8 +1448,6 @@ set(viewer_HEADER_FILES
     llcleanclustercache.h
     llcleanclustercachestore.h
     llcleanrigshadowlod.h
-    llcleanrigcor.h
-    llcleancormath.h
     llcleanchangespheres.h
     llcleanpartpick.h
     llcleanassetlife.h
@@ -3719,13 +3716,6 @@ if (LL_TESTS)
 
   # #1426: the in-place geometry compaction planner (header only) over a simulated arena.
   LL_ADD_INTEGRATION_TEST(llgeomcompact
-    ""
-    "llcommon"
-    )
-
-  # #1581: centre-of-rotation skinning maths (header only): twisted cylinder, rigid / scale-only
-  # palettes = LBS, the polar split, the centre precompute fixture.
-  LL_ADD_INTEGRATION_TEST(llcleancormath
     ""
     "llcommon"
     )

@@ -83,8 +83,9 @@ alpha sorting, texture decoding, or VRAM pressure:
   (`particles.bin`), priority-ordered texture capture, a live in-world progress and cancel window,
   and an automatic texture-settle gate before timing or still captures. Includes a single-launch
   Z-stacked synthetic test suite (`scripts/bench/alpha_suite.py`) cycling `raster`, `high_rt`, and
-  `ultra` presets across 5 isolated edge-case, lighting/particle, hair-leak, crowd, and fill bays;
-  see [doc/bench.md](doc/bench.md).
+  `ultra` presets across 6 isolated edge-case, lighting/particle, hair-leak, crowd, fill, and
+  contact-shadow bays (plus a standalone 48-avatar animated rigged-crowd stress bay); see
+  [doc/bench.md](doc/bench.md).
 - **UI Refinements:** Classic Interface default with Mochi Dark (default) and Mochi Light skins
   across both Classic and Modern UI, fixed Classic camera orbit bounds, online/offline People
   sorting, zoomable full-resolution profile images, compact Nearby Chat, and nametag/minimap fixes.
@@ -156,9 +157,9 @@ make windows    # cross-build Windows x64 on Linux with clang-cl and xwin (see s
 ## Credits and License
 
 Mochi Viewer is an independent LGPL 2.1 derivative built on
-[Linden Lab's Second Life viewer](https://github.com/secondlife/viewer),
-[Alchemy Viewer](https://github.com/AlchemyViewer/Alchemy), and upstream Vulkan viewer work
-(Copyright (C) 2026 Bluefast Studios, derived under LGPL 2.1), and includes RLVa plus features
+[Slipstream Viewer](https://slipstreamviewer.com/) (Copyright (C) 2026 Bluefast Studios, derived
+under LGPL 2.1), [Linden Lab's Second Life viewer](https://github.com/secondlife/viewer), and
+[Alchemy Viewer](https://github.com/AlchemyViewer/Alchemy), and includes RLVa plus features
 ported from [Firestorm Viewer](https://www.firestormviewer.org/) and
 [Black Dragon Viewer](https://github.com/NiranV/Black-Dragon-Viewer).
 

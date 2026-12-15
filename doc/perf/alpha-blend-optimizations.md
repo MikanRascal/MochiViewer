@@ -107,7 +107,7 @@ Status: **Implemented, timing and visually verified (live captures + 36/36 synth
 - **Measured Result:**
   - At DLSS Quality internal resolution, half-res AVBOIT was slower than full-res in both `Crowd-77` (`29.35` -> `29.59 ms`) and `Scene-24` (`24.16` -> `25.31 ms`).
   - On the synthetic `fill` bay (`24` full-screen translucent layers, `48` triangles) under Ultra native 1080p-class DLAA: Half-Res cut `g_p2_mb_moments_post` (`2.426` -> `1.338 ms`, `-1.088 ms`), but conservative 2x2 cutoff rejection raised `g_p2_mb_cutoff_post` (`0.227` -> `0.678 ms`) and `g_p2_mb_shade_post` (`5.820` -> `7.015 ms`, `+1.195 ms`), making Half-Res net slower (`11.907` -> `13.118 ms` alpha, `46.06` -> `48.98 ms` GPU avg).
-- **Action Taken:** Keep `RenderVKMBOITHalfRes` manual; do not auto-enable on RTX-class GPUs.
+- **Action Taken:** Flipped `2 - Mid Fast Raster.xml`, `3 - High RT Daily.xml`, and `5 - Crowd Events.xml` to `RenderVKMBOITHalfRes = 0` while keeping `1` on `1 - Low Max FPS.xml` and `6 - AFK Low Power.xml` for ~54 MB VRAM savings. Do not auto-enable on RTX-class GPUs.
 - **Revisit Condition:** Re-test on low-bandwidth iGPUs or if conservative half-res cutoff rejection is tightened without causing edge cutouts.
 
 ### 4. Wave 3 Candidates Shelved After Source Audit
@@ -121,16 +121,17 @@ Status: **Implemented, timing and visually verified (live captures + 36/36 synth
 Implemented in `scripts/bench/alpha_suite.py` with Format-v2 extensions in `scripts/bench/sl_capture_core.py` (`FLAG_DOUBLE_SIDED`, `FLAG_WORN_RIGID`, `FLAG_SELF`, legacy specular/env material fields, and `KIND_PARTICLES` / `particles.bin` export).
 
 Architecture:
-- **Single-launch Z-stacked skybox mega-capture (`--scenes all`, default):** Packs all 5 isolated test bays at `Z = 50, 700, 1350, 2000, 2650 m` (`650 m` vertical spacing, `2.5x` beyond `RenderFarClip = 256 m`, with closed matte indoor studios on lighting/leak bays). One viewer launch per render profile runs all 5 bays, captures frozen stills, extracts full per-segment GPU timers, and evaluates automated visual assertions.
+- **Single-launch Z-stacked skybox mega-capture (`--scenes all`, default):** Packs 6 isolated test bays at `Z = 50, 700, 1350, 2000, 2650, 3300 m` (`650 m` vertical spacing, `2.5x` beyond `RenderFarClip = 256 m`, with closed matte indoor studios on lighting/leak bays). One viewer launch per render profile runs all 6 bays, captures frozen stills, extracts full per-segment GPU timers, and evaluates 42 automated visual assertions.
+- **Standalone rigged-crowd stress bay (`--scenes rig_crowd`):** 48 animated 6-bone rigged avatars (~1.21M verts, 50% idle / 50% 30 Hz posed), 480 hidden `tint.a=0` alpha-cut faces, and 12 local lights. Kept separate from `all` so animated replay armatures do not affect static bay timings.
 - **Render profile cycling (`--profiles raster,high_rt,ultra`):** Parses shipping settings directly from `indra/newview/app_settings/graphic/{2 - Mid Fast Raster, 3 - High RT Daily, 4 - Ultra Photo}.xml`, with `RenderDynamicExposureEnabled=0` and `BenchFreezeStills=1`.
-- **Verified runtime and pass rate:** `3` viewer launches total (`raster`, `high_rt`, `ultra`), **`2m36s` wall time**, **`36/36` assertions passing**, `unfocused_frames == 0`.
 
 Covered bays:
 1. `edge`: 16-tile 4x4 SL UGC alpha/material matrix (legacy matte hair, legacy specular-sheen hair, PBR rough hair + normal map, smooth PBR glass over hair, 16 stacked panes, untextured opaque-always blend, hidden `tint.a=0` legacy-spec body alpha-cut, zero-alpha cyan glow halo, clear legacy glint glass, worn-rigid over hair, alpha-mask vs alpha-blend lace, `FLAG_SELF` hero, `0.99` near-opaque fringe seam, fullbright neon alpha, single-vs-double backface cull, chrome mirror + glass).
 2. `light_part`: Opaque pillar casting gobo + alpha-mask shadows across frosted/clear alpha panes, 12-light cluster strip, sealed opaque alcove red-lamp leak test, and all 7 SL particle classes (lit smoke, emissive additive sparks, velocity streaks, mitered ribbon, target-linear beam piercing opaque + glass, custom multiply blend, and dense volumetric particle-fog). Compares AVBOIT FullRes, HalfRes, Full Front-Split, and Sorted fallback (`RenderVKAlphaMBOIT=0`).
 3. `hair_head`: 3 curved-skull avatar busts inside near-black matte studio baffles testing rear backlight skull leak, matched-albedo opaque vs blended hair patchwork seam, and 90-degree side-grazing light leak.
-4. `crowd`: Front-lit 50-avatar rigged crowd (`1` own `FLAG_SELF` + `1` close focused other + `48` background crowd) testing `RenderVKCrowdAvatarAlpha` modes `0 / 1 / 2` and FlyCam zoom focus promotion.
+4. `crowd`: Front-lit 50-avatar rigged crowd (`1` own `FLAG_SELF` + `1` close focused other + `48` background rigged avatars) testing `RenderVKCrowdAvatarAlpha` modes `0 / 1 / 2` and FlyCam zoom focus promotion.
 5. `fill`: 24 low-triangle stepped translucent layers over color checkerboard isolating pure pixel-fill / ROP cost.
+6. `shadow_contact`: Close-up portrait bust under raking sun with opaque bangs and side locks verifying Raster screen-space contact shadow smoothness (`stipple_score` at `q1_med` and `q3_pcss`).
 
 ### Follow-Up Issue Flagged by Synthetic Suite
 - In `light_part`, the dense volumetric particle-fog dome (`has_fog=1`, `LLCleanPartFogVK`) renders pale translucent blue in `raster` (`RenderVKParticleFog=0`), but darkens into a dense muddy purple dome in `high_rt` and `ultra` on both `avboit_full` and `sorted_ref`. Track and fix in a dedicated particle-fog lighting pass.

@@ -2930,10 +2930,13 @@ bool VkDeviceContext::createLogicalDevice(bool wantSwapchain) {
     mMultiview = false;
     {
         VkPhysicalDeviceVulkan11Features q11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        q11.pNext = &q12;
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         q.pNext = &q11;
         vkGetPhysicalDeviceFeatures2(mPhysical, &q);
         f11.multiview = q11.multiview;
+        f12.shaderStorageBufferArrayNonUniformIndexing = q12.shaderStorageBufferArrayNonUniformIndexing;
         mMultiview = q11.multiview == VK_TRUE;
         VkPhysicalDeviceMultiviewProperties mvp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
         VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};

@@ -23,30 +23,7 @@
 #define WATER_CAUSTIC_DIFFUSE(value) value
 #endif
 
-// BUMP SHADOW TERMINATOR (Chiang, Li & Burley 2019, "Taming the Shadow Terminator";
-// RenderVKSunTerminatorSoften, frame info lit_dbg.w bit 4, default on). The sun's
-// shadow -- ray-traced (whose origin follows the smooth interpolated surface, Hanika
-// lift included: clean_shadow_rt.glsl) or the cascades -- knows the SMOOTH surface Ng
-// (the interpolated vertex normal), not the normal map. Where the normal map tilts N
-// toward the sun past Ng, N.L is still well above zero where Ng.L reaches zero and the
-// surface self-shadows: the light ends in a hard cut along the shadow line instead of
-// falling off. The microfacet-derived shadowing term fades the sun over that band:
-//   G = min(1, Ng.L / (N.L * Ng.N)),  G' = -G^3 + G^2 + G   (C1 at G = 1)
-// It is exactly 1 wherever N == Ng (no normal map) or the bump leans away from the sun,
-// so unbumped surfaces and the lit side keep their look. Applied to the sun visibility
-// (scol), so every sun form -- the PBR product, LL's min(da, scol), cel -- sees it.
-// The facet-vs-vertex-normal (low-poly) terminator is NOT this term's job: with the
-// triangle plane as Ng it would cut every facet facing away from the sun to black --
-// the very faceting the Hanika lift removes from the shadow rays.
-float sunTerminatorG(vec3 N, vec3 Ng, vec3 L)
-{
-    if ((uint(ssr.lit_dbg.w + 0.5) & 16u) == 0u) return 1.0;
-    const float nl  = dot(N, L);
-    const float ngn = dot(Ng, N);
-    if (nl <= 1e-4 || ngn <= 1e-4) return 1.0;   // (N.L gates the sun anyway; a flipped bump: no frame)
-    const float g = clamp(dot(Ng, L) / (nl * ngn), 0.0, 1.0);
-    return ((-g + 1.0) * g + 1.0) * g;           // -g^3 + g^2 + g
-}
+// sunTerminatorG is defined in clean_draw_common.glsl (shared by sun and local lights).
 
 
 // Ambient occlusion target (RenderDeferredSSAO: clean_ao.comp; later ray-traced AO),
@@ -1359,6 +1336,7 @@ vec4 lightSurface(SurfaceLit s, vec3 P, float alpha)
     // Lightning (#783 M2): never in probe captures (frame info row 8 is zero in snapshots too).
     if (!probeCapture() && ssr.weather[8].w > 0.0) color += weatherFlashLight(N, ll_base, ll_metal);
     CLK_MARK(SHADE);
+    g_local_Ng = Ng;
     float glare;
 #ifdef CLEAN_LOCAL_EXTERNAL
     // Feature-split deferred lighting's BASE (#827, clean_deferred_light.comp): the local lights

@@ -3295,9 +3295,10 @@ void LLCleanRTVK::recordBuild(VkCommandBuffer cmd, const VKCullPush& cull, const
                 if (!std::isfinite(av_dist)) av_dist = 0.f;
                 // (= clean_rt_instances.comp rigFrame: a joint-table row -> avatar-local)
                 const bool local = av < jt_slots;
-                still = anim_now && (local ? anim.slotPoseClean(av) : anim.slotWorldClean(av))
-                        && !R.mRigCacheSlotDirty[av];
-                if (still && local && !anim.slotWorldClean(av)) ++mRigRefitSkippedMoving;
+                const bool animClean = anim_now && (local ? anim.slotPoseClean(av) : anim.slotWorldClean(av));
+                const bool cpuClean = R.cpuAvatarPoseClean(av);
+                still = (animClean || cpuClean) && !R.mRigCacheSlotDirty[av];
+                if (still && animClean && local && !anim.slotWorldClean(av)) ++mRigRefitSkippedMoving;
                 // #1007 IMMEDIATE REFIT: skin meta changed (outfit / attachment / mesh change
                 // that kept the geometry signature) or the avatar's distance jumped -> no
                 // cadence or pose skip for it this frame (a held-pose proof still holds).

@@ -455,7 +455,7 @@ void main()
 #endif
 #elif defined(CLEAN_VISBUF)
     v_flags        = inst.flags & ~(16384u | 32768u);
-    v_vis_idx      = uint(gl_DrawIDARB);
+    v_vis_idx      = ((g_draw_push.pad0 & 16u) != 0u) ? uint(gl_InstanceIndex) : uint(gl_DrawIDARB);
 #endif
 #ifndef CLEAN_DEPTH_ONLY
     v_cel          = celVertexWord(inst.flags, inst.skin_id, true, false);

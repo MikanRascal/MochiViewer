@@ -288,7 +288,14 @@ void main()
     const float g = pf.light.w;
     const float gSun = min(g, 0.45);
     const vec3 sunPh = sunUp ? vec3(pfPhase(cosT, gSun), pfPhase(cosT, gSun * 0.5), pfPhase(cosT, gSun * 0.25)) : vec3(0.0);
-    const vec3 amb = volAmbient() * pf.look.w;
+    // Sky ambient independent of RenderVKVolumetricFog: volFog().w is 0 when volumetric fog is disabled.
+    vec3 ambBase = ssr.atmos_k[4].rgb * 0.9;
+    if (!atmosClassic())
+    {
+        ambBase = atmosSrgbToLinear(ambBase);
+        ambBase = vec3(dot(ambBase, vec3(0.2126, 0.7152, 0.0722)));
+    }
+    const vec3 amb = ambBase * ssr.atmos[12].w * (volOn() ? max(volFog().w, 0.25) : 1.0) * pf.look.w;
     const float msA = 0.5 * pf.look.x;
     const float msNorm = 1.0 / (1.0 + msA * (1.0 + msA));
     const float selfK = max(pf.look.z, 0.0);
@@ -423,8 +430,9 @@ void main()
         const float sunOD = sunw * inv * selfK;
         const float ao = clamp(aow * inv, 0.0, 1.0);
         const float dLoc = 0.5 * sigma * bs;   // (the powder's local density term)
-        vec3 S = amb * (0.35 + 0.65 * ao);
-        // local lights: phase toward their mean direction, powder over their optical depth
+        vec3 S = amb * (0.50 + 0.50 * ao);
+        // local lights: 2-octave multiple-scattering phase (blends forward lobe toward isotropic with optical
+        // depth so camera-side lit mist stays luminous instead of collapsing under single-scatter forward HG)
         vec3 lterm = vec3(0.0);
         if (any(greaterThan(loc, vec3(1e-6))))
         {
@@ -432,8 +440,12 @@ void main()
             const float ldl = length(ldm);
             const float conc = clamp(ldl, 0.0, 1.0);
             const float cosL = conc > 1e-3 ? dot(V, ldm) / ldl : 0.0;
-            const float phL = mix(1.0, 4.0 * ATMOS_PI * pfPhase(cosL, g), conc);
-            const float powL = 1.0 - powderK * 0.5 * (1.0 - cosL) * conc * exp(-2.0 * (dLoc + 0.5 * odw * inv));
+            const float locOD = odw * inv;
+            const float gLoc = min(g, 0.35);
+            const float ph1 = 4.0 * ATMOS_PI * pfPhase(cosL, gLoc);
+            const float msBlend = exp(-0.45 * locOD);
+            const float phL = mix(1.0, mix(1.0, ph1, msBlend), conc);
+            const float powL = 1.0 - powderK * 0.30 * (1.0 - cosL) * conc * exp(-2.0 * (dLoc + 0.5 * locOD));
             lterm = loc * inv * (phL * powL);
         }
         S += lterm;
