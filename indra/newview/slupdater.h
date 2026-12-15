@@ -1,7 +1,7 @@
 /**
  * @file slupdater.h
- * @brief Auto-updater (#421): background download + verification of a signed update, applied
- *        at the next start. Off by default (setting UpdateAutoInstall).
+ * @brief Auto-updater (#421): delta patching (ZIP range + MZDIFF1 binary diff) and full
+ *        installer fallback, signed with Ed25519, with atomic apply and crash rollback.
  *
  * $LicenseInfo:firstyear=2026&license=viewerlgpl$
  * Slipstream Viewer Source Code
@@ -28,44 +28,53 @@
 
 #include <string>
 
-// Flow (docs: scripts/updater/README.md):
-//  1. SLUpdateChecker reads the signed feed; when it carries an "update" object and
-//     UpdateAutoInstall is on, it hands the manifest + signature to onFeedUpdate().
-//  2. The signature is verified with the embedded public key BEFORE anything in the
-//     manifest is used. Only the verified manifest text decides URLs, hashes and versions.
-//  3. The installer (Windows setup / Linux tarball) is downloaded in the background in
-//     small ranged requests (resumable across restarts), hashed, and checked against the
-//     signed sha256 and size.
-//  4. Linux: the launcher applies it on the next start (slupdateapply.cpp). Windows: the
-//     next start verifies again and runs the installer silently (applyPendingAtStartup).
-//  5. The updated viewer calls confirmStartup() when it reaches the login screen; a Linux
-//     build that dies before that is rolled back by the launcher.
 namespace SLUpdater
 {
-    // True when this build/install can auto-update at all: a real signing key is compiled
-    // in and this is a Windows installer or Linux tarball install (not Flatpak/deb/AUR/zip).
+    // True when this build/install can self-update (compiled Ed25519 key + writable install).
     bool supported();
 
-    // The feed key of the installer for this install ("linux_tarball" / "windows_setup"),
-    // or nullptr when auto-install does not apply.
+    // True when a signed manifest/signature from the feed is valid, newer than current_build,
+    // permitted by `lane` ("stable" or "matcha"), not marked bad-build, and has a usable patch
+    // or full artifact for this installation.
+    bool canHandleManifest(const std::string& manifest, const std::string& signature,
+                           const std::string& feed_build, const std::string& current_build,
+                           const std::string& lane);
+
+    // The feed key of the full installer fallback ("linux_tarball" / "windows_setup"), or nullptr.
     const char* artifactKey();
 
-    // Offered by the update check (UpdateAutoInstall on). Returns true when the update is
-    // being handled (downloading, already staged or just staged), so the caller skips the
-    // "download it yourself" notice; false means: use the normal notice.
-    // `feed_build` and `release_feed` come from the (unsigned) feed and are only used to
-    // cross-check the signed manifest; `current_build` is the running build (or the
-    // UpdateCheckFakeVersion test override) the manifest must be newer than.
-    bool onFeedUpdate(const std::string& manifest, const std::string& signature,
-                      const std::string& feed_build, const std::string& current_build, bool release_feed);
+    // Platform patch key ("windows_x64" / "linux_x86_64"), or nullptr.
+    const char* patchPlatformKey();
 
-    // Called once the login screen is reached: the running build is healthy, so the
-    // "unconfirmed" marker (Linux rollback guard) is removed.
+    // Offered by the update check when UpdateAutoInstall is on. Returns true when handled.
+    bool onFeedUpdate(const std::string& manifest, const std::string& signature,
+                      const std::string& feed_build, const std::string& current_build,
+                      const std::string& lane, const std::string& notes_url,
+                      const std::string& changelog);
+
+    // Interactive start triggered when the user clicks "Update" in the update dialog (works
+    // even when UpdateAutoInstall is off). Runs at full speed with progress/failure notices.
+    bool startManualUpdate(const std::string& manifest, const std::string& signature,
+                           const std::string& feed_build, const std::string& current_build,
+                           const std::string& lane, const std::string& notes_url,
+                           const std::string& changelog);
+
+    // Cancels any pending apply pointer and defers update prompts for `hours` hours while
+    // retaining already-downloaded cache files.
+    void deferPending(unsigned int hours = 24);
+
+    // Called once the login screen is reached: confirms the running build is healthy,
+    // removes update-unconfirmed and any Windows rollback backup folder.
     void confirmStartup();
 
-    // Windows only, called first thing in WinMain: if a verified installer is staged, run it
-    // silently and return true (the caller must exit at once). False: carry on starting.
+    // Windows only, called first thing in WinMain:
+    //  - Rolls back an unconfirmed crashed update if .mochi_rollback exists, OR
+    //  - Launches mochi_updater.exe (or legacy NSIS installer) for a verified staged update.
+    // Returns true when the caller must exit immediately.
     bool applyPendingAtStartup();
+
+    // Windows only, called right before WinMain exits if the user chose "Restart and update".
+    bool applyPendingOnExit();
 }
 
 #endif // SL_SLUPDATER_H

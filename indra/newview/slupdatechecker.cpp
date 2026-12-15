@@ -1,6 +1,7 @@
 /**
  * @file slupdatechecker.cpp
- * @brief Update check (#293, phase 1). See slupdatechecker.h.
+ * @brief Update check (#293): Stable/Matcha lanes, inline changelog, Defer/Skip actions,
+ *        and interactive or background handoff to SLUpdater.
  *
  * $LicenseInfo:firstyear=2026&license=viewerlgpl$
  * Slipstream Viewer Source Code
@@ -30,6 +31,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <string>
 
@@ -50,37 +52,38 @@
 
 namespace
 {
-    // The feed is a few hundred bytes; anything near this is not our feed.
     constexpr size_t MAX_FEED_BYTES = 64 * 1024;
     constexpr unsigned int TIMEOUT_SECONDS = 20;
-    // Every version's notes; opened after an update when the feed can't name this build's.
-    constexpr const char* RELEASE_NOTES_FALLBACK = "https://slipstreamviewer.org/releases.html";
+    constexpr const char* RELEASE_NOTES_FALLBACK = "https://github.com/MikanRascal/MochiViewer/releases";
 
     using Version = std::array<U64, 4>;
 
     struct Feed
     {
         Version     version{};
-        std::string build;      // as the feed spells it, e.g. "1.1.0.1"
-        std::string label;      // e.g. "1.1.0 Beta 1"
+        std::string build;      // e.g. "1.9.1.1"
+        std::string label;      // e.g. "1.9.1" or "1.9.2-matcha.1"
+        std::string lane;       // "stable" or "matcha"
         std::string notes_url;
-        std::map<std::string, std::string> downloads;   // windows_setup, linux_tarball, ...
-        // Signed update manifest (#421), passed on verbatim to SLUpdater, which verifies the
-        // signature before reading anything in it. Empty when the feed has none.
+        std::string changelog;  // sanitized plain-text changelog summary
+        std::map<std::string, std::string> downloads;
         std::string update_manifest;
         std::string update_signature;
     };
 
-    // How this copy was installed; decides what "Download" opens, or whether the
-    // package manager does the updating.
     enum class Install { WindowsSetup, WindowsZip, LinuxTarball, Flatpak, Deb, Aur, Other };
 
-    double sNextCheck = 0.0;    // LLTimer::getTotalSeconds() of the next scheduled check; 0 = not scheduled
+    double sNextCheck = 0.0;
     bool sInFlight = false;
-    std::string sNotifiedBuild; // already offered this session (scheduled checks don't repeat it)
+    std::string sNotifiedBuild;
     bool sWarnedBadFeed = false;
 
-    // "1.2.3.4" -> {1,2,3,4}; digits and exactly four parts only.
+    U32 now_unix()
+    {
+        const std::time_t t = std::time(nullptr);
+        return t > 0 ? (U32)t : 0u;
+    }
+
     bool parse_version(const std::string& text, Version& out)
     {
         size_t part = 0, digits = 0;
@@ -108,7 +111,6 @@ namespace
         return true;
     }
 
-    // The running build, or UpdateCheckFakeVersion when set (testing).
     Version running_version(std::string& display)
     {
         Version v{};
@@ -125,7 +127,6 @@ namespace
         return v;
     }
 
-    // Test/local builds (channel "Slipstream Test", BUILD 0) don't check on their own.
     bool is_test_build()
     {
         const LLVersionInfo& info = LLVersionInfo::instance();
@@ -134,25 +135,29 @@ namespace
             || (maturity != LLVersionInfo::RELEASE_VIEWER && maturity != LLVersionInfo::BETA_VIEWER);
     }
 
-    // Release builds read the release feed unless the person opted into betas
-    // (UpdaterWillingToTest, Preferences > Setup "Also offer beta versions");
-    // Jetstream builds read the Jetstream feed (newest build from main); everything else
-    // reads the beta feed, which also carries finals.
+    std::string effective_lane()
+    {
+        if (LLVersionInfo::instance().getViewerMaturity() != LLVersionInfo::RELEASE_VIEWER)
+        {
+            return "matcha";
+        }
+        std::string lane = gSavedSettings.getString("UpdateLane");
+        LLStringUtil::toLower(lane);
+        if (lane == "matcha" || lane == "fast" || gSavedSettings.getBOOL("UpdaterWillingToTest"))
+        {
+            return "matcha";
+        }
+        return "stable";
+    }
+
     std::string feed_url()
     {
         if (SLUpdateApply::isJetstreamBuild())
         {
             return gSavedSettings.getString("UpdateCheckURLJetstream");
         }
-        const bool release = LLVersionInfo::instance().getViewerMaturity() == LLVersionInfo::RELEASE_VIEWER
-                             && !gSavedSettings.getBOOL("UpdaterWillingToTest");
-        return gSavedSettings.getString(release ? "UpdateCheckURLRelease" : "UpdateCheckURLBeta");
-    }
-
-    bool is_release_feed()
-    {
-        return LLVersionInfo::instance().getViewerMaturity() == LLVersionInfo::RELEASE_VIEWER
-               && !gSavedSettings.getBOOL("UpdaterWillingToTest");
+        const bool matcha = (effective_lane() == "matcha");
+        return gSavedSettings.getString(matcha ? "UpdateCheckURLBeta" : "UpdateCheckURLRelease");
     }
 
     bool is_https(const std::string& url)
@@ -175,8 +180,6 @@ namespace
     Install detect_install()
     {
 #if LL_WINDOWS
-        // The installer records what it installed in uninstall_list.nsh.txt next to the
-        // program; an unpacked .zip has no such file.
         const std::string list = gDirUtilp->getExecutableDir() + gDirUtilp->getDirDelimiter() + "uninstall_list.nsh.txt";
         return LLFile::isfile(list) ? Install::WindowsSetup : Install::WindowsZip;
 #elif LL_LINUX
@@ -184,9 +187,6 @@ namespace
         {
             return Install::Flatpak;
         }
-        // Distribution packages drop a .packaged-by marker in the install root
-        // (scripts/packaging/*): "deb", "flatpak", or the AUR package name. The launcher
-        // runs us from that root; check next to bin/ too in case it didn't.
         std::string by = read_marker(gDirUtilp->getAppRODataDir() + "/.packaged-by");
         if (by.empty())
         {
@@ -224,10 +224,9 @@ namespace
             auto it = feed.downloads.find(key);
             if (it != feed.downloads.end()) return it->second;
         }
-        return feed.notes_url;   // the release notes link to every download
+        return feed.notes_url;
     }
 
-    // The feed text is shown in a notification; keep the label to plain version text.
     std::string clean_label(const std::string& label, const std::string& fallback)
     {
         std::string out;
@@ -243,13 +242,37 @@ namespace
         return out.empty() || out.size() > 64 ? fallback : out;
     }
 
+    std::string clean_changelog(const std::string& raw)
+    {
+        std::string out;
+        out.reserve(std::min<size_t>(raw.size(), 1200));
+        for (size_t i = 0; i < raw.size() && out.size() < 1200; ++i)
+        {
+            const unsigned char c = (unsigned char)raw[i];
+            if (c == '\r') continue;
+            if (c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7f))
+            {
+                out.push_back((char)c);
+            }
+        }
+        LLStringUtil::trim(out);
+        if (out.empty())
+        {
+            out = "See full changelog for details.";
+        }
+        else if (raw.size() > 1200)
+        {
+            out += "\n...";
+        }
+        return out;
+    }
+
     std::string json_string(const boost::json::object& obj, const char* key)
     {
         const boost::json::value* v = obj.if_contains(key);
         return v && v->is_string() ? std::string(v->as_string()) : std::string();
     }
 
-    // Untrusted input: anything missing or odd makes the whole feed invalid.
     bool parse_feed(const std::string& text, Feed& feed)
     {
         boost::system::error_code ec;
@@ -259,8 +282,14 @@ namespace
         feed.build = json_string(obj, "build");
         if (!parse_version(feed.build, feed.version)) return false;
         feed.label = clean_label(json_string(obj, "label"), feed.build);
+        feed.lane = json_string(obj, "lane");
+        if (feed.lane != "matcha" && feed.lane != "stable")
+        {
+            feed.lane = effective_lane();
+        }
         feed.notes_url = json_string(obj, "notes_url");
         if (!is_https(feed.notes_url)) return false;
+        feed.changelog = clean_changelog(json_string(obj, "changelog"));
         if (const boost::json::value* dl = obj.if_contains("downloads"); dl && dl->is_object())
         {
             for (const auto& entry : dl->as_object())
@@ -275,7 +304,7 @@ namespace
         {
             feed.update_manifest = json_string(up->as_object(), "manifest");
             feed.update_signature = json_string(up->as_object(), "signature");
-            if (feed.update_manifest.size() > 32 * 1024 || feed.update_signature.size() > 512)
+            if (feed.update_manifest.size() > 64 * 1024 || feed.update_signature.size() > 512)
             {
                 feed.update_manifest.clear();
                 feed.update_signature.clear();
@@ -301,15 +330,16 @@ namespace
         }
     }
 
-    // A manual check answers with a dialog: toasts aren't shown until after login, and
-    // the person is waiting for an answer anyway. The daily check uses a toast.
-    void offer_update(const Feed& feed, const std::string& current, bool manual)
+    void offer_update(const Feed& feed, const std::string& current, const std::string& lane, bool manual)
     {
         const std::string suffix = manual ? "Modal" : "";
         sNotifiedBuild = feed.build;
         LLSD args;
         args["VERSION"] = feed.label;
         args["CURRENT"] = current;
+        args["LANE"] = (lane == "matcha") ? "Matcha" : "Stable";
+        args["CHANGELOG"] = feed.changelog;
+
         const std::string notes = feed.notes_url;
         const Install kind = install_kind();
         if (kind == Install::Flatpak || kind == Install::Deb || kind == Install::Aur)
@@ -330,6 +360,40 @@ namespace
                 });
             return;
         }
+
+        const bool can_patch = SLUpdater::canHandleManifest(
+            feed.update_manifest, feed.update_signature, feed.build, current, lane);
+
+        if (can_patch)
+        {
+            const std::string manifest = feed.update_manifest;
+            const std::string sig = feed.update_signature;
+            const std::string build = feed.build;
+            const std::string changelog = feed.changelog;
+            LLNotificationsUtil::add("UpdateAvailablePatch" + suffix, args, LLSD(),
+                [manifest, sig, build, current, lane, notes, changelog](const LLSD& notification, const LLSD& response)
+                {
+                    switch (LLNotificationsUtil::getSelectedOption(notification, response))
+                    {
+                        case 0:
+                            SLUpdater::startManualUpdate(manifest, sig, build, current, lane, notes, changelog);
+                            break;
+                        case 1:
+                            SLUpdateChecker::deferUpdates(24);
+                            break;
+                        case 2:
+                            gSavedSettings.setString("UpdateCheckSkippedBuild", build);
+                            break;
+                        case 3:
+                            LLWeb::loadURLExternal(notes);
+                            break;
+                        default:
+                            break;
+                    }
+                });
+            return;
+        }
+
         const std::string download = download_url(feed);
         const std::string build = feed.build;
         LLNotificationsUtil::add("UpdateAvailable" + suffix, args, LLSD(),
@@ -337,9 +401,10 @@ namespace
             {
                 switch (LLNotificationsUtil::getSelectedOption(notification, response))
                 {
-                    case 0: LLWeb::loadURLExternal(notes); break;
-                    case 1: LLWeb::loadURLExternal(download); break;
+                    case 0: LLWeb::loadURLExternal(download); break;
+                    case 1: SLUpdateChecker::deferUpdates(24); break;
                     case 2: gSavedSettings.setString("UpdateCheckSkippedBuild", build); break;
+                    case 3: LLWeb::loadURLExternal(notes); break;
                     default: break;
                 }
             });
@@ -347,7 +412,6 @@ namespace
 
     enum class FetchResult { Ok, HttpFailed, Malformed, Exiting };
 
-    // GET and parse the feed (suspends the calling coroutine).
     FetchResult fetch_feed(const std::string& url, Feed& feed, std::string& why)
     {
         LLCore::HttpRequest::policy_t policy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
@@ -356,7 +420,8 @@ namespace
         LLCore::HttpOptions::ptr_t options(new LLCore::HttpOptions);
         options->setTimeout(TIMEOUT_SECONDS);
         options->setRetries(0);
-        options->setFollowRedirects(false);
+        // Follow 302 redirects (required for GitHub Releases static asset downloads).
+        options->setFollowRedirects(true);
         options->setMaxBodyBytes(MAX_FEED_BYTES);
         LLCore::HttpHeaders::ptr_t headers(new LLCore::HttpHeaders);
         headers->append(HTTP_OUT_HEADER_ACCEPT, HTTP_CONTENT_JSON);
@@ -389,7 +454,6 @@ namespace
         if (fetched == FetchResult::Exiting) return;
         if (fetched == FetchResult::HttpFailed)
         {
-            // Offline, site down, proxy trouble: try again at the next interval.
             LL_INFOS("UpdateCheck") << "Update check failed: " << why << LL_ENDL;
             notify_failed(manual);
             return;
@@ -404,8 +468,9 @@ namespace
         std::string current;
         const Version running = running_version(current);
         const bool newer = feed.version > running;
-        LL_INFOS("UpdateCheck") << "Update check: running " << current << ", feed offers " << feed.build
-                                << (newer ? " (newer)" : "") << LL_ENDL;
+        const std::string lane = effective_lane();
+        LL_INFOS("UpdateCheck") << "Update check (" << lane << " lane): running " << current
+                                << ", feed offers " << feed.build << (newer ? " (newer)" : "") << LL_ENDL;
         if (!newer)
         {
             if (manual)
@@ -416,31 +481,41 @@ namespace
             }
             return;
         }
-        // Auto-install (#421, setting UpdateAutoInstall, default off): a signed manifest that
-        // verifies means the installer is downloaded in the background and applied at the next
-        // start; SLUpdater then announces it itself. Anything it can't do falls through to the
-        // normal notice below.
+
+        const U32 deferred_until = gSavedSettings.getU32("UpdateCheckDeferredUntil");
+        if (!manual && deferred_until > 0 && now_unix() < deferred_until)
+        {
+            LL_INFOS("UpdateCheck") << "Update " << feed.build << " deferred until " << deferred_until << LL_ENDL;
+            return;
+        }
+        if (!manual && feed.build == gSavedSettings.getString("UpdateCheckSkippedBuild"))
+        {
+            return;
+        }
+
         if (SLUpdater::onFeedUpdate(feed.update_manifest, feed.update_signature, feed.build, current,
-                                    is_release_feed()))
+                                    lane, feed.notes_url, feed.changelog))
         {
             sNotifiedBuild = feed.build;
             return;
         }
-        // A manual check shows the offer even for a skipped version (the way to un-skip).
-        if (!manual && (feed.build == gSavedSettings.getString("UpdateCheckSkippedBuild")
-                        || feed.build == sNotifiedBuild))
+        if (!manual && feed.build == sNotifiedBuild)
         {
             return;
         }
-        offer_update(feed, current, manual);
+        offer_update(feed, current, lane, manual);
     }
 
     void start_check(bool manual)
     {
+        if (manual)
+        {
+            // Explicit manual check clears an active deferral so the user sees the update.
+            gSavedSettings.setU32("UpdateCheckDeferredUntil", 0);
+        }
         const std::string url = feed_url();
         if (!is_https(url))
         {
-            // Blank (labs / enterprise switched it off) or not HTTPS: never fetch.
             if (!url.empty()) warn_bad_feed("update feed URL is not https, not checking: " + url);
             notify_failed(manual);
             return;
@@ -453,17 +528,10 @@ namespace
         LLCoros::instance().launch("SLUpdateChecker::check", [url, manual]() { check_coro(url, manual); });
     }
 
-    // First launch on a new version: the feed's notes_url when the feed describes the
-    // build that is running, else the release notes page (all versions).
     void release_notes_coro(std::string url)
     {
         std::string notes = RELEASE_NOTES_FALLBACK;
-        if (!is_https(url))
-        {
-            LL_WARNS("UpdateCheck") << "Release notes: update feed URL is not https (\"" << url
-                                    << "\"), opening " << notes << LL_ENDL;
-        }
-        else
+        if (is_https(url))
         {
             Feed feed;
             std::string why;
@@ -471,19 +539,9 @@ namespace
             if (fetched == FetchResult::Exiting) return;
             std::string current;
             const Version running = running_version(current);
-            if (fetched != FetchResult::Ok)
+            if (fetched == FetchResult::Ok && feed.version == running)
             {
-                LL_WARNS("UpdateCheck") << "Release notes: could not read " << url << " (" << why
-                                        << "), opening " << notes << LL_ENDL;
-            }
-            else if (feed.version != running)
-            {
-                LL_INFOS("UpdateCheck") << "Release notes: feed describes " << feed.build << ", running "
-                                        << current << ", opening " << notes << LL_ENDL;
-            }
-            else
-            {
-                notes = feed.notes_url;   // parse_feed guarantees https
+                notes = feed.notes_url;
             }
         }
         LL_INFOS("UpdateCheck") << "Release notes: opening " << notes << LL_ENDL;
@@ -496,6 +554,24 @@ namespace SLUpdateChecker
     void idle()
     {
         if (LLStartUp::getStartupState() < STATE_STARTED || is_test_build()) return;
+        static bool lane_hooked = false;
+        if (!lane_hooked)
+        {
+            lane_hooked = true;
+            if (LLControlVariable* lane_ctrl = gSavedSettings.getControl("UpdateLane"))
+            {
+                lane_ctrl->getSignal()->connect([](LLControlVariable*, const LLSD&, const LLSD&)
+                {
+                    // Switching lanes clears any prior deferral and checks the newly selected lane immediately.
+                    gSavedSettings.setU32("UpdateCheckDeferredUntil", 0);
+                    sNotifiedBuild.clear();
+                    if (gSavedSettings.getBOOL("UpdateCheckEnabled"))
+                    {
+                        start_check(false);
+                    }
+                });
+            }
+        }
         static LLCachedControl<bool> enabled(gSavedSettings, "UpdateCheckEnabled", true);
         if (!enabled) return;
         const double now = LLTimer::getTotalSeconds();
@@ -520,6 +596,18 @@ namespace SLUpdateChecker
         LLCoros::instance().launch("SLUpdateChecker::releaseNotes", [url]() { release_notes_coro(url); });
     }
 
+    std::string selectedLane()
+    {
+        return effective_lane();
+    }
+
+    void deferUpdates(unsigned int hours)
+    {
+        const U32 until = now_unix() + (U32)hours * 3600u;
+        gSavedSettings.setU32("UpdateCheckDeferredUntil", until);
+        LL_INFOS("UpdateCheck") << "Update deferred for " << hours << " hours (until " << until << ")" << LL_ENDL;
+    }
+
     const char* installKindName()
     {
         switch (install_kind())
@@ -542,6 +630,16 @@ namespace SLUpdateChecker
             case Install::LinuxTarball: return "linux_tarball";
             default: return nullptr;
         }
+    }
+
+    bool isPatchableWindowsInstall()
+    {
+#if LL_WINDOWS
+        const Install k = install_kind();
+        return k == Install::WindowsSetup || k == Install::WindowsZip;
+#else
+        return false;
+#endif
     }
 
     bool isReleaseBuild()

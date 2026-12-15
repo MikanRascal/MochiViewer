@@ -52,7 +52,11 @@ add_library (llimage ${llimage_SOURCE_FILES})
 target_include_directories( llimage  INTERFACE   ${CMAKE_CURRENT_SOURCE_DIR})
 # Libraries on which this library depends, needed for Linux builds
 # Sort by high-level to low-level
-target_link_libraries(llimage llimagej2coj)
+if (USE_PNJ2K)
+  target_link_libraries(llimage llimagej2cpnj2k)
+else ()
+  target_link_libraries(llimage llimagej2coj)
+endif ()
 
 target_link_libraries(llimage
         llfilesystem

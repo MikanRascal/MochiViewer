@@ -348,6 +348,9 @@ public:
     // worn rigid attachments and distant sub-pixel static clutter.
     static constexpr uint32_t kCullSmallAttach = 8388608u;
     static constexpr uint32_t kCullVisBufDemand = 16777216u;
+    // u_flags bit 25 (clean_cull.comp PROJ_FIXTURE_CULL): exclude a projector / point-cube
+    // shadow tile's own enclosing lamp fixture (size <= RenderVKReSTIRFixtureSize).
+    static constexpr uint32_t kCullProjFixture = 33554432u;
     // The live orthographic view (LLVKWorldFrame::ortho_view; ported from GunMetal-DX, squeedledorf,
     // LGPL 2.1, v0.3.0 cf5f1f4): the orthographic cull / LOD (clean_cull.comp CULL_ORTHO =
     // kCullOrtho: px per metre at every depth, every LOD at its finest) in the main view; the
@@ -5309,7 +5312,7 @@ private:
         bool     used = false, have_image = false;
         uint32_t res = 0, last_render = 0, dyn_render = 0;
         float    vp[16] = {}, planes[6][4] = {}, tan[2] = {};
-        float    pos[3] = {}, radius = 0.f;
+        float    pos[3] = {}, ctr[3] = {}, radius = 0.f;
         float    cov = 0.f;                     // apparent size (radius / camera distance)
         bool     dirty = true, dynamic = false;
         bool     dyn_avatar = false;            // #567: an avatar box in the cone (rigged overlay views)
@@ -5393,6 +5396,7 @@ private:
     static constexpr uint32_t kCullSeaFloor = 1048576u;   // #1020 bit20: the sea floor pass (clean_cull.comp SEA_FLOOR_PASS)
     bool        mProjSplit = false;             // this frame (invalidateProjShadows)
     bool        mProjSplitWas = false;          // a toggle re-renders every tile
+    float       mProjFixtureSizePrev = -1.f;    // RenderVKReSTIRFixtureSize change re-renders tiles
     GpuImage    mProjAtlas{};
     GpuImage    mProjCache{};                   // static-caster depth per tile (TRANSFER_SRC)
     // Translucency atlas (#212): half resolution, same tile layout in uv: nearest

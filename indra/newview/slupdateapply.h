@@ -1,19 +1,10 @@
 /**
  * @file slupdateapply.h
- * @brief Auto-updater (#421): signed manifest parsing and the Linux tarball apply step.
+ * @brief Auto-updater (#421): signed manifest parsing (schema 1 full artifacts + schema 2
+ *        delta patches) and Linux atomic apply step.
  *
- * Free of viewer headers (std, Boost.JSON, OpenSSL via slupdateverify) so it also runs as a
- * tiny command-line mode of the viewer binary and is tested standalone
- * (scripts/updater/test_update_apply.sh).
- *
- * Linux flow: the viewer downloads + verifies the tarball in the background and records it
- * (SLUpdater, slupdater.cpp). The NEXT start goes through the launcher (etc/update_hooks.sh),
- * which runs `<bin> --slipstream-apply-update <install root>` BEFORE the viewer starts. That
- * mode re-verifies signature + hash, unpacks the tarball into a sibling directory of the
- * install, checks the unpacked tree and swaps the two directories atomically
- * (renameat2 RENAME_EXCHANGE; rename fallback). Nothing inside the running install is ever
- * edited: the old install stays whole as <root>.prev, which the launcher swaps back if the
- * new version dies before reaching the login screen.
+ * Free of viewer headers (std, Boost.JSON, OpenSSL, zlib) so it also runs as a tiny
+ * command-line mode of the viewer binary and is tested standalone.
  *
  * $LicenseInfo:firstyear=2026&license=viewerlgpl$
  * Slipstream Viewer Source Code
@@ -38,10 +29,12 @@
 #ifndef SL_SLUPDATEAPPLY_H
 #define SL_SLUPDATEAPPLY_H
 
+#include "slupdatepatch.h"
 #include "slupdateverify.h"
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace SLUpdateApply
 {
@@ -53,19 +46,36 @@ namespace SLUpdateApply
         unsigned long long size = 0;
     };
 
-    struct Manifest
+    struct PatchTarget
     {
-        std::string                      version;    // 1.2.0
-        std::string                      build;      // 1.2.0.3
-        std::string                      channel;    // release / beta / jetstream
-        std::map<std::string, Artifact>  artifacts;  // linux_tarball, windows_setup
+        std::string                            archive_url;
+        std::string                            archive_sha256;
+        unsigned long long                     archive_size = 0;
+        std::string                            files_url;
+        std::string                            files_sha256;
+        unsigned long long                     files_size = 0;
+        std::vector<SLUpdatePatch::DeltaEntry> deltas;
     };
 
-    // Jetstream builds (channel "Slipstream Jetstream": built every 6 hours from main,
-    // SLIPSTREAM_JETSTREAM=1 from CMake) only ever take jetstream manifests; every other build
-    // never takes one. Keeps an install from being "updated" into the other channel.
+    struct Manifest
+    {
+        int                                 schema = 1; // 1 = full installer, 2 = full + delta patch metadata
+        std::string                         version;    // 1.9.1
+        std::string                         build;      // 1.9.1.1
+        std::string                         channel;    // stable / matcha / release / beta / jetstream
+        std::string                         notes_url;  // optional https release notes URL
+        std::string                         changelog;  // optional plain-text changelog summary
+        std::map<std::string, Artifact>     artifacts;  // linux_tarball, windows_setup, windows_zip, ...
+        std::map<std::string, PatchTarget>  patches;    // windows_x64, linux_x86_64
+    };
+
+    // Jetstream builds only ever take jetstream manifests; normal builds take stable/matcha/release/beta.
     bool isJetstreamBuild();
     bool channelAllowed(const std::string& manifest_channel);
+
+    // True when manifest_channel is permitted for a user on the requested lane ("stable" or "matcha").
+    // Stable lane only accepts stable/release; Matcha lane accepts matcha/beta as well as stable/release.
+    bool laneAllowsChannel(const std::string& lane, const std::string& manifest_channel);
 
     // Hosts a manifest may point downloads at (https only).
     bool urlAllowed(const std::string& url);
@@ -74,22 +84,17 @@ namespace SLUpdateApply
     int compareBuild(const std::string& a, const std::string& b);
 
     // Verifies the Ed25519 signature FIRST, then parses and validates the manifest text.
-    // Everything the updater uses comes from this verified text, never from unsigned feed
-    // fields. False (with `error`) on a bad signature, unknown schema or any odd field.
+    // Supports schema 1 (full artifacts) and schema 2 (full artifacts + per-platform delta patches).
     bool parseManifest(const std::string& manifest, const std::string& signature_b64, Manifest& out,
                        std::string& error, const char* pubkey_hex = nullptr);
 
-    // $XDG_STATE_HOME/slipstream-update or ~/.local/state/slipstream-update (Jetstream builds:
-    // slipstream-update-jetstream, so the two channels never apply each other's staged
-    // updates). The launcher (etc/update_hooks.sh) computes the same path. Empty if neither is set.
+    // $XDG_STATE_HOME/slipstream-update or ~/.local/state/slipstream-update.
     std::string stateDir();
 
     // Exit codes of the apply step (also the launcher's contract).
     enum ApplyCode { APPLIED = 0, NOTHING = 10, FAILED = 11 };
 
-    // The apply step described above. `staged_json` is the file written by the viewer
-    // ({manifest, signature, artifact, file}); `root` the install directory (the launcher's
-    // directory). `state_dir` holds pending-update / update-unconfirmed / bad-build.
+    // Linux apply step supporting both full linux_tarball and staged delta patch trees.
     int applyStaged(const std::string& staged_json, const std::string& root, const std::string& state_dir,
                     std::string& message, const char* pubkey_hex = nullptr);
 

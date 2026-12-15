@@ -40,6 +40,7 @@ jobs:
       full_version: ${{ steps.ver.outputs.FULL_VERSION }}
       channel: ${{ steps.ver.outputs.CHANNEL }}
       kind: ${{ steps.ver.outputs.KIND }}
+      lane: ${{ steps.ver.outputs.LANE }}
       prerelease: ${{ steps.ver.outputs.PRERELEASE }}
       label: ${{ steps.ver.outputs.LABEL }}
       artifact_base: ${{ steps.ver.outputs.ARTIFACT_BASE }}
@@ -136,11 +137,25 @@ jobs:
           "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$vk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Install Rust toolchain (pnj2k)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry (pnj2k)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-cargo-pnj2k-${{ hashFiles('indra/cmake/Pnj2k.cmake') }}
+          restore-keys: |
+            windows-cargo-pnj2k-
+
       - name: Cache 3p downloads
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\mochi-3p-cache
-          key: windows-3p-${{ hashFiles('indra/cmake/3p_manifest.json') }}
+          key: windows-3p-${{ hashFiles('indra/cmake/3p_manifest.json', 'indra/cmake/Pnj2k.cmake') }}
           restore-keys: |
             windows-3p-
 
@@ -157,6 +172,7 @@ jobs:
         shell: pwsh
         env:
           SL_3P_CACHE: ${{ runner.temp }}\mochi-3p-cache
+          UPDATE_PUBKEY_HEX: ${{ vars.UPDATE_PUBKEY_HEX }}
         run: |
           pwsh -NoProfile -File scripts/winbuild.ps1 `
             -Target all `
@@ -248,11 +264,25 @@ jobs:
             libxi-dev libwayland-dev libxkbcommon-dev libgl-dev \
             libfontconfig1-dev libfreetype-dev
 
+      - name: Install Rust toolchain (pnj2k)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry (pnj2k)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: linux-cargo-pnj2k-${{ hashFiles('indra/cmake/Pnj2k.cmake') }}
+          restore-keys: |
+            linux-cargo-pnj2k-
+
       - name: Cache 3p downloads
         uses: actions/cache@v4
         with:
           path: ~/.cache/slipstream-3p
-          key: linux-3p-${{ hashFiles('indra/cmake/3p_manifest.json') }}
+          key: linux-3p-${{ hashFiles('indra/cmake/3p_manifest.json', 'indra/cmake/Pnj2k.cmake') }}
           restore-keys: |
             linux-3p-
 
@@ -276,7 +306,7 @@ jobs:
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPRESS: '1'
           CMAKE_BUILD_PARALLEL_LEVEL: '3'
-          EXTRA_CMAKE_FLAGS: -DGCC_DISABLE_FATAL_WARNINGS=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          EXTRA_CMAKE_FLAGS: -DGCC_DISABLE_FATAL_WARNINGS=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ${{ vars.UPDATE_PUBKEY_HEX != '' && format('-DUPDATE_PUBKEY_HEX={0}', vars.UPDATE_PUBKEY_HEX) || '' }}
         run: |
           set -euo pipefail
           ccache --zero-stats
@@ -291,11 +321,12 @@ jobs:
       - name: Package checks
         run: make check-package GLIBCXX_STRICT=1
 
-      - name: Package and verify Linux tarball
+      - name: Package and verify Linux tarball and patch archive
         run: |
           set -euo pipefail
           BASE="${{ needs.prepare.outputs.artifact_base }}"
           NAME="${BASE}_linux_x86_64.tar.xz"
+          ZIP_NAME="${BASE}_linux_x86_64.zip"
           mkdir -p dist
           STAGE=$(mktemp -d)
           trap 'rm -rf "$STAGE"' EXIT
@@ -304,6 +335,27 @@ jobs:
           xz -t "dist/$NAME"
           SHA=$(sha256sum "dist/$NAME" | cut -d' ' -f1)
           echo "$SHA  $NAME" | tee "dist/$NAME.sha256"
+          # Non-solid ZIP with POSIX permissions preserved for HTTP Range delta patching.
+          python3 - "$STAGE" "${BASE}_linux_x86_64" "$GITHUB_WORKSPACE/dist/$ZIP_NAME" <<'PY'
+          import os, stat, sys, zipfile
+          stage, root_name, out_zip = sys.argv[1:4]
+          base = os.path.join(stage, root_name)
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
+              for dp, _, fns in os.walk(base):
+                  for fn in sorted(fns):
+                      full = os.path.join(dp, fn)
+                      if os.path.islink(full):
+                          continue
+                      rel = os.path.relpath(full, stage).replace(os.sep, "/")
+                      st = os.stat(full)
+                      zi = zipfile.ZipInfo(rel)
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      zi.external_attr = (stat.S_IMODE(st.st_mode) & 0o777) << 16
+                      with open(full, "rb") as f:
+                          zf.writestr(zi, f.read())
+          PY
+          ZSHA=$(sha256sum "dist/$ZIP_NAME" | cut -d' ' -f1)
+          echo "$ZSHA  $ZIP_NAME" | tee "dist/$ZIP_NAME.sha256"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -312,6 +364,8 @@ jobs:
           path: |
             dist/*_linux_x86_64.tar.xz
             dist/*_linux_x86_64.tar.xz.sha256
+            dist/*_linux_x86_64.zip
+            dist/*_linux_x86_64.zip.sha256
           if-no-files-found: error
 
   publish:
@@ -362,6 +416,80 @@ jobs:
           print(notes)
           PY
 
+      - name: Build delta patch indexes, MZDIFF1 binary deltas, and lane feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          LABEL: ${{ needs.prepare.outputs.label }}
+          LANE: ${{ needs.prepare.outputs.lane }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ zlib1g-dev openssl
+          g++ -O2 -std=c++17 scripts/updater/mochi_diff.cpp -lz -o /tmp/mochi_diff
+
+          PREV_DIR=$(mktemp -d)
+          trap 'rm -rf "$PREV_DIR"' EXIT
+          PREV_ARGS=()
+
+          # Pull up to 2 recent releases' ZIPs for MZDIFF1 binary deltas (best effort).
+          PREV_TAGS=$(gh release list --limit 8 --json tagName -q '.[].tagName' 2>/dev/null \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | grep -Fxv "$TAG" | head -n 2 || true)
+          for PT in $PREV_TAGS; do
+            mkdir -p "$PREV_DIR/$PT"
+            if gh release download "$PT" -p "*_win64.zip" -D "$PREV_DIR/$PT" 2>/dev/null; then
+              PZ=$(ls "$PREV_DIR/$PT"/*_win64.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$PZ" ]; then
+                PREV_ARGS+=(--prev-zip "windows_x64=${PT}=${PZ}")
+              fi
+            fi
+            if gh release download "$PT" -p "*_linux_x86_64.zip" -D "$PREV_DIR/$PT" 2>/dev/null; then
+              PZ=$(ls "$PREV_DIR/$PT"/*_linux_x86_64.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$PZ" ]; then
+                PREV_ARGS+=(--prev-zip "linux_x86_64=${PT}=${PZ}")
+              fi
+            fi
+          done
+
+          shopt -s nullglob
+          ART_ARGS=()
+          PATCH_ARGS=()
+          for f in dist/*_win64_Setup.exe; do ART_ARGS+=(--artifact "windows_setup=$f"); done
+          for f in dist/*_win64.zip; do
+            ART_ARGS+=(--artifact "windows_zip=$f")
+            PATCH_ARGS+=(--patch-zip "windows_x64=${f}=MochiViewer.exe")
+          done
+          for f in dist/*_linux_x86_64.tar.xz; do ART_ARGS+=(--artifact "linux_tarball=$f"); done
+          for f in dist/*_linux_x86_64.zip; do
+            PATCH_ARGS+=(--patch-zip "linux_x86_64=${f}=bin/do-not-directly-run-slipstream-bin")
+          done
+
+          EXTRA_LANE_ARGS=()
+          if [ "$LANE" = "stable" ]; then
+            EXTRA_LANE_ARGS+=(--also-update-matcha)
+          fi
+
+          python3 scripts/updater/build_patch_manifest.py build \
+            --version "$VERSION" \
+            --build "$FULL_VERSION" \
+            --label "$LABEL" \
+            --lane "$LANE" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --notes-file release_notes.md \
+            --out-dir dist \
+            --diff-bin /tmp/mochi_diff \
+            "${ART_ARGS[@]}" \
+            "${PATCH_ARGS[@]}" \
+            "${PREV_ARGS[@]}" \
+            "${EXTRA_LANE_ARGS[@]}"
+
+          # Append newly generated patch assets to SHA256SUMS.txt.
+          ( cd dist && for f in *.files.json.gz *.mzdiff; do sha256sum "$f" > "$f.sha256"; done && cat *.sha256 | sort -k2 > SHA256SUMS.txt )
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -373,7 +501,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          ASSETS=(dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz)
+          ASSETS=(dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/*_linux_x86_64.zip dist/*.files.json.gz dist/*.mzdiff dist/update-manifest.json)
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "No release assets found in dist/" >&2
             exit 1
@@ -405,4 +533,17 @@ jobs:
             fi
           else
             gh release create "$TAG" "${ASSETS[@]}" dist/SHA256SUMS.txt "${FLAGS[@]}"
+          fi
+
+          # Publish rolling Stable / Matcha lane feeds to the dedicated update-feeds prerelease tag.
+          FEEDS=(dist/update-stable.json dist/update-matcha.json)
+          if [ "${#FEEDS[@]}" -gt 0 ]; then
+            if gh release view update-feeds >/dev/null 2>&1; then
+              gh release upload update-feeds "${FEEDS[@]}" --clobber
+            else
+              gh release create update-feeds "${FEEDS[@]}" \
+                --prerelease \
+                --title "Mochi Viewer Update Feeds" \
+                --notes "Rolling static JSON feeds for Stable and Matcha update lanes."
+            fi
           fi

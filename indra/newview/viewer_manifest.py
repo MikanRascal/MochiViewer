@@ -535,6 +535,8 @@ class Windows_x86_64_Manifest(ViewerManifest):
         if self.is_packaging_viewer():
             # Find slipstream-bin.exe in the 'configuration' dir, then rename it to the result of final_exe.
             self.path(src='%s/slipstream-bin.exe' % self.args['configuration'], dst=self.final_exe())
+            # Standalone Win32 atomic patch applier + rollback helper (zero viewer DLL dependencies).
+            self.path_optional(src='%s/mochi_updater.exe' % self.args['configuration'], dst='mochi_updater.exe')
 
             # SDL window (USE_SDL_WINDOW): LLWindowSDL loads its custom cursors (sit,
             # grab, pay, media, build tools...) and the window icon from res-sdl/*.BMP.
@@ -606,8 +608,8 @@ class Windows_x86_64_Manifest(ViewerManifest):
                 self.path("openal32.dll")
                 self.path("alut.dll")
 
-            # For textures
-            self.path("openjp2.dll")
+            # For textures (only present when built with OpenJPEG instead of pnj2k)
+            self.path_optional("openjp2.dll")
 
             # #1401 VR: the Khronos OpenXR loader (cmake/OpenXRLoader.cmake), loaded at run
             # time by vkgfx/llxr.cpp. Required: VR cannot start without it.

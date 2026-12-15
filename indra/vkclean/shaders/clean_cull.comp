@@ -592,7 +592,41 @@ uint detailFromTan(float tan_angle)
 #define PROTECT_BAD_LOD      4194304u   // u_flags bit 22 (C++ kCullProtectBadLod; pass 0 only)
 #define SMALL_ATTACH_CULL    8388608u   // u_flags bit 23 (C++ kCullSmallAttach)
 #define VISBUF_DEMAND_CULL   16777216u  // u_flags bit 24 (C++ kCullVisBufDemand: cap opaque AABB demand to pre-warm)
+#define PROJ_FIXTURE_CULL    33554432u  // u_flags bit 25 (C++ kCullProjFixture: exclude projector tile's own lamp fixture)
 #define SELF_HEAD_FLAG       262144u   // instance bit 18 (LLCleanInstanceStore::kSelfHeadFlag)
+
+// Exclude a projector / point-cube shadow tile's own enclosing lamp fixture (size <= fixMax)
+// so a coarse mesh bezel protruding past shadow_near does not cast magnified polygonal shadow
+// cutouts across the scene. Mirrors RT rtFixtureOwn / rtFixtureSmall.
+bool projFixtureSkip(uint id, vec3 wmin, vec3 wmax)
+{
+    if ((pc.u_flags & PROJ_FIXTURE_CULL) == 0u) return false;
+    const uint fl = instances[id].flags;
+    if ((fl & (1u | 32u | 2048u)) != 0u) return false;
+    const float fixMax = uintBitsToFloat(pc.u_rig_off_cap);
+    if (!(fixMax > 0.0)) return false;
+    const vec3 ctr = vec3(uintBitsToFloat(pc.u_cache_base),
+                          uintBitsToFloat(pc.u_cache_cap),
+                          uintBitsToFloat(pc.u_cache_epoch));
+    // Fast world-AABB reject (wmin / wmax are padded by 1 m on each side).
+    const vec3 blo = wmin + vec3(1.0), bhi = max(wmax - vec3(1.0), blo);
+    if (any(lessThan(ctr, blo - vec3(0.02))) || any(greaterThan(ctr, bhi + vec3(0.02))))
+        return false;
+    // Own-prim origin match (always excluded, matching RT rtFixtureOwn).
+    const mat4 M = instances[id].model_matrix;
+    if (dot(M[3].xyz - ctr, M[3].xyz - ctr) <= 0.02 * 0.02) return true;
+    // Tight object-space OBB containment + max-edge bound (matching RT rtFixtureSmall).
+    const vec3 a = instances[id].aabb_min.xyz, b = instances[id].aabb_max.xyz;
+    const vec3 sc = vec3(length(M[0].xyz), length(M[1].xyz), length(M[2].xyz));
+    const vec3 oe = abs(b - a) * sc;
+    if (max(oe.x, max(oe.y, oe.z)) > fixMax) return false;
+    const mat3 L = mat3(M);
+    if (abs(determinant(L)) <= 1e-12) return false;
+    const vec3 lo = inverse(L) * (ctr - M[3].xyz);
+    const vec3 pad = vec3(0.02) / max(sc, vec3(1e-4));
+    return all(greaterThanEqual(lo, min(a, b) - pad))
+        && all(lessThanEqual(lo, max(a, b) + pad));
+}
 bool vegIsGrass(uint id) { return instances[id].uv_matrix[3][3] < 0.0; }
 // LL's LLVOTree::idleUpdate trunk LOD (0 best) as a group level (3 best): the apparent
 // angle term (origin distance under dist_lt[j] -> trunk LOD j, else 3), capped by the
@@ -1544,8 +1578,9 @@ uint cullOne(uint id, out DrawCmd c)
             }
         }
         if (!degenerate && !origin_visible && !_in_view) { dbgAdd(R_FRUSTUM, 1u); return 0xFFu; }
-        // Shadow cascades: only casters whose shadow can land in the visible slice.
-        if (pc.u_hud_pass == 3u && !degenerate && !casterOk(pc.u_cascade, wmin, wmax))
+        // Shadow cascades / projector tiles: caster volume, sub-texel, and own-fixture cull.
+        if (pc.u_hud_pass == 3u && !degenerate
+            && (!casterOk(pc.u_cascade, wmin, wmax) || projFixtureSkip(id, wmin, wmax)))
         { dbgAdd(R_FRUSTUM, 1u); return 0xFFu; }
         // Distant sub-pixel static clutter in main perspective view (non-emissive, non-terrain/water/veg).
         if (pc.u_hud_pass == 0u && (pc.u_flags & (SMALL_ATTACH_CULL | CULL_ORTHO)) == SMALL_ATTACH_CULL
@@ -2206,7 +2241,7 @@ uint tlMask(uint id)
                 if (dot(p.xyz, org) + p.w < -2.0) { keep = false; break; }
             }
         }
-        if (keep && casterOk(4u, g_wmin, g_wmax)) m |= 1u << v;
+        if (keep && casterOk(4u, g_wmin, g_wmax) && !projFixtureSkip(id, g_wmin, g_wmax)) m |= 1u << v;
     }
     g_slot = g_cull_push.slot;
     return m;

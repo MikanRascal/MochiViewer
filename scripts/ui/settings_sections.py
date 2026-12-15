@@ -224,7 +224,7 @@ _put('Network and updates', 'Connection', 'Connection', 'ThrottleBandwidthKBPS',
 _put('Network and updates', 'Connection', 'Web', 'PreferredBrowserBehavior', 'BrowserJavascriptEnabled')
 _put('Network and updates', 'Connection', 'Proxy', '@set_proxy', 'BrowserProxyEnabled', 'BrowserProxyAddress', 'BrowserProxyPort', 'Socks5ProxyEnabled',
      'Socks5ProxyHost', 'Socks5ProxyPort', 'Socks5AuthType', '@socks5_username', '@socks5_password', 'HttpProxyType')
-_put('Network and updates', 'Updates and cache', 'Updates', 'UpdateCheckEnabled', '@update_check_now', 'UpdaterShowReleaseNotes', 'UpdaterWillingToTest',
+_put('Network and updates', 'Updates and cache', 'Updates', 'UpdateCheckEnabled', '@update_check_now', 'UpdateLane', 'UpdaterShowReleaseNotes', 'UpdaterWillingToTest',
      'UpdateAutoInstall')
 _put('Network and updates', 'Updates and cache', 'Cache', 'CacheSize', 'CacheLocationTopFolder', '@sound_cache_location', 'SlipstreamSoundCacheSizeMB',
      'SlipstreamKeepDecodedSounds', 'SlipstreamGpuTexCache', 'SlipstreamGpuTexCacheSizeMB')

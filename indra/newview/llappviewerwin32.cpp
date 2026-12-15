@@ -468,6 +468,10 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
     // keeps the full CRT exit (leak checkers). (#1517: always when frame generation's present thread was left
     // behind inside a driver call -- it still uses objects with static storage.) (Win32 query: LLCommon is
     // already cleaned up here, and the CRT getenv is deprecated under clang-cl.)
+    // If the user selected "Restart and update", spawn mochi_updater.exe right before exit
+    // so it waits on our PID, applies the verified staged delta, and relaunches the viewer.
+    SLUpdater::applyPendingOnExit();
+
     const bool full_exit = GetEnvironmentVariableW(L"SLIPSTREAM_FULL_EXIT", nullptr, 0) != 0;
     if (!full_exit || LLAppViewer::rendererThreadAbandoned())
     {

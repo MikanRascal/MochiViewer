@@ -29,10 +29,15 @@ scripts/bench/sl_capture_core.py and cycles through shipping render profiles
                     and sharp 90-degree side-grazing light leak).
   6. shadow_contact (Close-up portrait bust under raking sun with opaque bangs and side locks
                     testing Raster screen-space contact shadow stippling at q1/q3).
-  7. rig_crowd      (Standalone stress bay via --scenes rig_crowd: 48 animated 6-bone rigged
+  7. proj_fixture   (Two isolated dark booths with identical wide-FOV spotlights: left spotlight
+                    mounted inside an 8-sided cylindrical lamp-can bezel protruding past
+                    shadow_near plus a distant opaque shadow bar; right spotlight unhoused as
+                    reference. Verifies Raster own-fixture shadow exclusion removes magnified
+                    polygonal bezel cutouts while keeping real distant caster shadows intact).
+  8. rig_crowd      (Standalone stress bay via --scenes rig_crowd: 48 animated 6-bone rigged
                     avatars, ~1.21M verts, 50% idle / 50% 30 Hz posed, 480 hidden tint.a=0
                     alpha-cut faces, and 12 local lights).
-  8. rt_noise       (Standalone temporal noise bay via --scenes rt_noise, BenchFreezeStills=0,
+  9. rt_noise       (Standalone temporal noise bay via --scenes rt_noise, BenchFreezeStills=0,
                     still=32: closed dark multi-light indoor room with glossy/rough dark floor,
                     glass wall + lit hallway, rough metallic wall, shadowed GI alcove, curved
                     normal-mapped bust, and 18 partially occluded point/projector lights;
@@ -40,7 +45,7 @@ scripts/bench/sl_capture_core.py and cycles through shipping render profiles
 
 Usage:
   python scripts/bench/alpha_suite.py make --out <OUT_DIR>
-  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes all|edge,light_part,hair_head,crowd,fill,shadow_contact,rig_crowd,rt_noise] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
+  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes all|edge,light_part,hair_head,crowd,fill,shadow_contact,proj_fixture,rig_crowd,rt_noise] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
   python scripts/bench/alpha_suite.py compare <OUT_DIR_A> <OUT_DIR_B>
 
 OUT_DIR must lie outside the git checkout.
@@ -319,6 +324,44 @@ def make_sphere_face(material=0, radius=0.25, stacks=12, slices=18):
             c = a + (slices + 1)
             d = c + 1
             idx += [a, c, b, b, c, d]
+    return {"material": material, "positions": pos, "normals": nrm, "uvs": uvs, "tangents": tan, "indices": idx}
+
+
+def make_open_cylinder_face(material=0, radius=0.11, length=0.58, slices=8, back_cap=True):
+    """Coarse polygonal cylindrical lamp-can hood along local Z (open at -Z front bezel)."""
+    pos, nrm, uvs, tan, idx = [], [], [], [], []
+    hz = 0.5 * length
+    for j in range(slices + 1):
+        u = j / float(slices)
+        th = u * math.tau
+        ct, st = math.cos(th), math.sin(th)
+        for iv, z in enumerate((-hz, hz)):
+            pos.append([radius * ct, radius * st, z])
+            nrm.append([ct, st, 0.0])
+            uvs.append([u, float(iv)])
+            tan.append([-st, ct, 0.0, 1.0])
+    for j in range(slices):
+        a = j * 2
+        b = a + 1
+        c = a + 2
+        d = a + 3
+        idx += [a, c, b, b, c, d]
+    if back_cap:
+        ctr = len(pos)
+        pos.append([0.0, 0.0, hz])
+        nrm.append([0.0, 0.0, 1.0])
+        uvs.append([0.5, 0.5])
+        tan.append([1.0, 0.0, 0.0, 1.0])
+        ring0 = len(pos)
+        for j in range(slices + 1):
+            th = (j / float(slices)) * math.tau
+            ct, st = math.cos(th), math.sin(th)
+            pos.append([radius * ct, radius * st, hz])
+            nrm.append([0.0, 0.0, 1.0])
+            uvs.append([0.5 + 0.5 * ct, 0.5 + 0.5 * st])
+            tan.append([1.0, 0.0, 0.0, 1.0])
+        for j in range(slices):
+            idx += [ctr, ring0 + j, ring0 + j + 1]
     return {"material": material, "positions": pos, "normals": nrm, "uvs": uvs, "tangents": tan, "indices": idx}
 
 
@@ -1561,6 +1604,125 @@ def build_shadow_contact_scene(origin=None):
     return scene, path, meta
 
 
+def build_proj_fixture_scene(origin=None, enclosed=True):
+    """Scene 7: Housed wide-FOV spotlight own-fixture shadow regression bay (Raster + RT).
+
+    Two light-isolated booths side-by-side:
+      - Left booth (+Y): wide-FOV spotlight inside an 8-sided cylindrical lamp-can hood whose
+        front metal bezel protrudes 9 cm past shadow_near, plus a real distant opaque bar
+        1.9 m away casting a shadow onto the lower-inner wall.
+      - Right booth (-Y): identical bare reference spotlight with no housing and no bar.
+    """
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 6.0, oy, oz + 2.3]
+    target = [ox + 3.8, oy, oz + 2.3]
+    fov = 1.05
+
+    materials = [
+        {"name": "pf_wall", "base_color": [0.68, 0.68, 0.70, 1.0], "roughness": 0.88, "alpha_mode": "OPAQUE"},
+        {"name": "pf_dark", "base_color": [0.16, 0.16, 0.18, 1.0], "roughness": 0.72, "alpha_mode": "OPAQUE"},
+        {"name": "pf_metal", "base_color": [0.22, 0.22, 0.25, 1.0], "roughness": 0.35, "metallic": 0.85,
+         "alpha_mode": "OPAQUE", "double_sided": True},
+    ]
+    meshes = {
+        "cube_wall": [make_cube_face(0)],
+        "cube_dark": [make_cube_face(1)],
+        "lamp_can": [make_open_cylinder_face(2, radius=0.11, length=0.58, slices=8, back_cap=True)],
+    }
+
+    housed_pos = [ox + 0.0, oy + 2.6, oz + 2.3]
+    housed_tgt = [ox + 3.8, oy + 2.6, oz + 2.3]
+    bare_pos = [ox + 0.0, oy - 2.6, oz + 2.3]
+    bare_tgt = [ox + 3.8, oy - 2.6, oz + 2.3]
+    # Lamp can centered 1 cm behind light center so local -Z bezel protrudes to +0.28 m along +X
+    can_pos = [ox - 0.01, oy + 2.6, oz + 2.3]
+
+    objects = [
+        {"name": "BackWall", "mesh": "cube_wall", "matrix": box_matrix([ox + 3.8, oy - 6.0, oz], [ox + 4.2, oy + 6.0, oz + 5.2])},
+        {"name": "Floor", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz - 0.2], [ox + 4.2, oy + 6.0, oz])},
+        # Center light-isolation divider between left (+Y) and right (-Y) booths
+        {"name": "BoothDivider", "mesh": "cube_dark", "matrix": box_matrix([ox - 0.6, oy - 0.05, oz], [ox + 3.8, oy + 0.05, oz + 5.2])},
+        # Coarse 8-sided cylindrical lamp-can enclosing HousedSpot (max OBB edge 0.58 m <= 1.5 m)
+        {"name": "LampHousing", "mesh": "lamp_can",
+         "matrix": spot_matrix(can_pos, housed_tgt, sx=1.0, sy=1.0, sz=1.0), "double_sided": True},
+        # Distant opaque shadow caster (1.9 m from HousedSpot): must still cast a crisp shadow on BackWall
+        {"name": "RealShadowBar", "mesh": "cube_dark",
+         "matrix": box_matrix([ox + 1.6, oy + 1.65, oz + 0.8], [ox + 1.9, oy + 2.05, oz + 2.6])},
+    ]
+    if enclosed:
+        objects += [
+            {"name": "Roof", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz + 5.2], [ox + 4.2, oy + 6.0, oz + 5.6])},
+            {"name": "SideL", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy + 5.6, oz], [ox + 4.2, oy + 6.0, oz + 5.6])},
+            {"name": "SideR", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz], [ox + 4.2, oy - 5.6, oz + 5.6])},
+            {"name": "FrontWall", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz], [ox - 8.1, oy + 6.0, oz + 5.6])},
+        ]
+
+    lights = [
+        {"name": "HousedSpot", "type": "spot",
+         "matrix": spot_matrix(housed_pos, housed_tgt, sx=0.28, sy=0.28, sz=0.20),
+         "color": [1.0, 0.96, 0.90], "intensity": 1.0, "radius": 16.0, "falloff": 0.25,
+         "fov": 2.0, "focus": 0.0, "ambiance": 0.0},
+        {"name": "BareSpot", "type": "spot",
+         "matrix": spot_matrix(bare_pos, bare_tgt, sx=0.28, sy=0.28, sz=0.20),
+         "color": [1.0, 0.96, 0.90], "intensity": 1.0, "radius": 16.0, "falloff": 0.25,
+         "fov": 2.0, "focus": 0.0, "ambiance": 0.0},
+    ]
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "alpha_proj_fixture",
+        "seconds": 1.2,
+        "track_hz": 30.0,
+        "textures": [],
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": lights,
+        "sun": SKY_ENV_DIM,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fix_on",
+             "set": {"RenderVKReSTIRFixtureSize": 1.5}},
+            {"t": 0.40, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fix_on", "still": 6},
+            {"t": 0.45, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fix_off",
+             "set": {"RenderVKReSTIRFixtureSize": 0.0}},
+            {"t": 0.85, "pos": eye, "rot": rot_q, "fov": fov, "segment": "fix_off", "still": 6},
+        ],
+    }
+    # Wall ROI rectangles on BackWall (x = ox + 3.8):
+    # - outer_cone: upper wall outside the protruding bezel cone (r_wall = 1.55 m < dz = 1.7..2.4 m)
+    # - real_shadow: lower-inner wall behind RealShadowBar (y = 0.65..1.30, z = 1.2..2.4)
+    # - center_beam: unoccluded beam core (y = 2.4..3.2, z = 2.0..2.7)
+    meta = {
+        "eye": eye, "target": target, "fov": fov,
+        "housed_outer": [
+            [ox + 3.8, oy + 3.2, oz + 4.7], [ox + 3.8, oy + 2.0, oz + 4.7],
+            [ox + 3.8, oy + 2.0, oz + 4.0], [ox + 3.8, oy + 3.2, oz + 4.0],
+        ],
+        "bare_outer": [
+            [ox + 3.8, oy - 2.0, oz + 4.7], [ox + 3.8, oy - 3.2, oz + 4.7],
+            [ox + 3.8, oy - 3.2, oz + 4.0], [ox + 3.8, oy - 2.0, oz + 4.0],
+        ],
+        "housed_real_shadow": [
+            [ox + 3.8, oy + 1.30, oz + 2.4], [ox + 3.8, oy + 0.65, oz + 2.4],
+            [ox + 3.8, oy + 0.65, oz + 1.2], [ox + 3.8, oy + 1.30, oz + 1.2],
+        ],
+        "bare_shadow_ref": [
+            [ox + 3.8, oy - 0.65, oz + 2.4], [ox + 3.8, oy - 1.30, oz + 2.4],
+            [ox + 3.8, oy - 1.30, oz + 1.2], [ox + 3.8, oy - 0.65, oz + 1.2],
+        ],
+        "housed_center": [
+            [ox + 3.8, oy + 3.2, oz + 2.7], [ox + 3.8, oy + 2.4, oz + 2.7],
+            [ox + 3.8, oy + 2.4, oz + 2.0], [ox + 3.8, oy + 3.2, oz + 2.0],
+        ],
+    }
+    return scene, path, meta
+
+
 def build_rig_crowd_scene(origin=None):
     """Scene 7: High-complexity animated SL rigged-avatar crowd (48 multi-bone avatars, hidden alpha cuts, local lights)."""
     ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
@@ -1831,7 +1993,7 @@ def build_rt_noise_scene(origin=None):
 
 
 def build_mega_scene():
-    """Single-launch skybox mega-capture stacking 6 isolated bays 650 m apart vertically (Z = 50..3300 m).
+    """Single-launch skybox mega-capture stacking 7 isolated bays 650 m apart vertically (Z = 50..3950 m).
 
     Keep rig_crowd standalone (--scenes rig_crowd) so animated replay armatures do not inflate
     skinning/prepass timings in unrelated static bays.
@@ -1843,6 +2005,7 @@ def build_mega_scene():
         ("crowd",          lambda: build_crowd_scene([128.0, 128.0, 2000.0])),
         ("fill",           lambda: build_fill_scene([128.0, 128.0, 2650.0])),
         ("shadow_contact", lambda: build_shadow_contact_scene([128.0, 128.0, 3300.0])),
+        ("proj_fixture",   lambda: build_proj_fixture_scene([128.0, 128.0, 3950.0], enclosed=True)),
     ]
     textures, tex_seen = [], set()
     materials, meshes, objects, skins, armatures, lights, particles = [], {}, [], [], [], [], []
@@ -1914,7 +2077,8 @@ def build_mega_scene():
             k0 = bay_keys[0]
             # Insert bay-entry settle key (resets mode overrides to defaults before starting bay)
             base_reset = {"RenderVKCrowdAvatarAlpha": 0, "RenderVKMBOITHalfRes": 0,
-                          "RenderVKAlphaMBOIT": 3, "RenderVKBlendSplitFront": 2}
+                          "RenderVKAlphaMBOIT": 3, "RenderVKBlendSplitFront": 2,
+                          "RenderVKReSTIRFixtureSize": 1.5}
             if "set" in k0:
                 base_reset.update(k0["set"])
             all_keys.append({
@@ -1957,6 +2121,7 @@ BUILDERS = {
     "crowd": build_crowd_scene,
     "fill": build_fill_scene,
     "shadow_contact": build_shadow_contact_scene,
+    "proj_fixture": build_proj_fixture_scene,
     "rig_crowd": build_rig_crowd_scene,
     "rt_noise": build_rt_noise_scene,
 }
@@ -2302,6 +2467,48 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                                 bchk["q3_cheek_stipple"] = {"mean": m3, "p95": p95_3}
                                 record_assert(f"{prof}/shadow_contact/q3_no_stipple", p95_3 < 8.0,
                                               f"cheek_hf mean={m3}, p95={p95_3}")
+                    elif bay_name == "proj_fixture" and "fix_on" in bsegs:
+                        im_on = read_png_rgb(bsegs["fix_on"])
+                        h, w, _ = im_on.shape
+
+                        def roi_luma(img, key):
+                            r = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"], bay_meta[key], w, h)
+                            if not r:
+                                return None
+                            x0, y0, x1, y1 = r
+                            return round(float(np.mean(img[y0:y1, x0:x1])), 2)
+
+                        h_out = roi_luma(im_on, "housed_outer")
+                        b_out = roi_luma(im_on, "bare_outer")
+                        h_sh = roi_luma(im_on, "housed_real_shadow")
+                        b_sh = roi_luma(im_on, "bare_shadow_ref")
+                        h_ctr = roi_luma(im_on, "housed_center")
+                        bchk["fix_on"] = {
+                            "housed_outer": h_out, "bare_outer": b_out,
+                            "housed_real_shadow": h_sh, "bare_shadow_ref": b_sh,
+                            "housed_center": h_ctr,
+                        }
+                        if h_sh is not None and b_sh is not None:
+                            drop = round(b_sh - h_sh, 2)
+                            record_assert(f"{prof}/proj_fixture/real_caster_shadow_intact", drop >= 20.0,
+                                          f"bare_ref={b_sh} housed_shadow={h_sh} drop={drop}")
+                        if prof == "raster":
+                            if h_out is not None and b_out is not None:
+                                gap = round(b_out - h_out, 2)
+                                record_assert(f"{prof}/proj_fixture/no_fixture_cutout",
+                                              h_out >= 35.0 and abs(gap) < 12.0,
+                                              f"housed_outer={h_out} bare_outer={b_out} delta={gap}")
+                            if "fix_off" in bsegs:
+                                im_off = read_png_rgb(bsegs["fix_off"])
+                                h_out_off = roi_luma(im_off, "housed_outer")
+                                bchk["fix_off_housed_outer"] = h_out_off
+                                if h_out is not None and h_out_off is not None:
+                                    repro = round(h_out - h_out_off, 2)
+                                    record_assert(f"{prof}/proj_fixture/bug_repro_verified", repro >= 25.0,
+                                                  f"fix_on={h_out} fix_off={h_out_off} delta={repro}")
+                        elif h_ctr is not None:
+                            record_assert(f"{prof}/proj_fixture/housed_center_lit", h_ctr >= 35.0,
+                                          f"housed_center={h_ctr}")
                     elif bay_name == "rt_noise":
                         for nrec in jr.get("noise", []):
                             if nrec.get("segment") == "indoor_noise":

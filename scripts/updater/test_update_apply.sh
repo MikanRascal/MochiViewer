@@ -17,7 +17,7 @@ pub=$("$HERE/gen_update_key.sh" "$T/key.pem" | sed -n 's/^public key (hex): //p'
 other=$("$HERE/gen_update_key.sh" "$T/key2.pem" | sed -n 's/^public key (hex): //p')
 
 if ! c++ -std=c++17 -DSLIPSTREAM_UPDATE_PUBKEY_HEX="\"$pub\"" -Wall -Werror -I"$NV" "${INC[@]}" -o "$T/apply" "$HERE/test_update_apply.cpp" \
-      "$NV/slupdateapply.cpp" "$NV/slupdateverify.cpp" -lcrypto 2>"$T/cc.log"; then
+      "$NV/slupdateapply.cpp" "$NV/slupdatepatch.cpp" "$NV/slupdateverify.cpp" -lcrypto -lz 2>"$T/cc.log"; then
   if grep -q "boost/json" "$T/cc.log"; then echo "SKIP: Boost.JSON headers not found (set BOOST_INCLUDE)"; exit 0; fi
   cat "$T/cc.log" >&2; exit 1
 fi

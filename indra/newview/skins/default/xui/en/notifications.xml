@@ -15635,21 +15635,81 @@ You can find them again any time under Help &gt; Mochi Help.
    icon="notify.tga"
    name="UpdateAvailable"
    type="notify">
-[APP_NAME] [VERSION] is available. You have [CURRENT].
+[APP_NAME] [VERSION] ([LANE] lane) is available. Installed: [CURRENT].
+
+[CHANGELOG]
     <tag>confirm</tag>
     <form name="form">
       <button
        index="0"
-       name="ReleaseNotes"
-       text="Release notes"/>
-      <button
-       index="1"
        name="Download"
        text="Download"/>
+      <button
+       index="1"
+       name="Later"
+       text="Later"/>
       <button
        index="2"
        name="Skip"
        text="Skip this version"/>
+      <button
+       index="3"
+       name="ReleaseNotes"
+       text="Full changelog"/>
+    </form>
+  </notification>
+
+  <notification
+   icon="notify.tga"
+   name="UpdateAvailablePatch"
+   type="notify">
+[APP_NAME] [VERSION] ([LANE] lane) is available. Installed: [CURRENT].
+
+[CHANGELOG]
+    <tag>confirm</tag>
+    <form name="form">
+      <button
+       index="0"
+       name="Update"
+       text="Update"/>
+      <button
+       index="1"
+       name="Later"
+       text="Later"/>
+      <button
+       index="2"
+       name="Skip"
+       text="Skip this version"/>
+      <button
+       index="3"
+       name="ReleaseNotes"
+       text="Full changelog"/>
+    </form>
+  </notification>
+
+  <notification
+   icon="notify.tga"
+   name="UpdateDownloading"
+   type="notify">
+Downloading and verifying [APP_NAME] [VERSION] update patch...
+    <tag>info</tag>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="UpdateDownloadFailed"
+   type="alertmodal">
+Could not download the [APP_NAME] [VERSION] update patch. Check your connection or open the releases page to download manually.
+    <tag>fail</tag>
+    <form name="form">
+      <button
+       index="0"
+       name="OpenReleases"
+       text="Open releases"/>
+      <button
+       index="1"
+       name="Close"
+       text="Close"/>
     </form>
   </notification>
 
@@ -15657,17 +15717,63 @@ You can find them again any time under Help &gt; Mochi Help.
    icon="notify.tga"
    name="UpdateStaged"
    type="notify">
-[APP_NAME] [VERSION] has been downloaded and verified. It will be installed the next time you start [APP_NAME].
+[APP_NAME] [VERSION] ([SUMMARY]) is verified and ready to install.
+
+[CHANGELOG]
     <tag>confirm</tag>
     <form name="form">
       <button
        index="0"
-       name="OK"
-       text="OK"/>
+       name="RestartNow"
+       text="Restart and update"/>
       <button
        index="1"
+       name="InstallNextStart"
+       text="Install next start"/>
+      <button
+       index="2"
+       name="Later"
+       text="Later"/>
+      <button
+       index="3"
        name="DontInstall"
-       text="Don't install this version"/>
+       text="Skip this version"/>
+      <button
+       index="4"
+       name="ReleaseNotes"
+       text="Full changelog"/>
+    </form>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="UpdateStagedModal"
+   type="alertmodal">
+[APP_NAME] [VERSION] ([SUMMARY]) is verified and ready to install.
+
+[CHANGELOG]
+    <tag>confirm</tag>
+    <form name="form">
+      <button
+       index="0"
+       name="RestartNow"
+       text="Restart and update"/>
+      <button
+       index="1"
+       name="InstallNextStart"
+       text="Install next start"/>
+      <button
+       index="2"
+       name="Later"
+       text="Later"/>
+      <button
+       index="3"
+       name="DontInstall"
+       text="Skip this version"/>
+      <button
+       index="4"
+       name="ReleaseNotes"
+       text="Full changelog"/>
     </form>
   </notification>
 
@@ -15675,23 +15781,61 @@ You can find them again any time under Help &gt; Mochi Help.
    icon="alertmodal.tga"
    name="UpdateAvailableModal"
    type="alertmodal">
-[APP_NAME] [VERSION] is available. You have [CURRENT].
+[APP_NAME] [VERSION] ([LANE] lane) is available. Installed: [CURRENT].
+
+[CHANGELOG]
     <tag>confirm</tag>
     <form name="form">
       <button
        index="0"
-       name="ReleaseNotes"
-       text="Release notes"/>
-      <button
-       index="1"
        name="Download"
        text="Download"/>
+      <button
+       index="1"
+       name="Later"
+       text="Later"/>
       <button
        index="2"
        name="Skip"
        text="Skip this version"/>
       <button
        index="3"
+       name="ReleaseNotes"
+       text="Full changelog"/>
+      <button
+       index="4"
+       name="Close"
+       text="Close"/>
+    </form>
+  </notification>
+
+  <notification
+   icon="alertmodal.tga"
+   name="UpdateAvailablePatchModal"
+   type="alertmodal">
+[APP_NAME] [VERSION] ([LANE] lane) is available. Installed: [CURRENT].
+
+[CHANGELOG]
+    <tag>confirm</tag>
+    <form name="form">
+      <button
+       index="0"
+       name="Update"
+       text="Update"/>
+      <button
+       index="1"
+       name="Later"
+       text="Later"/>
+      <button
+       index="2"
+       name="Skip"
+       text="Skip this version"/>
+      <button
+       index="3"
+       name="ReleaseNotes"
+       text="Full changelog"/>
+      <button
+       index="4"
        name="Close"
        text="Close"/>
     </form>
@@ -15748,7 +15892,7 @@ You're up to date ([CURRENT]).
    icon="alertmodal.tga"
    name="UpdateCheckFailed"
    type="alertmodal">
-Couldn't check for updates. Please try again later, or see https://slipstreamviewer.org/ for the newest version.
+Couldn't check for updates. Try again later, or open https://github.com/MikanRascal/MochiViewer/releases.
     <tag>fail</tag>
     <usetemplate
      name="okbutton"

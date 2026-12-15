@@ -47,14 +47,16 @@ PRERELEASE=true
 # Test builds: the CI run number (when there is one) + commit identify the artifact.
 RUN="${GITHUB_RUN_NUMBER:-}"
 LABEL="${VERSION}.0${RUN:+-r$RUN}-${SHORT}"
-if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(beta|mochi)\.([0-9]+))?$ ]]; then
+if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(matcha|beta|rc|mochi)\.([0-9]+))?$ ]]; then
   TAG_VERSION="${BASH_REMATCH[1]}"
   if [ "$TAG_VERSION" != "$VERSION" ]; then
     echo "version.sh: tag $TAG does not match VIEWER_VERSION.txt ($VERSION); run 'make version-bump VERSION=$TAG_VERSION' and commit" >&2
     exit 1
   fi
   if [ -n "${BASH_REMATCH[2]}" ]; then
-    if [ "${BASH_REMATCH[3]}" = "beta" ]; then
+    if [ "${BASH_REMATCH[3]}" = "matcha" ] || [ "${BASH_REMATCH[3]}" = "rc" ]; then
+      KIND=matcha
+    elif [ "${BASH_REMATCH[3]}" = "beta" ]; then
       KIND=beta
     else
       KIND=release
@@ -63,8 +65,8 @@ if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(beta|mochi)\.([0-9]+))?$ ]]; then
     BUILD="${BASH_REMATCH[4]}"
   else
     KIND=release; PRERELEASE=false
-    # One past this version's last beta (tags are fetched with the checkout).
-    LAST=$(git -C "$ROOT" tag -l "v${VERSION}-beta.*" | sed -E 's/.*-beta\.//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+    # One past this version's last matcha/beta/rc pre-release (tags are fetched with the checkout).
+    LAST=$(git -C "$ROOT" tag -l "v${VERSION}-*" | sed -nE 's/.*-(matcha|beta|rc)\.([0-9]+)$/\2/p' | sort -n | tail -1 || true)
     BUILD=$(( ${LAST:-0} + 1 ))
   fi
   LABEL="${TAG#v}"
@@ -80,15 +82,17 @@ elif [[ "$TAG" =~ ^jetstream-([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]]; then
   BUILD="${BASH_REMATCH[2]}"
   LABEL="${VERSION}-jetstream.${BUILD}"
 elif [[ "$TAG" =~ ^v[0-9] ]]; then
-  echo "version.sh: tag $TAG is not vX.Y.Z or vX.Y.Z-beta.N" >&2
+  echo "version.sh: tag $TAG is not vX.Y.Z or vX.Y.Z-(matcha|beta|rc).N" >&2
   exit 1
 fi
 
+LANE="stable"
 case "$KIND" in
-  release) CHANNEL="$CHANNEL_BASE Release" ;;
-  beta)    CHANNEL="$CHANNEL_BASE Beta" ;;
-  jetstream) CHANNEL="$CHANNEL_BASE Jetstream" ;;
-  *)       CHANNEL="$CHANNEL_BASE Test" ;;
+  release)   CHANNEL="$CHANNEL_BASE Release";   LANE="stable" ;;
+  matcha)    CHANNEL="$CHANNEL_BASE Matcha";    LANE="matcha" ;;
+  beta)      CHANNEL="$CHANNEL_BASE Beta";      LANE="matcha" ;;
+  jetstream) CHANNEL="$CHANNEL_BASE Jetstream"; LANE="matcha" ;;
+  *)         CHANNEL="$CHANNEL_BASE Test";      LANE="matcha" ;;
 esac
 
 echo "VERSION=$VERSION"
@@ -96,6 +100,7 @@ echo "BUILD=$BUILD"
 echo "FULL_VERSION=$VERSION.$BUILD"
 echo "CHANNEL=$CHANNEL"
 echo "KIND=$KIND"
+echo "LANE=$LANE"
 echo "PRERELEASE=$PRERELEASE"
 echo "LABEL=$LABEL"
 echo "ARTIFACT_BASE=${ARTIFACT_PREFIX}_${LABEL}"

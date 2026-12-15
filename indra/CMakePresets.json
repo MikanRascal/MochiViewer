@@ -57,6 +57,7 @@
         "USE_DISCORD": "OFF",
         "USE_FMODSTUDIO": "OFF",
         "USE_KDU": "OFF",
+        "USE_PNJ2K": "OFF",
         "USE_OPENAL": "ON",
         "USE_SDL_WINDOW": "ON",
         "LL_TESTS": "OFF",

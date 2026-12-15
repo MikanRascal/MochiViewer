@@ -27960,6 +27960,7 @@ void LLCleanRendererVK::selectProjShadows(const LLVKWorldFrame& wf)
         }
         ps.tan[0] = v_tan[0]; ps.tan[1] = v_tan[1];
         ps.pos[0] = v_apex[0]; ps.pos[1] = v_apex[1]; ps.pos[2] = v_apex[2];
+        ps.ctr[0] = v_ctr[0];  ps.ctr[1] = v_ctr[1];  ps.ctr[2] = v_ctr[2];
         ps.radius = v_rad;
 
         const uint32_t s = (uint32_t)slot_of[k];
@@ -28117,6 +28118,19 @@ void LLCleanRendererVK::invalidateProjShadows()
         {
             for (ProjSlot& ps : mProjSlots) ps.dirty = true;
             mProjSplitWas = mProjSplit;
+        }
+    }
+    // Own-fixture exclusion threshold change re-renders cached projector tiles.
+    {
+        float fix_size = 1.5f;
+#if defined(LL_HAS_CLEAN_PIPELINE)
+        static LLCachedControl<F32> s_fix(gSavedSettings, "RenderVKReSTIRFixtureSize", 1.5f);
+        fix_size = std::max((float)(F32)s_fix, 0.f);
+#endif
+        if (fix_size != mProjFixtureSizePrev)
+        {
+            for (ProjSlot& ps : mProjSlots) ps.dirty = true;
+            mProjFixtureSizePrev = fix_size;
         }
     }
     const size_t nd = mProjSplit ? gVKDynSpheres.size() / 4 : 0;
@@ -28516,11 +28530,14 @@ void LLCleanRendererVK::recordProjShadows(VkCommandBuffer cmd, const VKCullPush&
     // #567: projector tiles cull sub-texel casters like the cascades (same setting; the
     // cascade cull's own test was dead until the unpadded-extent fix in casterOk).
     float proj_min_texels = 1.f;
+    float proj_fix_max = 1.5f;
 #if defined(LL_HAS_CLEAN_PIPELINE)
     {
         static LLCachedControl<bool> s_cc(gSavedSettings, "RenderVKShadowCasterCull", true);
         static LLCachedControl<F32>  s_mt(gSavedSettings, "RenderVKShadowMinCasterTexels", 1.f);
+        static LLCachedControl<F32>  s_fx(gSavedSettings, "RenderVKReSTIRFixtureSize", 1.5f);
         proj_min_texels = (bool)s_cc ? llmax((F32)s_mt, 0.f) : 0.f;
+        proj_fix_max = std::max((float)(F32)s_fx, 0.f);
     }
 #endif
     uint32_t n_static = 0;
@@ -28668,6 +28685,16 @@ void LLCleanRendererVK::recordProjShadows(VkCommandBuffer cmd, const VKCullPush&
                               / std::sqrt(1.f + ps.tan[0] * ps.tan[0] + ps.tan[1] * ps.tan[1]);
                 cp.probe_near = ps.pos[0]; cp.probe_far = ps.pos[1]; cp.probe_lod_scale = ps.pos[2];
                 std::memcpy(&cp.probe_face, &k, sizeof(k));
+            }
+            // Own-fixture exclusion (clean_cull.comp projFixtureSkip): pack the light prim center
+            // and max fixture extent into the unused pass-0 skin-cache / rig-off fields.
+            if (proj_fix_max > 0.f)
+            {
+                cp.flags |= kCullProjFixture;
+                std::memcpy(&cp.cache_base, &ps.ctr[0], sizeof(float));
+                std::memcpy(&cp.cache_cap, &ps.ctr[1], sizeof(float));
+                std::memcpy(&cp.cache_epoch, &ps.ctr[2], sizeof(float));
+                std::memcpy(&cp.rig_off_cap, &proj_fix_max, sizeof(float));
             }
             std::memcpy(cp.frustum_planes, ps.planes, sizeof(cp.frustum_planes));
             return cp;
@@ -28826,6 +28853,7 @@ void LLCleanRendererVK::recordProjShadows(VkCommandBuffer cmd, const VKCullPush&
             if (!box_ok) for (int k = 0; k < 3; ++k) { mn[k] = -1e7f; mx[k] = 1e7f; }
             VKCullPush cu = cullBase;
             cu.hud_pass = 3; cu.skin_count = 0; cu.cascade = 4;
+            cu.flags &= ~kCullProjFixture;
             if (mProjSplit) cu.flags |= kShadowSplitStatic;
             if (cull_diag) cu.flags |= 0x80000000u;
             cu.phase = 0u;

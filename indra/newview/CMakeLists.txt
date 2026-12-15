@@ -268,6 +268,7 @@ set(viewer_SOURCE_FILES
     slswim.cpp
     sltoolscenepicker.cpp
     slupdateapply.cpp
+    slupdatepatch.cpp
     sltelemetry.cpp
     sltelemetryreport.cpp
     llfloatersltelemetry.cpp
@@ -1319,6 +1320,7 @@ set(viewer_HEADER_FILES
     slswim.h
     sltoolscenepicker.h
     slupdateapply.h
+    slupdatepatch.h
     sltelemetry.h
     sltelemetrycore.h
     sltelemetryqueue.h
@@ -2538,6 +2540,7 @@ set_source_files_properties(
 set_source_files_properties(
     slupdateverify.cpp
     slupdateapply.cpp
+    slupdatepatch.cpp
     PROPERTIES SKIP_PRECOMPILE_HEADERS TRUE)
 # Certificate revocation (CRLSet / distrust list / CRX3): std, OpenSSL, zlib and Boost.JSON
 # only, also built standalone by scripts/revocation/test_revocation.sh.
@@ -3098,7 +3101,6 @@ if (WINDOWS)
       # The following commented dependencies are determined variably at build time. Can't do this here.
       app_settings/message.xml
       ${CMAKE_SOURCE_DIR}/../scripts/messages/message_template.msg
-      ${SHARED_LIB_STAGING_DIR}/openjp2.dll
       ${SHARED_LIB_STAGING_DIR}/llwebrtc.dll
       ${PREBUILT_INSTALL_DIR}/ca-bundle.crt
       ${CMAKE_CURRENT_SOURCE_DIR}/licenses-win32.txt
@@ -3108,6 +3110,12 @@ if (WINDOWS)
       media_plugin_cef
       media_plugin_libvlc
       )
+
+    if (NOT USE_PNJ2K)
+      list(APPEND COPY_INPUT_DEPENDENCIES
+           ${SHARED_LIB_STAGING_DIR}/openjp2.dll
+          )
+    endif ()
 
     if (TARGET ll::openal)
       list(APPEND COPY_INPUT_DEPENDENCIES
@@ -3152,7 +3160,12 @@ if (WINDOWS)
             FOLDER "BuildUtils"
             )
 
-    add_dependencies(${VIEWER_BINARY_NAME} stage_third_party_libs llcommon llwebrtc copy_w_viewer_manifest)
+    add_executable(mochi_updater WIN32 mochi_updater_win.cpp)
+    set_target_properties(mochi_updater PROPERTIES
+        OUTPUT_NAME "mochi_updater"
+        LINK_FLAGS "/ENTRY:wmainCRTStartup /SUBSYSTEM:WINDOWS")
+    target_link_libraries(mochi_updater PRIVATE advapi32)
+    add_dependencies(${VIEWER_BINARY_NAME} stage_third_party_libs llcommon llwebrtc copy_w_viewer_manifest mochi_updater)
 
     # Useful for remote debugging or profiling if set to target a shared drive. for example, brad sets it to "dist/secondlife" to deploy under
     # the build tree (and then I share that directory) or "f:/dist/secondlife" to deploy to a network mounted drive (although this can be slow).

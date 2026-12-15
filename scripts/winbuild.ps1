@@ -104,11 +104,16 @@ try {
     $venvBin = Split-Path -Parent $venvPy
     $extraPaths += $venvBin
 
+    $cargoBin = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME "bin" } else { Join-Path $env:USERPROFILE ".cargo\bin" }
+    if (Test-Path (Join-Path $cargoBin "cargo.exe")) {
+        $extraPaths += $cargoBin
+    }
+
     $env:PATH = (($extraPaths -join ";") + ";" + $env:PATH)
     $env:PYTHON = $venvPy
     $env:PYTHONUTF8 = "1"
 
-    foreach ($tool in @("cmake", "ninja", "clang-cl", "lld-link", "llvm-lib", "glslc", "glslangValidator")) {
+    foreach ($tool in @("cmake", "ninja", "clang-cl", "lld-link", "llvm-lib", "glslc", "glslangValidator", "cargo")) {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
             throw "Required tool '$tool' not found on PATH."
         }
@@ -138,6 +143,9 @@ try {
         )
         if ($env:SL_3P_CACHE) {
             $cmakeArgs += "-DSL_3P_CACHE=$env:SL_3P_CACHE"
+        }
+        if ($env:UPDATE_PUBKEY_HEX) {
+            $cmakeArgs += "-DUPDATE_PUBKEY_HEX=$env:UPDATE_PUBKEY_HEX"
         }
         & cmake @cmakeArgs
         if ($LASTEXITCODE -ne 0) {

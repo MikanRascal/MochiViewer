@@ -1,7 +1,8 @@
 /**
  * @file slupdatechecker.h
- * @brief Update check (#293, phase 1): reads the channel's update feed on
- *        slipstreamviewer.org and offers a newer build in a notification.
+ * @brief Update check (#293): reads the selected lane's update feed (Stable / Matcha),
+ *        presents the changelog with Update / Later (defer) / Skip actions, and hands
+ *        signed delta manifests to SLUpdater.
  *
  * $LicenseInfo:firstyear=2026&license=viewerlgpl$
  * Slipstream Viewer Source Code
@@ -26,40 +27,31 @@
 #ifndef SL_SLUPDATECHECKER_H
 #define SL_SLUPDATECHECKER_H
 
-// The feed is a small static JSON file (UpdateCheckURLRelease / UpdateCheckURLBeta,
-// format in the website repo's README, "Update feeds"), fetched with a plain GET: no
-// cookies, IDs or user data. Release builds read the release feed (or the beta feed when
-// UpdaterWillingToTest is on), Beta builds the beta feed (which also carries finals);
-// Test/local builds never check on their own.
-// Nothing is downloaded or run: the notice only opens the release notes or the download
-// link in the browser. Signature verification of the feed is phase 2.
+#include <string>
+
 namespace SLUpdateChecker
 {
-    // Seconds after login before the first scheduled check, and between checks.
     constexpr double FIRST_CHECK_DELAY = 20.0;
     constexpr double CHECK_INTERVAL = 24.0 * 60.0 * 60.0;
 
-    // Call every frame from LLAppViewer::idle(); cheap. Once logged in, runs the
-    // scheduled check (UpdateCheckEnabled, not on Test builds) every CHECK_INTERVAL.
     void idle();
-
-    // Help > Check for updates / Preferences "Check now": always answers, with the
-    // update notice (even for a skipped version), "you're up to date" or "couldn't check".
     void checkNow();
-
-    // First launch on a new version (UpdaterShowReleaseNotes): opens the update feed's
-    // notes_url when the feed describes the running build, else the release notes page
-    // listing every version. Failures are logged, never silent.
     void showReleaseNotes();
 
-    // Release (not Beta / Test) build: only these choose between the release and beta
-    // feeds (UpdaterWillingToTest); everything else always reads the beta feed.
     bool isReleaseBuild();
 
-    // Feed key of the installer that matches how this copy was installed ("windows_setup"
-    // for the NSIS installer, "linux_tarball" for the tarball), nullptr for everything the
-    // auto-updater must leave alone (zip, Flatpak, deb, AUR).
+    // Effective update lane: "stable" or "matcha".
+    std::string selectedLane();
+
+    // Defers automatic update notifications for `hours` hours.
+    void deferUpdates(unsigned int hours = 24);
+
+    // Feed key of the full installer fallback ("windows_setup" / "linux_tarball"), or nullptr.
     const char* installArtifactKey();
+
+    // True when this install is a Windows NSIS or portable ZIP install (both support delta patching).
+    bool isPatchableWindowsInstall();
+
     // Closed usage-statistics enum; never an install path or package label.
     const char* installKindName();
 }

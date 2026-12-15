@@ -436,6 +436,7 @@ inline const ChoiceSource kChoiceSources[] = {
  {"PreferredBrowserBehavior", "Use the default system browser for all links\nUse the built-in browser for Second Life links only\nUse the built-in browser for all links", "0\n1\n2", false},
  {"Socks5AuthType", "No Authentication\nUsername/Password", "None\nUserPass", false},
  {"HttpProxyType", "Do not proxy\nUse HTTP Proxy\nUse SOCKS 5 Proxy", "None\nWeb\nSocks", false},
+ {"UpdateLane", "Stable\nMatcha", "stable\nmatcha", false},
  {"RenderQualityPerformance", "0\n1\n2\n3\n4\n5\n6", "0\n1\n2\n3\n4\n5\n6", true},
  {"TuningFPSStrategy", "Avatars Only\nAvatars and World\nWorld Only", "0\n1\n2", false},
  {"KeepAutoTuneLock", "This login session only\nFuture login sessions", "0\n1", false},

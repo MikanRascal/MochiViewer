@@ -135,7 +135,7 @@ LLVersionInfo::ViewerMaturity LLVersionInfo::getViewerMaturity() const
     std::string channel = getChannel();
 
     static const boost::regex is_test_channel("\\bTest\\b");
-    static const boost::regex is_beta_channel("\\b(Beta|Develop|Jetstream)\\b");  // Develop and Jetstream (builds from main every 6 hours) count as Beta
+    static const boost::regex is_beta_channel("\\b(Beta|Matcha|Develop|Jetstream)\\b");  // Matcha, Beta, Develop, Jetstream count as pre-release lanes
     static const boost::regex is_project_channel("\\bProject\\b");
     static const boost::regex is_release_channel("\\bRelease\\b");
 
