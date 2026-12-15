@@ -1,5 +1,28 @@
 # Mochi Viewer Changelog
 
+## v1.10.0-matcha.1 (2026-12-16)
+
+### Graphics Upgrades (CORTAO, Raster Point Shadows, Glossy SSR, Water Optical FX, Rain FX) & Alpha-Hair / Lighting Fixes
+- **CORTAO screen-space ambient occlusion (`RenderVKAOMethod = 3`, opt-in; `clean_cortao_prepass.comp`, `clean_cortao_main.comp`, `llcleancortaolut.h`, `llcleanrenderervk.{h,cpp}`, `regen_world_spv.py`):**
+  - Added barrier-free 8-mip `R32_UINT` packed `(linearDepth, octNormal)` CORTAO with precomputed LUT, aliasing `mAoZ` (`0 MB` net VRAM delta) and handling temporal ping-pong descriptor updates across live DLSS quality switches (`2.3-2.9x` faster than GTAO on Raster, `2.5x` on Ultra; `0` Vulkan core and sync validation errors).
+- **Raster shadow consistency & zero-VRAM point-light cube shadows (`RenderVKPointShadowMaps`; `llcleanprojstochvk.cpp`, `llcleanrenderervk.{h,cpp}`, `clean_deferred_light.comp`, `clean_cull.comp`, `2 - Mid Fast Raster.xml`):**
+  - Packed 6-face point-light cube shadow maps into the existing projector shadow atlas (`0 MB` extra VRAM), raised `RenderVKProjShadowMax` to `16` on `2 - Mid Fast Raster`, added foreground/avatar light priority scoring, and raised point-cube `near_d` clamping (`0.25 -> 0.55 m`) to match RT `SH_SPHERE` and remove rectangular floor shadow cutoffs.
+- **Glossy & rough Raster SSR (`RenderVKSSRQuality = 0/1/2`; `clean_surface_light.glsl`, `clean_deferred_light.comp`, `clean_frame_info.glsl`, `llcleanrenderervk.cpp`):**
+  - Added opt-in glossy and rough screen-space reflection quality tiers, gated off avatar skin when `rough > 0.10` / `gloss < 0.90`.
+- **Water optical effects & shoreline rendering fixes (`RenderVKWaterOpticalFX`; `clean_water.frag`, `clean_water_fx.glsl`, `clean_draw.frag`, `clean_vis_shade.comp`, `floater_water_options.xml`):**
+  - Added wave-crest subsurface scattering and shallow chromatic dispersion, replaced the solid white coastline foam band with lacy noise-broken foam, and replaced wavy chrome wet-beach reflections with smooth exponential dielectric wet sand (`F0 = 0.035`).
+- **Reflective/refractive falling rain (`RenderVKWeatherRainFX = 0/1/2`) & wet avatar skin hygiene (`clean_weather.{vert,frag}`, `clean_weather_common.glsl`, `clean_weather_surface.glsl`, `clean_draw.frag`, `llcleanweathervk.{h,cpp}`):**
+  - Upgraded falling rain streaks to pixel-clamped thin streaks (`1.35-2.60 px`), Garg-Nayar specular glints, and `< 15 m` dual-tap scene refraction with Fresnel reflection (`~0.043 ms` on Raster).
+  - Moved `s.skin` detection before `weatherSurface()` and capped `weatherWetAvatar()` specular/wetness on avatar skin and hair to eliminate mirror sky-reflection blobs on wet faces.
+- **Alpha-blended hair bangs lighting/AO parity & daytime sky GI chromatic adaptation (`llcleanrenderervk.cpp`, `clean_deferred_light.comp`, `clean_draw_common.glsl`, `clean_surface_light.glsl`, `clean_draw.frag`, `clean_bs_volume.frag`):**
+  - Gated `mBsFrontNow` on RT-shadowed frames when Pass 14 `mRtFwdNow` / `blendFrontLightOn()` is unavailable so Stage C routes through ray-traced `BsVolumeRt` instead of shading unshadowed; added a relaxed closest-depth 4x4 fallback (`0.15 * vz + 0.25 m`) in `deferXluLightIn`/`deferXluLocalVis` and replaced unshadowed `1.0` XLU sun/local miss fallbacks with `0.0`.
+  - Added proximity-gated `aoSampleCore` (`uAO[1]` opaque surface plane distance `< 14 cm`) shared by Stage C and Stage D so surface-hugging hair bangs, eyelashes, and decals match opaque GTAO/CORTAO occlusion while floating glass stays at `1.0`.
+  - Switched Stage D cold-GI sky occlusion (`clean_bs_volume.frag`) to `RT_MASK_SHADOW` with solid-core mover blend filtering (`g_bs_mover_filter = 3u`).
+  - Added energy-preserving sky-miss chromatic adaptation (`giAdaptSky`) in `clean_deferred_light.comp` and `clean_bs_volume.frag` to eliminate daytime blue/cyan tint on skin and hair.
+- **Unfocused benchmark rendering, unified 11-bay synthetic suite & preferences UI (`slbench.{h,cpp}`, `llappviewer.cpp`, `scripts/bench/alpha_suite.py`, `scripts/bench/sl_capture_core.py`, `settings.xml`, preferences XUI & catalog):**
+  - Bypassed background FPS throttling and pause during active `--bench` replays while flagging hidden/minimized frames as unfocused.
+  - Expanded `scripts/bench/alpha_suite.py` to a single-launch 11-bay suite covering `avatar_on_light`, `gfx_upgrade` (CORTAO + SSR), `water_optical`, and `rain_fx` (`82/82` assertions passing across `raster`, `high_rt`, and `ultra`, `unfocused_frames == 0`), and wired all new graphics settings into Preferences XUI, tip cards, and the preferences catalog.
+
 ## v1.9.0 (2026-12-15)
 
 ### Rigged Pipeline, Two-Phase Hi-Z Culling, Denoiser & Shadow Overhaul, Dead Subsystem Removal
