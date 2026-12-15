@@ -450,7 +450,7 @@ void main()
     {
         v_flags |= 32768u;
     }
-    v_akdraw       = uint(gl_DrawIDARB);   // #1147
+    v_akdraw       = ((g_draw_push.pad0 & 16u) != 0u) ? uint(gl_InstanceIndex) : uint(gl_DrawIDARB);   // #1147 / VisBuf occl2 stream 0
     rezfxRigOutputs(inst.flags, rz_src, rz_tc, v_rez, v_rez_box);   // <GMDX>
 #endif
 #elif defined(CLEAN_VISBUF)

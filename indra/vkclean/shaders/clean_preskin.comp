@@ -236,6 +236,7 @@ void main()
         s_box[3] = 0u; s_box[4] = 0u; s_box[5] = 0u;
         s_prev_diff = 0u;
     }
+    barrier();
     // (#822) Stage the palette (the chunk's vertex count is workgroup-uniform: so is the branch,
     // and the barrier below -- shared with the box init -- is reached by every lane).
     // When u_prev == 1, detect bit-identical current vs previous palettes during the same pass

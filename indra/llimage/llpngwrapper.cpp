@@ -290,7 +290,7 @@ void LLPngWrapper::updateMetaData()
 
 // Method to write raw image into PNG at dest. The raw scanline begins
 // at the bottom of the image per SecondLife conventions.
-bool LLPngWrapper::writePng(const LLImageRaw* rawImage, U8* dest, size_t destSize)
+bool LLPngWrapper::writePng(const LLImageRaw* rawImage, U8* dest, size_t destSize, bool fast)
 {
     try
     {
@@ -347,6 +347,11 @@ bool LLPngWrapper::writePng(const LLImageRaw* rawImage, U8* dest, size_t destSiz
         png_set_IHDR(mWritePngPtr, mWriteInfoPtr, mWidth, mHeight,
             mBitDepth, mColorType, mInterlaceType,
             mCompressionType, mFilterMethod);
+        if (fast)
+        {
+            png_set_compression_level(mWritePngPtr, 1);
+            png_set_filter(mWritePngPtr, 0, PNG_FILTER_SUB);
+        }
 
         // Get data and compute row size
         const U8* data = rawImage->getData();

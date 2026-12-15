@@ -24,6 +24,7 @@
 #include "llenvironment.h"
 #include "llframetimer.h"
 #include "llimagepng.h"
+#include "llpngwrapper.h"
 #include "llsdserialize.h"
 #include "lltexturedata.h"
 #include "lltimer.h"
@@ -36,12 +37,14 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <new>
+#include <thread>
 
 using namespace SLBenchScene;
 
@@ -1111,25 +1114,86 @@ void SLBenchCapture::writeAll(Data* data_ptr, std::string dir, U32 format_versio
 
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(dir) / "textures", ec);
-    U32 tex_written = 0;
-    U32 tex_index = 0;
-    for (const Texture& t : d.textures)
+    struct TexWriteOut
     {
-        if (write_cancel && write_cancel->load())
+        bool ok = false;
+        std::string rel;
+        U64 bytes = 0;
+        std::string xxh64;
+    };
+    const size_t ntex = d.textures.size();
+    std::vector<TexWriteOut> tex_out(ntex);
+    std::atomic<size_t> next_idx{ 0 };
+    std::atomic<U32> done_cnt{ 0 };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nworkers = ntex == 0 ? 0 : std::min<size_t>(ntex, std::clamp<size_t>(hw ? hw : 4u, 1u, 12u));
+    auto texWorker = [&]()
+    {
+        std::vector<U8> buf;
+        while (true)
         {
-            fail("aborted");
-            return;
+            if (write_cancel && write_cancel->load(std::memory_order_relaxed)) return;
+            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= ntex) return;
+            const Texture& t = d.textures[i];
+            const LLImageRaw* raw = t.raw.get();
+            if (raw && raw->getData() && raw->getWidth() > 0 && raw->getHeight() > 0)
+            {
+                const size_t raw_bytes = (size_t)raw->getWidth() * (size_t)raw->getHeight() * (size_t)raw->getComponents();
+                const size_t cap = std::min<size_t>(raw_bytes + raw_bytes / 8u + (size_t)raw->getHeight() + 65536u,
+                                                    (size_t)std::numeric_limits<S32>::max());
+                if (buf.size() < cap) buf.resize(cap);
+                LLPngWrapper png;
+                if (png.writePng(raw, buf.data(), buf.size(), true))
+                {
+                    const U32 enc_size = png.getFinalSize();
+                    const std::string rel = "textures/" + t.id.asString() + ".png";
+                    const std::string path = dir + "/" + rel;
+                    FILE* f = std::fopen(path.c_str(), "wb");
+                    if (f)
+                    {
+                        bool ok = (enc_size == 0u || std::fwrite(buf.data(), 1, enc_size, f) == enc_size);
+                        ok = (std::fclose(f) == 0) && ok;
+                        if (ok)
+                        {
+                            HBXXH64 h;
+                            h.update(buf.data(), enc_size);
+                            tex_out[i].ok = true;
+                            tex_out[i].rel = rel;
+                            tex_out[i].bytes = enc_size;
+                            tex_out[i].xxh64 = hex64(h.digest());
+                        }
+                    }
+                }
+            }
+            const U32 dnow = done_cnt.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (write_done) write_done->store(dnow, std::memory_order_relaxed);
         }
-        ++tex_index;
-        if (write_done) write_done->store(tex_index);
-        const std::string rel = "textures/" + t.id.asString() + ".png";
-        const std::string path = dir + "/" + rel;
-        LLPointer<LLImagePNG> png = new LLImagePNG();
-        if (!png->encode(t.raw.get(), 0.f) || !png->save(path)) continue;   // left out (manifest has no entry)
+    };
+    if (nworkers <= 1)
+    {
+        if (nworkers == 1) texWorker();
+    }
+    else
+    {
+        std::vector<std::thread> pool;
+        pool.reserve(nworkers);
+        for (size_t w = 0; w < nworkers; ++w) pool.emplace_back(texWorker);
+        for (auto& th : pool) th.join();
+    }
+    if (write_cancel && write_cancel->load())
+    {
+        fail("aborted");
+        return;
+    }
+    U32 tex_written = 0;
+    for (size_t i = 0; i < ntex; ++i)
+    {
+        if (!tex_out[i].ok) continue;
         boost::json::object fo;
-        fo["bytes"] = (U64)png->getDataSize();
-        fo["xxh64"] = fileDigest(path);
-        files[rel] = std::move(fo);
+        fo["bytes"] = tex_out[i].bytes;
+        fo["xxh64"] = tex_out[i].xxh64;
+        files[tex_out[i].rel] = std::move(fo);
         ++tex_written;
     }
 

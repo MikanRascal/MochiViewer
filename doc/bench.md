@@ -318,7 +318,7 @@ By default (`--scenes all`), 6 isolated bays are stacked vertically inside one c
 `Z = 50, 700, 1350, 2000, 2650, 3300 m` (`650 m` apart, `2.5x` past `RenderFarClip = 256 m`, with
 near-black matte closed studio shells around indoor lighting/leak bays). Each render profile
 (`raster`, `high_rt`, `ultra`, parsed directly from `indra/newview/app_settings/graphic/*.xml`) runs
-in a single viewer launch, capturing frozen stills, per-segment GPU timers, and 45 automated
+in a single viewer launch, capturing frozen stills, per-segment GPU timers, and 48 automated
 assertions:
 
     python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> --scenes all --profiles raster,high_rt,ultra

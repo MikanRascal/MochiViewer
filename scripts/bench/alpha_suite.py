@@ -576,7 +576,7 @@ def build_edge_scene(origin=None):
          "double_sided": True},
         {"name": "worn_ribbon", "base_color": [0.98, 0.45, 0.75, 0.55], "roughness": 0.45, "alpha_mode": "BLEND",
          "double_sided": True, "textures": {"base": "lace"}},
-        {"name": "lace_mask", "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.65, "alpha_mode": "MASK",
+        {"name": "lace_mask", "base_color": [1.0, 0.85, 0.15, 1.0], "roughness": 0.65, "alpha_mode": "MASK",
          "alpha_cutoff": 0.50, "double_sided": True, "textures": {"base": "lace"}},
         {"name": "lace_blend", "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.65, "alpha_mode": "BLEND",
          "double_sided": True, "textures": {"base": "lace"}},
@@ -605,7 +605,7 @@ def build_edge_scene(origin=None):
         "glow_zero_a": [make_grid_quad(10, 1, 1, False, 0.90, 0.85)],
         "clear_glint": [make_grid_quad(11, 2, 2, False, 0.95, 0.85)],
         "worn_ribbon": [make_grid_quad(12, 2, 2, False, 0.95, 0.85)],
-        "lace_mask": [make_grid_quad(13, 1, 1, False, 0.46, 0.85)],
+        "lace_mask": [make_grid_quad(13, 1, 1, True, 0.46, 0.85)],
         "lace_blend": [make_grid_quad(14, 1, 1, False, 0.46, 0.85)],
         "near_opq_fringe": [make_grid_quad(15, 2, 2, False, 0.95, 0.85)],
         "fullbright_neon": [make_grid_quad(16, 1, 1, False, 0.90, 0.85)],
@@ -686,8 +686,12 @@ def build_edge_scene(origin=None):
             objects.append({"name": f"{tname}_worn", "mesh": "worn_ribbon",
                             "matrix": translate(0.0, 0.0, 0.22), "worn_armature": ai, "worn_bone": 0, "double_sided": True})
         elif idx == 10:
+            # Left quad is RIGGED alpha-mask (mVisRigPipe[2..3]) with vivid gold albedo so any
+            # VisBuf + Occl2 stream-0 gl_DrawID/gl_InstanceIndex mismatch immediately falls back to
+            # wrong neutral static world materials and trips edge/rigged_mask_visbuf_occl2.
+            _, si = add_arm_skin(f"{tname}_mask", [tx, ty + 0.26, tz])
             objects.append({"name": f"{tname}_mask", "mesh": "lace_mask",
-                            "matrix": translate(tx, ty + 0.26, tz) @ rot_f, "double_sided": True})
+                            "matrix": np.eye(4), "skin": si, "double_sided": True})
             objects.append({"name": f"{tname}_blend", "mesh": "lace_blend",
                             "matrix": translate(tx, ty - 0.26, tz) @ rot_f, "double_sided": True})
         elif idx == 11:
@@ -2187,6 +2191,17 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                             bchk["hidden_cut_red_excess"] = round(red_excess, 2)
                             record_assert(f"{prof}/edge/hidden_alphacut_invisible", red_excess < 12.0,
                                           f"red_minus_blue={red_excess:.2f}")
+                        r_rmask = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"],
+                                               bay_meta["tiles"]["11_mask_vs_blend_lace"]["corners"], w, h)
+                        if r_rmask:
+                            x0, y0, x1, y1 = r_rmask
+                            xm = (x0 + x1) // 2
+                            crop = im0[y0:y1, x0:max(x0 + 1, xm)].astype(np.float32)
+                            # Left half is rigged gold alpha-mask (1.0, 0.85, 0.15) over neutral checker.
+                            gold_excess = float(np.mean(0.5 * (crop[:, :, 0] + crop[:, :, 1]) - crop[:, :, 2]))
+                            bchk["rigged_mask_gold_excess"] = round(gold_excess, 2)
+                            record_assert(f"{prof}/edge/rigged_mask_visbuf_occl2", gold_excess >= 20.0,
+                                          f"gold_minus_blue={gold_excess:.2f}")
                     elif bay_name == "light_part" and all(k in bsegs for k in ("avboit_full", "sorted_ref")):
                         ia, isr = read_png_rgb(bsegs["avboit_full"]), read_png_rgb(bsegs["sorted_ref"])
                         h, w, _ = ia.shape
