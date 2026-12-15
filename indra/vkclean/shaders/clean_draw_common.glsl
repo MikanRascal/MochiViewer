@@ -1982,17 +1982,23 @@ vec3 ssrPrevNormal(vec2 tc)
 
 // Returns the hit's confidence (0 = miss): thickness margin * hit-normal facing * the
 // hit's distance from the screen border.
-float ssrTrace(vec3 position, vec3 reflection, out vec3 hitColor)
+float ssrTrace(vec3 position, vec3 reflection, float rough, out vec3 hitColor)
 {
-    const float iterationCount = ssr.params0.x;
+    const bool glossy = specSSRQuality() >= 1 && rough > 0.08;
+    const float roughT = smoothstep(0.08, 0.45, rough);
+    const float iterationCount = glossy
+        ? mix(ssr.params0.x, max(12.0, ssr.params0.x * 0.45), roughT)
+        : ssr.params0.x;
     const float rayStep = max(ssr.params0.y, 1e-3);
     const float distanceBias = max(ssr.params0.z, 1e-3);
     const float depthRejectBias = ssr.params0.w;
-    const float adaptiveStepMultiplier = max(ssr.params1.x, 1.0);
+    const float adaptiveStepMultiplier = glossy
+        ? mix(max(ssr.params1.x, 1.0), max(ssr.params1.x, 1.0) * 1.18, roughT)
+        : max(ssr.params1.x, 1.0);
     // Thickness the depth buffer is assumed to have: the DistanceBias floor, growing with
     // depth (a texel's depth span on an oblique surface ~ depth * pixel angle / slope).
     const float kThickPerZ = 0.03;
-    const int   kBisect = 8;          // per candidate crossing (the LL refinement budget)
+    const int   kBisect = (glossy && rough > 0.14) ? 4 : 8;
     const int   kMaxCandidates = 3;   // failed verifies before giving up (cost bound)
 
     hitColor = vec3(0.0);
@@ -2001,10 +2007,11 @@ float ssrTrace(vec3 position, vec3 reflection, out vec3 hitColor)
 
     const vec2 sz = vec2(textureSize(uPrevDepth, 0).xy);
     const vec2 originTc = ssrProject(position);
+    const float ign = shadowIGN(CLEAN_FRAG_XY);
 
     vec3  prevPos = position;
     float prevDelta = -1.0;           // the origin: on its surface, the ray leaves it (in front)
-    float stepLen = rayStep * (0.5 + shadowIGN(CLEAN_FRAG_XY));
+    float stepLen = rayStep * (0.5 + ign);
     int   candidates = 0;
 
     for (int i = 0; float(i) < iterationCount; ++i)
@@ -2055,10 +2062,35 @@ float ssrTrace(vec3 position, vec3 reflection, out vec3 hitColor)
                                * clamp(min(e.x, e.y) * 16.0, 0.0, 1.0);
                     if (conf > 0.0)
                     {
-                        // The depth texel's own colour (the colour sampler is linear: at
-                        // a silhouette it would blend in the background behind it).
-                        hitColor = textureLod(uPrevColor, vec3((floor(hiTc * sz) + 0.5) / sz, float(CLEAN_VIEW)),
-                                              0.0).rgb;   // (#1608: this view's layer)
+                        const vec2 baseUv = (floor(hiTc * sz) + 0.5) / sz;
+                        vec3 c0 = textureLod(uPrevColor, vec3((floor(hiTc * sz) + 0.5) / sz, float(CLEAN_VIEW)), 0.0).rgb;
+                        if (glossy)
+                        {
+                            // Depth-aware 4-tap rotated cone filter scaled by roughness and hit screen distance:
+                            // softens rough glossy reflections without bleeding across depth silhouettes.
+                            const float hitPx = length((hiTc - originTc) * sz);
+                            const float radPx = clamp(rough * rough * hitPx * 0.45, 0.0, 10.0);
+                            if (radPx > 0.75)
+                            {
+                                const float ang = ign * 6.2831853;
+                                const vec2 cs = vec2(cos(ang), sin(ang)) * (radPx / sz);
+                                const vec2 perp = vec2(-cs.y, cs.x);
+                                const float zTol = max(thickness * 2.5, 0.25);
+                                vec3 sum = c0;
+                                float wsum = 1.0;
+                                const vec2 offs[4] = vec2[4](cs, -cs, perp, -perp);
+                                [[dont_unroll]] for (int t = 0; t < 4; ++t)
+                                {
+                                    const vec2 tuv = clamp(baseUv + offs[t], vec2(0.5) / sz, vec2(1.0) - vec2(0.5) / sz);
+                                    const float tz = ssrLinearDepth(tuv);
+                                    const float wz = exp(-abs(tz - hiSceneZ) / zTol);
+                                    sum += textureLod(uPrevColor, vec3(tuv, float(CLEAN_VIEW)), 0.0).rgb * wz;
+                                    wsum += wz;
+                                }
+                                c0 = sum / wsum;
+                            }
+                        }
+                        hitColor = c0;
                         return conf;
                     }
                 }
@@ -2077,20 +2109,45 @@ float ssrTrace(vec3 position, vec3 reflection, out vec3 hitColor)
 // One tap, as LL's probe sampler calls it. Returns rgb + weight (confidence * vignette).
 vec4 ssrTap(vec3 P, vec3 N, float glossiness)
 {
+    const float rough = clamp(1.0 - glossiness, 0.0, 1.0);
+    const int ssrQ = specSSRQuality();
     vec3 viewPos = (ssr.views[CLEAN_VIEW].prev_view * vec4(P, 1.0)).xyz;
     vec3 n = normalize(mat3(ssr.views[CLEAN_VIEW].prev_view) * N);
     vec3 rayDirection = normalize(reflect(viewPos, n));
+
+    // Under temporal upscaling / TAA, apply a bounded GGX-scaled tangent perturbation on glossy surfaces.
+    if (ssrQ >= 1 && rough > 0.08 && ssr.taa_params.w > 0.5)
+    {
+        const vec2 jpx = CLEAN_FRAG_XY + 73.0 * (ssr.taa_jitter.xy + 0.5);
+        const float u1 = shadowIGN(jpx);
+        const float u2 = shadowIGN(jpx + vec2(37.0, 17.0));
+        const float a = u1 * 6.2831853;
+        const float rad = sqrt(u2) * rough * rough * 0.24;
+        const vec3 upV = abs(n.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        const vec3 tV = normalize(cross(upV, n));
+        const vec3 bV = cross(n, tV);
+        const vec3 cand = normalize(rayDirection + (tV * cos(a) + bV * sin(a)) * rad);
+        if (dot(cand, n) > 0.05) rayDirection = cand;
+    }
 
     vec2 tc = ssrProject(viewPos);
     vec2 screenpos = 1.0 - abs(tc * 2.0 - 1.0);
     float vignette = clamp(abs(screenpos.x) * abs(screenpos.y) * 16.0, 0.0, 1.0);
     vignette *= clamp((dot(normalize(viewPos), n) * 0.5 + 0.5) * 4.0 - 0.05, 0.0, 1.0);
     vignette *= clamp(1.0 + (viewPos.z / 128.0), 0.0, 1.0);
-    vignette *= clamp(glossiness * 3.0 - 1.7, 0.0, 1.0);
+    if (ssrQ >= 1)
+    {
+        const float maxR = specSSRMaxRough();
+        vignette *= 1.0 - smoothstep(maxR * 0.65, maxR + 0.02, rough);
+    }
+    else
+    {
+        vignette *= clamp(glossiness * 3.0 - 1.7, 0.0, 1.0);
+    }
     if (vignette <= 0.0) return vec4(0.0);
 
     vec3 hit;
-    const float conf = ssrTrace(viewPos, rayDirection, hit);
+    const float conf = ssrTrace(viewPos, rayDirection, rough, hit);
     if (conf <= 0.0) return vec4(0.0);
     // (last frame's colour: a bad pixel there must not re-enter every frame after it)
     return vec4(lgFinite(hit, LG_SSR), vignette * conf);
@@ -2881,10 +2938,10 @@ float sunShadowTCore(vec3 P, vec3 N, out vec3 tint)
         return sv;
     }
 #ifdef CLEAN_SURFACE_XLU
-    // (the uber kernel lighting the split transparency's front layer, clean_deferred_light.comp DEFER_FLAG_XLU) a traced
-    // frame whose RT mask is off for every reader (merged RT shadows: rt_mask.x -1) -- no source of its own and no
-    // cascades rendered: unshadowed (sunShadowT keeps the cloud shadow), as the old fullscreen stage C's plain twin
-    if (g_xlu && specSunTraced()) return 1.0;
+    // Stage C (DEFER_FLAG_XLU) on a traced-sun frame gets sun visibility from Pass 14 uRtFwdX
+    // (CLEAN_XLU_SUN_VIS). If a pixel still missed uRtFwdX after the 4x4 fallback, default to
+    // shadowed (0.0) instead of leaking 100% unshadowed sunlight indoors or onto hair bangs.
+    if (g_xlu && specSunTraced()) return 0.0;
 #endif
 #ifdef CLEAN_PROJ_SHADOW_RAYQUERY
     // (Probe / mirror captures bind this variant too in ray-query frames: the cascades are not

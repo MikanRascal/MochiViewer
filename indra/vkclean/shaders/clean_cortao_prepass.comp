@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// vkclean -- CORTAO prepass (ARCH-18, RenderVKAOMethod = 3).
+// Builds a barrier-free 8-level R32_UINT packed (linearDepth, 10-bit spheremap normal) pyramid
+// in a single compute dispatch. Derived from CORTAO Reference Implementation v1.0.3
+// (MIT License, Copyright (c) 2026 Daniel Isheden).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define CLEAN_VIEW CLEAN_VIEW_Z
+#include "clean_view.glsl"
+layout(set = 0, binding = 0) uniform sampler2DArray uDepth;
+layout(set = 0, binding = 1) uniform sampler2DArray uNormal;
+layout(r32ui, set = 0, binding = 2) writeonly uniform uimage2DArray uPacked[8];
+layout(constant_id = 0) const bool kAoGbufNormals = false;
+#include "clean_frame_info.glsl"
+
+layout(push_constant) uniform Push {
+    mat4  inv_proj;   // VK clip -> view (view 0; stereo reads ssr.cur_inv_proj[AO_L])
+    vec4  screen;     // width, height, 1/width, 1/height
+    uvec4 cfg;        // x = mipCount (1..8), y = randomSeed, z = 0, w = 0
+} pc;
+
+#include "clean_ao_common.glsl"
+
+uint cortaoSeed(uvec2 coords)
+{
+    const uvec2 q = coords * uvec2(1719413u * 929u, 140473u * 2467u * 11u);
+    return q.x ^ q.y;
+}
+
+uint cortaoHash(uint n)
+{
+    return n * (n ^ (n >> 15u));
+}
+
+// 10-bit spheremap normal pack (5 bits X + 5 bits Y, range [-15..15]).
+uint cortaoEncodeNormal10(vec3 n, vec2 dither)
+{
+    const vec2 enc = n.xy * inversesqrt(max(fma(n.z, 2.0, 2.0), 1e-6));
+    const ivec2 v = clamp(ivec2(floor(fma(enc, vec2(15.0), dither))), ivec2(-15), ivec2(15));
+    return (uint(v.x) & 31u) | ((uint(v.y) & 31u) << 5u);
+}
+
+void main()
+{
+    uvec2 coords = gl_GlobalInvocationID.xy;
+    uvec2 res = uvec2(pc.screen.xy + 0.5);
+    if (coords.x >= res.x || coords.y >= res.y) return;
+
+    const ivec2 px = ivec2(coords);
+    const float d = texelFetch(uDepth, ivec3(px, AO_L), 0).r;
+    uint packedData = 0u;
+    if (d > 0.0)
+    {
+        const vec2 tc = (vec2(px) + 0.5) * pc.screen.zw;
+        const float linearDepth = max(-viewPos(tc, d).z, 1e-4);
+        // Smooth vertex normal via direct texelFetch avoids bilinear filter overhead on full-res G1.
+        const vec3 N = srcNormal(texelFetch(uNormal, ivec3(px, AO_L), 0).zw);
+        const uint seed = cortaoHash(cortaoSeed(coords) + pc.cfg.y);
+        const vec2 dither = vec2(float(seed & 0xFFFFu), float(seed >> 16u)) * (1.0 / 65535.0);
+        const uint packedNormal = cortaoEncodeNormal10(N, dither);
+        packedData = (floatBitsToUint(linearDepth) & ~0x3FFu) | (packedNormal & 0x3FFu);
+    }
+
+    imageStore(uPacked[0], ivec3(px, AO_L), uvec4(packedData));
+
+    [[unroll]] for (int mip = 1; mip < 8; ++mip)
+    {
+        const uvec2 nextCoords = coords >> 1u;
+        const uvec2 dither = uvec2(pc.cfg.y) >> uvec2(uint(mip) * 2u, uint(mip) * 2u + 1u);
+        const bool wrongPixel = (((coords.x ^ nextCoords.y ^ dither.x) | (coords.y ^ nextCoords.x ^ dither.y)) & 1u) != 0u;
+        coords = nextCoords;
+        res = max(res >> 1u, uvec2(1u));
+        if (uint(mip) >= pc.cfg.x || wrongPixel || coords.x >= res.x || coords.y >= res.y) return;
+        imageStore(uPacked[mip], ivec3(ivec2(coords), AO_L), uvec4(packedData));
+    }
+}

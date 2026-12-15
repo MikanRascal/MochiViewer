@@ -48,8 +48,8 @@ layout(std140, set = WX_OWN_SET, binding = 0) uniform WeatherParams
     mat4 view_proj;   // the main view (JITTERED, as the scene depth): (world - eye.xyz) -> clip
     vec4 eye;         // xyz camera (world), w time (s, bounded)
     vec4 box;         // x horizontal half extent (m), y vertical half extent (m), z the rain's slots (the pool,
-                      // M4: less the drips' tail; 0 while none falls), w unused
-    vec4 wind;        // xy wind velocity (m/s, world), z unused, w dt (s)
+                      // M4: less the drips' tail; 0 while none falls), w RenderVKWeatherRainFX (0 basic / 1 lit+Garg-Nayar / 2 +refract)
+    vec4 wind;        // xy wind velocity (m/s, world), z sunDir.x, w dt (s)
     vec4 amounts;     // x rain 0..1, y snow 0..1, z snow share snow / (rain + snow), w active share
     vec4 occl;        // xy occlusion map corner (world), z 1 / extent (per m), w map: 0 none, 1 / 2 = [0] / [1]
     vec4 occl2;       // x map top height (m), y top - bottom (m), z cover bias (m), w water height (m)
@@ -72,7 +72,7 @@ layout(std140, set = WX_OWN_SET, binding = 0) uniform WeatherParams
                       // z 1 = streams drawn, w the emitter list's capacity
     // #901 PER-AVATAR SHELTER MAPS (clean_weather_shelter.glsl; binding 9 the atlas, 10 the record):
     vec4 shelter;     // x the layers in use (0: none -- nothing reads 9 / 10), y the atlas image
-                      // written this recording (0 / 1), zw unused
+                      // written this recording (0 / 1), zw sunDir.yz
     // #954 PRECIPITATION RATE (llcleanweathervk.cpp prepare):
     vec4 fall;        // x rain mm/h, y snow cm/h (falling now), z blowing snow's share of the slots
                       // (0 none), w its layer's height scale (m)
@@ -81,7 +81,7 @@ layout(std140, set = WX_OWN_SET, binding = 0) uniform WeatherParams
     vec4 veil;        // rgb the precipitation's in-scatter colour (the world draws' light), w its
                       // extinction (1/m; 0 = none): the particles' own veil
     vec4 veil2;       // x the precipitation's ceiling above the camera (m), y 1 = RenderVKWeatherOcclDebug
-                      // (the streaks coloured by their roof test), z unused, w the snow
+                      // (the streaks coloured by their roof test), z near-field refraction offset (UV; 0 off), w the snow
                       // share of the fall
     mat4 inv_view_proj;   // the inverse of view_proj (the veil's camera-relative points)
     // ---- (#1608) THE STEREO VIEW TAIL: appended, nothing above moves ----

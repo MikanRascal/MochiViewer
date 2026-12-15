@@ -843,10 +843,43 @@ void main()
     float alpha;
     vec4 hud;
     decodeSurface(m, s, alpha, hud);
+    s.skin = (m.flags & (1u << 23)) != 0u;   // set before weatherSurface so wet skin stays soft (no mirror sheen)
     weatherSurface(s, v_world_pos);   // (#783: the G-buffer holds the wet surface)
+#ifndef CLEAN_CAPTURE_GBUF
+    // Shoreline capillary wet band (RenderVKWaterOpticalFX): subtle exponential darkening and
+    // dielectric dampness right at the waterline (no periodic sine contour or metallic chrome spec).
+    if (specWaterOpticalOn() && ssr.ao_params2.w < 0.5 && (ssr.mist_field.x | ssr.mist_field.y) != 0u
+        && ssr.mist_field.z >= 2u && s.Ng.z > 0.05 && (s.model == SURF_PBR || s.model == SURF_LEGACY))
+    {
+        const vec3 wf = cmWaterMistField(v_world_pos.xy);
+        if (wf.z > 0.0 && abs(wf.y) < 1.8)
+        {
+            const float hW = v_world_pos.z - wf.x;
+            if (hW > -0.04 && hW < 0.30)
+            {
+                const float band = exp(-max(hW, 0.0) * 10.5)
+                                 * (1.0 - smoothstep(0.8, 1.8, abs(wf.y))) * wf.z;
+                if (band > 1e-3)
+                {
+                    if (s.model == SURF_PBR)
+                    {
+                        const float porous = 1.0 - s.metal;
+                        s.albedo *= mix(1.0, 0.68, band * porous);
+                        s.rough = mix(s.rough, min(s.rough, 0.32), band * 0.55);
+                    }
+                    else
+                    {
+                        s.albedo *= mix(1.0, 0.70, band);
+                        s.gloss = mix(s.gloss, max(s.gloss, 0.58), band * 0.45);
+                        s.spec = max(s.spec, vec3(0.035 * band));
+                    }
+                }
+            }
+        }
+    }
+#endif
     surfaceSpecAA(s);                 // (the G-buffer holds the anti-aliased lobe: every consumer reads it)
     s.cel = celSurface(s);
-    s.skin = (m.flags & (1u << 23)) != 0u;   // (RenderVKSkinSSS: a BOM skin bake; gbufferPack keeps it for lit models)
     float glow = materialGlow(m);
     const float rezGlow = rezfxSurface(v_flags, v_world_pos, s);   // <GMDX> rez effect paint
     // Glow coverage as the forward path's outGlow alpha (#751): a legacy face's glow is
@@ -1621,9 +1654,9 @@ void bsFrontMain(Material m)
     // (rt-front-split: the result rides in the identity, BSK_REFLECT -- RT FRONT reflects only such a layer)
     const bool reflects = bsFrontReflects(m, s);
     if (rule != 1u && !reflects) discard;
+    s.skin = (m.flags & (1u << 23)) != 0u;
     weatherSurface(s, v_world_pos);   // (#783)
     s.cel = celSurface(s);
-    s.skin = (m.flags & (1u << 23)) != 0u;
     rezfxSurface(v_flags, v_world_pos, s);   // <GMDX> rez effect paint
     surfaceSpecAA(s);   // (after weatherSurface and the reflect test: wet / puddle lobes widened, B1 saw dry)
     // F0-F3 IN THE G-BUFFER'S ENCODING (clean_gbuffer.glsl gbufferPack: the same formats): stage C is the deferred uber
@@ -1750,6 +1783,13 @@ vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
     const vec3 rdRaw = mix(R, N, rRough * rRough);
     const vec3 Rd = dot(rdRaw, rdRaw) > 1e-8 ? normalize(rdRaw) : N;
     const vec3 env = min(BS_A0 * bsShRadiance(cr, cg, cb, Rd), irr * mix(2.0, 1.0, rRough));
+    float ambocc = 1.0;
+#ifdef CLEAN_MB_SHADE
+    if (!g_mb_low_weight) ambocc = aoSampleNear(P, s.Ng);
+#else
+    ambocc = aoSampleNear(P, s.Ng);
+#endif
+    const vec3 irrAo = adjustIrradiance(irr, ambocc);
     vec3 color;
     if (s.model == SURF_PBR)
     {
@@ -1758,14 +1798,14 @@ vec4 bsVolumeLight(SurfaceLit s, vec3 P, float alpha)
         const float NdotV = clamp(abs(dot(N, V)), 0.001, 1.0);
         float nlp; vec3 df, sp;
         llPunctual(diffuseColor, specularColor, s.rough, N, V, L, nlp, df, sp);
-        color = irr * diffuseColor * s.ao
+        color = irrAo * diffuseColor * s.ao
               + clamp(nlp * (df + sp), vec3(0.0), vec3(10.0)) * (sun * (3.0 * sunTerm))
-              + env * EnvBRDFApprox(specularColor, s.rough, NdotV) * s.ao
+              + env * EnvBRDFApprox(specularColor, s.rough, NdotV) * s.ao * specularOcclusion(NdotV, ambocc, s.rough)
               + s.emissive;
         return vec4(color, alpha);
     }
     // legacy (lightSurface's legacy branch with the volume's terms)
-    color = (irr + nl * sun) * s.albedo;
+    color = (irrAo + nl * sun) * s.albedo;
     float glare = 0.0;
     if (s.gloss > 0.0)
     {
@@ -1850,6 +1890,7 @@ vec4 shade(Material m)
 #endif
 #else
     {   // (the surface paint)
+        s.skin = (m.flags & (1u << 23)) != 0u;
         weatherSurface(s, v_world_pos);   // (#783)
         surfaceSpecAA(s);                 // (alpha layers, MBOIT, the planar mirror: as the G-buffer write)
         s.cel = celSurface(s);

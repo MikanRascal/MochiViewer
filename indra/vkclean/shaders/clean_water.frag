@@ -86,7 +86,7 @@ float waterFxCrestMask(vec3 P, float depth)
 // the swash film rushing up the sand (a thinner white).
 float waterFxBreakMask(vec3 P, float depth)
 {
-    return max(g_sea.breaking, 0.7 * g_sea.swash);
+    return max(g_sea.breaking * 0.75, 0.30 * g_sea.swash);
 }
 #include "clean_water_fx.glsl"       // ripples, shoreline / contact foam, surf (#1019)
 
@@ -370,6 +370,20 @@ void main()
         // (#1637) a sample above the water or in front of the surface: undistorted
         if (!waterRefractOk(refPos2, P, eye, dist, waterHeight() + g_sea.dh, false)) { distort2 = distort; refPos2 = refPos; }
         fb = textureLod(uSceneColor, vec3(distort2, WATER_LAYER), 0.0).rgb;
+        // Shallow chromatic dispersion (RenderVKWaterOpticalFX): tiny wavelength shift along
+        // refraction offset on near shallow water without ghosting across silhouettes.
+        if (specWaterOpticalOn() && dist < 32.0 && fade < 0.75)
+        {
+            const vec2 disp = clamp((distort2 - distort) * 0.09, vec2(-0.0022), vec2(0.0022))
+                            * (1.0 - smoothstep(18.0, 32.0, dist));
+            if (dot(disp, disp) > 1e-10)
+            {
+                const vec2 uvR = clamp(distort2 - disp, vec2(0.0), vec2(0.999));
+                const vec2 uvB = clamp(distort2 + disp, vec2(0.0), vec2(0.999));
+                fb.r = textureLod(uSceneColor, vec3(uvR, WATER_LAYER), 0.0).r;
+                fb.b = textureLod(uSceneColor, vec3(uvB, WATER_LAYER), 0.0).b;
+            }
+        }
         // Particle fog (#1003) composited in pass 2a after the opaque medium: strip it from
         // refraction before undoing air/froxel fog, then re-apply it over the final water surface.
         if (pfHas)
@@ -439,6 +453,24 @@ void main()
 
     radiance *= df2.y;
     vec3 color = mix(fb, radiance, min(1.0, df2.x)) + punctual;
+
+    // Backlit wave-crest subsurface scattering (RenderVKWaterOpticalFX): forward-scatter
+    // transmission through thin wave crests, tinted by the region's water fog colour.
+    if (specWaterOpticalOn() && !opaque)
+    {
+        const vec3 Lsun = atmosLightDir();
+        const float crest = clamp(g_sea.crest, 0.0, 1.0);
+        const float backLobe = pow(clamp(dot(V, normalize(-Lsun + wavef * 0.45)), 0.0, 1.0), 4.0);
+        const float thinRim  = pow(1.0 - clamp(dot(wavef, V), 0.0, 1.0), 2.5) * crest * 0.35;
+        const float sssAmt   = (backLobe * (0.18 + 0.82 * crest) + thinRim)
+                             * smoothstep(0.05, 0.45, fade) * (1.0 - min(df2.x, 0.85)) * sunVis;
+        if (sssAmt > 1e-4)
+        {
+            const vec3 wCol = atmosSrgbToLinear(ssr.water[4].rgb);
+            const vec3 sssTint = mix(wCol, vec3(0.12, 0.64, 0.58), 0.42);
+            color += sssTint * sunlit * atten.r * (sssAmt * 0.85);
+        }
+    }
 
     // Shoreline: blend back to the refraction in the shallows.
     color = mix(fb, color, min(1.0, fade * 60.0));

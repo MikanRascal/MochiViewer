@@ -853,13 +853,21 @@ bool LLCleanWeatherVK::ensurePipelines(const Frame& f)
         destroyShaderModuleDeferred(dev, tv, nullptr);
         destroyShaderModuleDeferred(dev, tf, nullptr);
     }
+    if (f.dslDraw0)
     {
+        if (!mDrawLayout)
+        {
+            const VkDescriptorSetLayout sl[2] = {mDsl, f.dslDraw0};
+            VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pli.setLayoutCount = 2; pli.pSetLayouts = sl;
+            VK_CHECK(vkdCreatePipelineLayout(dev, &pli, &mDrawLayout, "mWeatherDrawLayout"));
+        }
         // Pass 2b's attachments: premultiplied over the scene (its alpha preserved), glow
         // write-masked, coverage into the reactive mask's R (MAX), depth tested, not written.
         VkShaderModule vs = wxModule(dev, kWorldWeatherVertSpv, kWorldWeatherVertSpv_bytes, "kWorldWeatherVertSpv");
         VkShaderModule fs = wxModule(dev, kWorldWeatherFragSpv, kWorldWeatherFragSpv_bytes, "kWorldWeatherFragSpv");
         GraphicsPipelineDesc d;
-        d.vert = vs; d.frag = fs; d.layout = mLayout;
+        d.vert = vs; d.frag = fs; d.layout = mDrawLayout;
         d.colorFormat = f.hdrFormat;
         d.glowFormat = f.glowFormat; d.glowWrite = false;
         d.reactFormat = f.reactFormat; d.reactWriteMask = VK_COLOR_COMPONENT_R_BIT;
@@ -1633,12 +1641,19 @@ bool LLCleanWeatherVK::prepare(VkCommandBuffer cmd, const Frame& f)
     P.box[0] = boxR;
     P.box[1] = llclamp(boxR * 0.6f, 8.f, 24.f);
     P.box[2] = (float)mCap;
+    {
+        static LLCachedControl<U32> s_rainFx(gSavedSettings, "RenderVKWeatherRainFX", 2);
+        const uint32_t rainFx = std::min<uint32_t>((uint32_t)s_rainFx, 2u);
+        P.box[3] = (float)rainFx;
+        P.veil2[2] = (rainFx >= 2u) ? 0.018f : 0.f;
+    }
     // dt: wall time between live recordings (a snapshot freezes the particles).
     const double now = (double)f.camTime[3];
     const double dt = (mLastTime < 0.0 || f.offscreen) ? 0.0 : std::clamp(now - mLastTime, 0.0, 0.1);
     if (!f.offscreen) mLastTime = now;
     mDt = (float)dt;
-    P.wind[0] = st.wind[0]; P.wind[1] = st.wind[1]; P.wind[3] = (float)dt;
+    P.wind[0] = st.wind[0]; P.wind[1] = st.wind[1]; P.wind[2] = f.sunDir[0]; P.wind[3] = (float)dt;
+    P.shelter[2] = f.sunDir[1]; P.shelter[3] = f.sunDir[2];
     P.amounts[0] = st.rain; P.amounts[1] = st.snow;
     P.amounts[2] = st.snow / std::max(st.rain + st.snow, 1e-6f);
     P.amounts[3] = amount;
@@ -2002,14 +2017,16 @@ void LLCleanWeatherVK::recordVeil(VkCommandBuffer cmd, VkDescriptorSet dsetDraw0
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
-void LLCleanWeatherVK::recordDraw(VkCommandBuffer cmd, bool precip, LLCleanRendererVK* timerRenderer)
+void LLCleanWeatherVK::recordDraw(VkCommandBuffer cmd, bool precip, VkDescriptorSet dsetDraw0,
+                                  LLCleanRendererVK* timerRenderer)
 {
-    if (!mSimRecorded || !mDrawPipe) return;
+    if (!mSimRecorded || !mDrawPipe || !mDrawLayout || !dsetDraw0) return;
+    const VkDescriptorSet sets[2] = {mDset[mSlot], dsetDraw0};
     if (precip)
     {
         mSimRecorded = false;
         bindGraphicsPipeline(cmd, mDrawPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLayout, 0, 1, &mDset[mSlot], 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mDrawLayout, 0, 2, sets, 0, nullptr);
         {
             std::optional<LLCleanRendererVK::GpuPassScope> scope;
             if (timerRenderer) scope.emplace(*timerRenderer, cmd, "g_weather");
@@ -2021,7 +2038,7 @@ void LLCleanWeatherVK::recordDraw(VkCommandBuffer cmd, bool precip, LLCleanRende
         // #1517 (a frame that feeds frame generation): the falling particles go to recordDrawLate
         // this recording (mSimRecorded stays set for it). The splashes and streams below sit still
         // in the world -- the scene's motion vectors under them are right -- so they stay in the scene.
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLayout, 0, 1, &mDset[mSlot], 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mDrawLayout, 0, 2, sets, 0, nullptr);
     }
     // M2 SPLASHES: the whole ring (the VS collapses the dead slots: ~12k vertices, no indirection).
     // Drawn while it rains and for a splash life after (the ring drains on its own).
@@ -2049,9 +2066,10 @@ void LLCleanWeatherVK::recordDraw(VkCommandBuffer cmd, bool precip, LLCleanRende
 }
 
 // ---- #1517 LATE PRECIPITATION (frame generation; clean_weather.vert / .frag -DWEATHER_LATE) ----
-bool LLCleanWeatherVK::lateReady(VkFormat layerFormat, VkFormat depthFormat, VkDescriptorSetLayout gradeDsl)
+bool LLCleanWeatherVK::lateReady(VkFormat layerFormat, VkFormat depthFormat, VkDescriptorSetLayout gradeDsl,
+                                 VkDescriptorSetLayout draw0Dsl)
 {
-    if (!mCtx || !mDsl || !mDrawPipe || !mSampler || !gradeDsl || layerFormat == VK_FORMAT_UNDEFINED
+    if (!mCtx || !mDsl || !mDrawPipe || !mSampler || !gradeDsl || !draw0Dsl || layerFormat == VK_FORMAT_UNDEFINED
         || depthFormat == VK_FORMAT_UNDEFINED)
         return false;
     VkDevice dev = mCtx->device();
@@ -2067,9 +2085,9 @@ bool LLCleanWeatherVK::lateReady(VkFormat layerFormat, VkFormat depthFormat, VkD
         else
             LL_INFOS("VKWeather") << "late precipitation pipeline built (frame generation)" << LL_ENDL;
     }
-    if (mLateLayout && gradeDsl != mLateGradeDsl)
+    if (mLateLayout && (gradeDsl != mLateGradeDsl || draw0Dsl != mLateDraw0Dsl))
     {
-        // The renderer made its grade set layout again (a rebuild): the late layout names it, so
+        // The renderer made its grade or draw set layout again (a rebuild): the late layout names them, so
         // everything late is made again (rare).
         wxWaitIdle(dev, "late precipitation rebuilt");
         destroyLate(dev);
@@ -2106,16 +2124,17 @@ bool LLCleanWeatherVK::lateReady(VkFormat layerFormat, VkFormat depthFormat, VkD
             });
         for (VkImageView& v : mLateBound) v = VK_NULL_HANDLE;
         for (VkImageView& v : mLateWorldBound) v = VK_NULL_HANDLE;
-        // {own, the renderer's grade set (clean_tonemap_common.glsl's set 1), late}; one push range for
+        // {own, the renderer's grade set (clean_tonemap_common.glsl's set 1), late, draw set 0}; one push range for
         // both stages: the fragment stage reads the tonemap pass's 112 B, the vertex stage the unjitter.
-        const VkDescriptorSetLayout sl[3] = {mDsl, gradeDsl, mLateDsl};
+        const VkDescriptorSetLayout sl[4] = {mDsl, gradeDsl, mLateDsl, draw0Dsl};
         VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                (uint32_t)(kLatePushFloats * sizeof(float))};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pli.setLayoutCount = 3; pli.pSetLayouts = sl;
+        pli.setLayoutCount = 4; pli.pSetLayouts = sl;
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
         VK_CHECK(vkdCreatePipelineLayout(dev, &pli, &mLateLayout, "mWeatherLateLayout"));
         mLateGradeDsl = gradeDsl;
+        mLateDraw0Dsl = draw0Dsl;
     }
     {
         PipelineBatchScope batchScope(dev);
@@ -2145,9 +2164,10 @@ bool LLCleanWeatherVK::lateReady(VkFormat layerFormat, VkFormat depthFormat, VkD
 }
 
 void LLCleanWeatherVK::recordDrawLate(VkCommandBuffer cmd, VkImageView exposure, VkImageView world,
-                                      VkDescriptorSet gradeSet, const float push[kLatePushFloats], LLCleanRendererVK* timerRenderer)
+                                      VkDescriptorSet gradeSet, VkDescriptorSet dsetDraw0,
+                                      const float push[kLatePushFloats], LLCleanRendererVK* timerRenderer)
 {
-    if (!mSimRecorded || !mLatePipe || !mLateLayout || !exposure || !world || !gradeSet || !push
+    if (!mSimRecorded || !mLatePipe || !mLateLayout || !exposure || !world || !gradeSet || !dsetDraw0 || !push
         || !mLateDset[mSlot])
         return;
     mSimRecorded = false;
@@ -2168,8 +2188,8 @@ void LLCleanWeatherVK::recordDrawLate(VkCommandBuffer cmd, VkImageView exposure,
         mLateWorldBound[mSlot] = world;
     }
     bindGraphicsPipeline(cmd, mLatePipe);
-    const VkDescriptorSet sets[3] = {mDset[mSlot], gradeSet, mLateDset[mSlot]};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLateLayout, 0, 3, sets, 0, nullptr);
+    const VkDescriptorSet sets[4] = {mDset[mSlot], gradeSet, mLateDset[mSlot], dsetDraw0};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mLateLayout, 0, 4, sets, 0, nullptr);
     vkCmdPushConstants(cmd, mLateLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        (uint32_t)(kLatePushFloats * sizeof(float)), push);
     {
@@ -2187,6 +2207,7 @@ void LLCleanWeatherVK::destroyLate(VkDevice dev)
     if (mLateLayout) vkDestroyPipelineLayout(dev, mLateLayout, nullptr);
     mLateLayout = VK_NULL_HANDLE;
     mLateGradeDsl = VK_NULL_HANDLE;
+    mLateDraw0Dsl = VK_NULL_HANDLE;
     mLatePool.destroy();
     for (VkDescriptorSet& s : mLateDset) s = VK_NULL_HANDLE;
     for (VkImageView& v : mLateBound) v = VK_NULL_HANDLE;
@@ -4915,6 +4936,8 @@ void LLCleanWeatherVK::destroy(VkDevice dev)
     if (mVeilLayout) vkDestroyPipelineLayout(dev, mVeilLayout, nullptr);
     mVeilLayout = VK_NULL_HANDLE;
     destroyLate(dev);   // #1517 (its layout names mDsl)
+    if (mDrawLayout) vkDestroyPipelineLayout(dev, mDrawLayout, nullptr);
+    mDrawLayout = VK_NULL_HANDLE;
     if (mLayout) vkDestroyPipelineLayout(dev, mLayout, nullptr);
     mLayout = VK_NULL_HANDLE;
     mPool.destroy();

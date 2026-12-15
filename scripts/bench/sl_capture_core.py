@@ -101,6 +101,7 @@ FLAG_MASK = 1 << 2
 FLAG_FULLBRIGHT = 1 << 4
 FLAG_DOUBLE_SIDED = 1 << 8
 FLAG_WORN_RIGID = 1 << 9
+FLAG_WATER = 1 << 11
 FLAG_SELF = 1 << 13
 FLAG_EMISSIVE_NO_SHADOW = 1 << 14
 
@@ -688,7 +689,7 @@ def pack_mover(row, kind, model):
     return b
 
 
-def pack_env(sun):
+def pack_env(sun, water=None):
     def v4(key, default):
         v = list(sun.get(key, default))[:4]
         return v + [0.0] * (4 - len(v))
@@ -700,9 +701,29 @@ def pack_env(sun):
     b += struct.pack("<4f", *v4("ambient", [0.30, 0.33, 0.40]))
     b += struct.pack("<4f", *v4("sky_horizon", [0.62, 0.72, 0.86]))
     b += struct.pack("<4f", *v4("sky_zenith", [0.18, 0.35, 0.66]))
-    b += struct.pack("<4f", 0.02, 0.12, 0.18, 0.03)     # water_fog (the frame's default)
-    b += bytes(4 * 64 + 4 * 24 + 32 + 4 * 16 + 32 + 4 * 40 + 96)   # atmos, water, normals, clouds, noise, bodies, sky_tex
-    b += struct.pack("<f2i3I", 0.0, 0, 0, 0, 0, 0)      # probe ambiance, agent cell, probe/region counts, pad
+    wfog = list(water.get("water_fog", [0.02, 0.12, 0.18, 0.03]))[:4] if water else [0.02, 0.12, 0.18, 0.03]
+    wfog += [0.0] * (4 - len(wfog))
+    b += struct.pack("<4f", *[float(x) for x in wfog])   # water_fog
+    b += bytes(4 * 64)                                   # atmos
+    if water:
+        wblk = water.get("block")
+        if wblk is not None:
+            wfloats = [float(x) for x in wblk[:24]] + [0.0] * max(0, 24 - len(wblk))
+        else:
+            h = float(water.get("height", 20.0))
+            wfloats = (
+                list(water.get("wave_dir", [0.015, 0.012, -0.010, 0.018]))[:4]
+                + list(water.get("normal_scale", [1.0, 1.0, 1.0, 0.0]))[:4]
+                + list(water.get("fresnel", [0.40, 0.40, 0.14, 0.05]))[:4]
+                + list(water.get("spec_color", [0.85, 0.92, 0.96]))[:3] + [h]
+                + list(water.get("fog_color", [0.06, 0.30, 0.36]))[:3] + [float(water.get("fog_density", 0.12))]
+                + [float(water.get("fog_ks", 1.0)), -1.0, -1.0, 0.0]
+            )
+        b += struct.pack("<24f", *wfloats)
+    else:
+        b += bytes(4 * 24)
+    b += bytes(32 + 4 * 16 + 32 + 4 * 40 + 96)           # normals, clouds, noise, bodies, sky_tex
+    b += struct.pack("<f2i3I", 0.0, 0, 0, 0, 0, 0)       # probe ambiance, agent cell, probe/region counts, pad
     assert len(b) == SIZE["EnvRec"]
     return b
 
@@ -1014,6 +1035,8 @@ def write_capture(scene, out_dir, overwrite=False, log=print):
             flags |= FLAG_DOUBLE_SIDED
         if o.get("self_avatar"):
             flags |= FLAG_SELF
+        if o.get("water"):
+            flags |= FLAG_WATER | FLAG_ALPHA
         skin_id = 0
         bone_w = 0.0
         if o.get("skin") is not None:
@@ -1072,7 +1095,7 @@ def write_capture(scene, out_dir, overwrite=False, log=print):
         light_blob += struct.pack("<II", s, n) + blob
 
     # Environment.
-    env_blob = pack_env(scene.get("sun", {}))
+    env_blob = pack_env(scene.get("sun", {}), scene.get("water"))
     env_texts = {}
     env_from = scene.get("env_from")
     if env_from:

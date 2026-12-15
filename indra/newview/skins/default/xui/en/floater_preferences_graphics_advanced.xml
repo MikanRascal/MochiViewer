@@ -1346,6 +1346,36 @@ Now: [STATUS].
             width="310"
             left="30"
             top="224" />
+          <text
+            type="string"
+            length="1"
+            follows="left|top"
+            height="16"
+            layout="topleft"
+            name="PointLightShadowsText"
+            width="135"
+            left="355"
+            top="224">
+            Point light shadows:
+          </text>
+          <combo_box
+            control_name="RenderVKPointShadowMaps"
+            height="18"
+            layout="topleft"
+            name="PointLightShadows"
+            tool_tip="Raster point-light shadows: casts 6-face cube shadow maps from the brightest nearby point lights using spare projector shadow atlas tiles (0 MB extra VRAM). Ignored when ray-traced local shadows are active."
+            width="125"
+            left="495"
+            top="224">
+            <combo_box.item
+              label="Off"
+              name="0"
+              value="0" />
+            <combo_box.item
+              label="Cube maps"
+              name="1"
+              value="1" />
+          </combo_box>
           <!-- Ray-traced lighting: the RT lighting pipelines (GI, ReSTIR DI, stochastic projector shadows,
                merged RT shadows). Tuning / debug knobs (thresholds, histories, debug views) stay in Debug
                Settings. Enable rules + the "why greyed" tooltips: refreshEnabledState(). -->
@@ -1673,6 +1703,10 @@ Now: [STATUS].
               label="Ray traced (RTAO)"
               name="AOMethodRTAO"
               value="2" />
+            <combo_box.item
+              label="CORTAO (circular ray-traced)"
+              name="AOMethodCORTAO"
+              value="3" />
           </combo_box>
           <check_box
             control_name="RenderVKAOStandard"
@@ -2194,6 +2228,41 @@ Now: [STATUS].
             type="string"
             length="1"
             follows="left|top"
+            height="20"
+            layout="topleft"
+            name="WeatherRainFXText"
+            tool_tip="Shading quality of falling rain streaks and splashes.&#10;Fast: simple flat streaks (lowest GPU cost).&#10;Lit streaks: oscillating drops lit by sun and nearby lamps, plus crown splashes.&#10;Lit + refraction: adds near-camera optical refraction through close raindrops."
+            width="90"
+            left="280"
+            top="822">
+            Rain effects:
+          </text>
+          <combo_box
+            control_name="RenderVKWeatherRainFX"
+            height="18"
+            layout="topleft"
+            name="WeatherRainFX"
+            tool_tip="Shading quality of falling rain streaks and splashes.&#10;Fast: simple flat streaks (lowest GPU cost).&#10;Lit streaks: oscillating drops lit by sun and nearby lamps, plus crown splashes.&#10;Lit + refraction: adds near-camera optical refraction through close raindrops."
+            width="140"
+            left="375"
+            top="822">
+            <combo_box.item
+              label="Fast"
+              name="0"
+              value="0" />
+            <combo_box.item
+              label="Lit streaks"
+              name="1"
+              value="1" />
+            <combo_box.item
+              label="Lit + refraction"
+              name="2"
+              value="2" />
+          </combo_box>
+          <text
+            type="string"
+            length="1"
+            follows="left|top"
             height="16"
             layout="topleft"
             font="SansSerifBold"
@@ -2620,6 +2689,41 @@ Now: [STATUS].
             <check_box.commit_callback
               function="Pref.RenderOptionUpdate" />
           </check_box>
+          <text
+            type="string"
+            length="1"
+            follows="left|top"
+            height="16"
+            layout="topleft"
+            name="SSRQualityText"
+            width="80"
+            left="235"
+            top="174">
+            SSR range:
+          </text>
+          <combo_box
+            control_name="RenderVKSSRQuality"
+            enabled_control="RenderScreenSpaceReflections"
+            height="18"
+            layout="topleft"
+            name="SSRQuality"
+            tool_tip="How rough a surface can be and still receive screen-space reflections.&#10;Mirror only: roughness up to 0.10 (lowest GPU cost; best with RT reflections on).&#10;Glossy: up to 0.35 with depth-aware cone blur for floors, marble and wet stone.&#10;Extended glossy: up to 0.55 for satin and brushed surfaces."
+            width="140"
+            left="320"
+            top="174">
+            <combo_box.item
+              label="Mirror only"
+              name="0"
+              value="0" />
+            <combo_box.item
+              label="Glossy"
+              name="1"
+              value="1" />
+            <combo_box.item
+              label="Extended glossy"
+              name="2"
+              value="2" />
+          </combo_box>
           <check_box
             control_name="RenderMirrors"
             height="16"

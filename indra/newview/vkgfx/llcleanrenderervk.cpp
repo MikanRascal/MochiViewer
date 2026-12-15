@@ -36,6 +36,7 @@
 #include "lldir.h"        // gDirUtilp (VRAM sharing peer files, #403)
 
 #include "llcleanrenderervk.h"
+#include "llcleancortaolut.h"
 #include "llcleanrtscratch.h"
 #include "llcleanrayarena.h"
 #include "llcleanvisqueuelayout.h"   // the visibility queue's layout bits (rtSplitDecide's RT region)
@@ -11902,6 +11903,7 @@ void LLCleanRendererVK::computeAvatarVis(const VKCullPush& push, const VKDrawPus
         mSunAvBoxes.clear();
         mSunAvUnknownBox = (mAvVis[kAvVisSlots] == 0u);
         {
+            uint8_t avBoxSeen[kAvVisSlots] = {};
             const uint32_t frame = (uint32_t)gFrameCount;
             const LLCleanAnimStore& anim = LLCleanAnimStore::instance();
             for (size_t si = 0; si < slots.size(); ++si)
@@ -11909,6 +11911,7 @@ void LLCleanRendererVK::computeAvatarVis(const VKCullPush& push, const VKDrawPus
                 const uint32_t sl = slots[si].second;
                 LLVOAvatar* av = slot_av[si];
                 if (sl >= kAvVisSlots || !av || av->isDead() || av->isUIAvatar()) continue;
+                avBoxSeen[sl] = 1u;
                 if (mAvPolicyHidden[sl] || (mAvVis[sl] & kAvVisNoShadow) != 0u) continue;
                 float bmn[3], bmx[3];
                 std::memcpy(bmn, &mAvVis[kAvBoxBase + 6 * sl], 12);
@@ -11919,6 +11922,45 @@ void LLCleanRendererVK::computeAvatarVis(const VKCullPush& push, const VKDrawPus
                                      && !mRigCacheSlotDirty[sl];
                 mSunAvBoxes.push_back({{bmn[0], bmn[1], bmn[2], bmx[0], bmx[1], bmx[2]}, sl,
                                        avatarHasRigidAttach(sl), !worldClean});
+            }
+            // Offline bench replay fallback: derive conservative avatar boxes from mCpuAvatarJoints
+            // so rigged avatars cast into projector / point-light shadow maps and cached sun cascades.
+            const uint32_t jLim = std::min<uint32_t>(mAvatarJointCount, kAvVisSlots);
+            for (uint32_t sl = 0; sl < jLim; ++sl)
+            {
+                if (avBoxSeen[sl] || mAvPolicyHidden[sl] || (mAvVis[sl] & kAvVisNoShadow) != 0u) continue;
+                if ((size_t)(sl + 1u) * kAvatarJointsBytes > mCpuAvatarJoints.size()) break;
+                const float* j0 = reinterpret_cast<const float*>(mCpuAvatarJoints.data() + (size_t)sl * kAvatarJointsBytes);
+                const float px = j0[3], py = j0[7], pz = j0[11];
+                if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) continue;
+                if (px * px + py * py + pz * pz < 1e-4f) continue;
+                const float bmn[3] = { px - 2.5f, py - 2.5f, pz - 2.5f };
+                const float bmx[3] = { px + 2.5f, py + 2.5f, pz + 2.5f };
+                std::memcpy(&mAvVis[kAvBoxBase + 6 * sl], bmn, 12);
+                std::memcpy(&mAvVis[kAvBoxBase + 6 * sl + 3], bmx, 12);
+                const bool worldClean = (mCpuJointPoseClean[sl] != 0u) && !mRigCacheSlotDirty[sl];
+                const bool hasRigid = avatarHasRigidAttach(sl);
+                mSunAvBoxes.push_back({{bmn[0], bmn[1], bmn[2], bmx[0], bmx[1], bmx[2]}, sl, hasRigid, !worldClean});
+                if (mProjActive)
+                {
+                    bool inProj = false;
+                    for (const ProjSlot& ps : mProjSlots)
+                    {
+                        if (!ps.used) continue;
+                        if (boxInPlanes(ps.planes, bmn, bmx)) { inProj = true; break; }
+                        if (ps.pending_move)
+                        {
+                            float np[6][4];
+                            clipPlanes(ps.next_vp, np);
+                            if (boxInPlanes(np, bmn, bmx)) { inProj = true; break; }
+                        }
+                    }
+                    if (inProj)
+                    {
+                        mAvBoxes.push_back({bmn[0], bmn[1], bmn[2], bmx[0], bmx[1], bmx[2]});
+                        mAvBoxRigid.push_back(hasRigid ? 1u : 0u);
+                    }
+                }
             }
         }
     };
@@ -12084,11 +12126,22 @@ void LLCleanRendererVK::computeAvatarVis(const VKCullPush& push, const VKDrawPus
         const bool main_vis = !main_hidden && (d2 < 16.f * 16.f || boxIn(mn, mx));
         // Seen by a shadowed projector: its tile must re-render while the avatar animates,
         // on screen or not; off screen it also casts into the tile (kAvVisProj).
+        // Check both current planes and pending_move next_vp so moving spotlights never drop
+        // an avatar for a frame before invalidateProjShadows commits next_vp.
         bool in_proj = false;
         if (mProjActive && casts)
         {
             for (const ProjSlot& ps : mProjSlots)
-                if (ps.used && boxInPlanes(ps.planes, mn, mx)) { in_proj = true; break; }
+            {
+                if (!ps.used) continue;
+                if (boxInPlanes(ps.planes, mn, mx)) { in_proj = true; break; }
+                if (ps.pending_move)
+                {
+                    float np[6][4];
+                    clipPlanes(ps.next_vp, np);
+                    if (boxInPlanes(np, mn, mx)) { in_proj = true; break; }
+                }
+            }
             if (in_proj)
             {
                 const std::array<float, 6> pb = { mn[0], mn[1], mn[2], mx[0], mx[1], mx[2] };
@@ -26021,7 +26074,7 @@ void LLCleanRendererVK::recordShadows(VkCommandBuffer cmd, const VKCullPush& cul
     uint32_t ovl_cpy_x0[NUM_CASCADES] = {}, ovl_cpy_y0[NUM_CASCADES] = {}, ovl_cpy_x1[NUM_CASCADES] = {}, ovl_cpy_y1[NUM_CASCADES] = {};
     bool ovl_bounded[NUM_CASCADES] = {};
     bool ovl_subcopy[NUM_CASCADES] = {};
-    bool any_copy_depth = false, any_render_depth = false;
+    bool any_render_depth = false;
     bool any_copy_trans = false, any_render_trans = false;
     if (ovl)
     {
@@ -26136,7 +26189,6 @@ void LLCleanRendererVK::recordShadows(VkCommandBuffer cmd, const VKCullPush& cul
                     ovl_subcopy[c] = true;
                 }
             }
-            any_copy_depth |= copy_depth[c];
             any_render_depth |= render_depth[c];
             any_copy_trans |= copy_trans[c];
             any_render_trans |= render_trans[c];
@@ -27738,17 +27790,18 @@ void LLCleanRendererVK::selectProjShadows(const LLVKWorldFrame& wf)
         mode = 1;
         if (!mProjRtWhy) mProjRtWhy = "on shadow maps: the stochastic pass cannot run";
     }
-    // #600: shadow-mapped projectors are wanted (RT off / RT projector shadows off / the RT
-    // fallback): keep -- or get -- the lazy atlas (projAtlasTick, before the next recording;
-    // without it this frame draws them unshadowed).
-    if (!rt && mode != 0 && max_n > 0 && detail >= 2)
+    // #600: shadow-mapped projectors or point-light shadow cubes are wanted: keep or allocate
+    // the lazy atlas (projAtlasTick, before the next recording; without it this frame draws them unshadowed).
+    const bool have_views = !rt && !mShadowViewReqs.empty();
+    if (!rt && mode != 0 && (max_n > 0 || have_views) && detail >= 2)
         mProjAtlasWantedAt = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    // RenderVKProjShadowMax 0 (prefs slider) = no shadow-mapped projectors.
+    // RenderVKProjShadowMax 0 (prefs slider) = no shadow-mapped projectors (unless point cubes queued).
     const bool on = rt ? (mode != 0 && detail >= 2 && mProjShadowSSBO.buffer)
-                       : (mode != 0 && max_n > 0 && detail >= 2 && mProjAtlas.image && mProjPipe && mProjShadowSSBO.buffer
+                       : (mode != 0 && (max_n > 0 || have_views) && detail >= 2 && mProjAtlas.image && mProjPipe && mProjShadowSSBO.buffer
                           && mDsetCullShadow && mShadowCmd[0].buffer);
+    const uint32_t atlas_cap = std::min(std::max(mProjCapacity, 1u), kMaxProjShadows);
     max_n = rt ? std::clamp<uint32_t>(rt_max, 1u, kMaxProjRecords)
-               : std::clamp<uint32_t>(max_n, 1u, std::max(mProjCapacity, 1u));
+               : std::min<uint32_t>(max_n, atlas_cap);
     mProjFocus.valid = false;
     if (!on || !rt) { mProjRTKeys.clear(); mProjRTPrev.clear(); }
     // #567 SHADOW VIEW API: this frame's requests are consumed here (queue them every frame).
@@ -27779,6 +27832,40 @@ void LLCleanRendererVK::selectProjShadows(const LLVKWorldFrame& wf)
         const float dist = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1.f);
         const float lum = std::max({L.color_falloff[0], L.color_falloff[1], L.color_falloff[2]});
         float score = lum * std::min(L.pos_radius[3] / dist, 8.f);   // brightness x apparent size
+        if (!rt)
+        {
+            // Penalize decorative spotlights aimed behind the camera so foreground lights win atlas slots.
+            const float reach = std::min(L.pos_radius[3] * 0.45f, 5.f);
+            const float bx = L.pos_radius[0] + L.proj_axis[0] * reach;
+            const float by = L.pos_radius[1] + L.proj_axis[1] * reach;
+            const float bz = L.pos_radius[2] + L.proj_axis[2] * reach;
+            const float cw = wf.view_proj[3] * bx + wf.view_proj[7] * by + wf.view_proj[11] * bz + wf.view_proj[15];
+            if (cw <= 0.f) score *= 0.35f;
+            // Prioritize projectors whose beam illuminates visible nearby avatars (prevents missing avatar shadows
+            // in dense multi-projector venues where dozens of background lights exceed RenderVKProjShadowMax).
+            const size_t nAv = std::min<size_t>(mAvBoxes.size(), 32u);
+            const float r2 = L.pos_radius[3] * L.pos_radius[3];
+            for (size_t ai = 0; ai < nAv; ++ai)
+            {
+                const auto& ab = mAvBoxes[ai];
+                const float ax = 0.5f * (ab[0] + ab[3]);
+                const float ay = 0.5f * (ab[1] + ab[4]);
+                const float az = 0.5f * (ab[2] + ab[5]);
+                const float adx = ax - L.pos_radius[0], ady = ay - L.pos_radius[1], adz = az - L.pos_radius[2];
+                if (adx * adx + ady * ady + adz * adz >= r2) continue;
+                const float cdx = ax - wf.cam_pos[0], cdy = ay - wf.cam_pos[1], cdz = az - wf.cam_pos[2];
+                if (cdx * cdx + cdy * cdy + cdz * cdz > 24.f * 24.f) continue;
+                const float pw = L.proj_mat[3] * ax + L.proj_mat[7] * ay + L.proj_mat[11] * az + L.proj_mat[15];
+                if (pw <= 0.f) continue;
+                const float pu = (L.proj_mat[0] * ax + L.proj_mat[4] * ay + L.proj_mat[8] * az + L.proj_mat[12]) / pw;
+                const float pv = (L.proj_mat[1] * ax + L.proj_mat[5] * ay + L.proj_mat[9] * az + L.proj_mat[13]) / pw;
+                if (pu >= -0.1f && pu <= 1.1f && pv >= -0.1f && pv <= 1.1f)
+                {
+                    score *= (ai == 0u ? 3.5f : 2.5f);
+                    break;
+                }
+            }
+        }
         if (rt)
         {
             if (std::binary_search(mProjRTKeys.begin(), mProjRTKeys.end(), L.key)) score *= 1.5f;   // hysteresis
@@ -27790,22 +27877,67 @@ void LLCleanRendererVK::selectProjShadows(const LLVKWorldFrame& wf)
         cands.push_back({ (uint32_t)i, score });
     }
     if (!rt)
+    {
+        // Sort projector candidates first (capped at max_n), then admit queued shadow views.
+        // Grouped views (group_key != 0, e.g. 6 faces of one point light cube) are admitted
+        // atomically into remaining atlas_cap slots so partial cubes never waste tiles or starve.
+        auto candKey = [&](const Cand& c) -> uint64_t { return c.ext >= 0 ? s_view_reqs[(size_t)c.ext].key : wf.lights[c.light].key; };
+        std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return candKey(a) < candKey(b); });
+        if (cands.size() > max_n) cands.resize(max_n);
+
+        // Partition queued shadow views into atomic groups (group_key != 0) and singletons.
+        struct GroupCand { uint64_t gkey; float score; std::vector<int32_t> idx; };
+        std::vector<GroupCand> groups;
         for (size_t i = 0; i < s_view_reqs.size(); ++i)
         {
             const ShadowViewReq& r = s_view_reqs[i];
-            if (r.key == 0) continue;
-            float score = r.score;
+            if (r.key == 0 || !std::isfinite(r.score)) continue;
+            float sc = r.score;
             for (const ProjSlot& ps : mProjSlots)
-                if (ps.used && ps.key == r.key) { score *= 1.5f; break; }   // hysteresis
-            if (!std::isfinite(score)) continue;
-            cands.push_back({ 0u, score, (int32_t)i });
+                if (ps.used && ps.key == r.key) { sc *= 1.5f; break; }
+            if (r.group_key != 0)
+            {
+                auto it = std::find_if(groups.begin(), groups.end(), [&](const GroupCand& g) { return g.gkey == r.group_key; });
+                if (it == groups.end()) groups.push_back({r.group_key, sc, {(int32_t)i}});
+                else { it->score = std::max(it->score, sc); it->idx.push_back((int32_t)i); }
+            }
+            else if (cands.size() < atlas_cap)
+            {
+                cands.push_back({0u, sc, (int32_t)i});
+            }
         }
+        std::sort(groups.begin(), groups.end(), [](const GroupCand& a, const GroupCand& b) {
+            return a.score != b.score ? a.score > b.score : a.gkey < b.gkey; });
+        // If projectors fill atlas_cap while a higher-importance point light cube needs 6 tiles,
+        // reserve 6 tiles for the top cube (provided atlas_cap >= 12) so point lights are not starved.
+        if (!groups.empty() && groups[0].idx.size() <= atlas_cap && atlas_cap >= 12u
+            && cands.size() + groups[0].idx.size() > atlas_cap)
+        {
+            const size_t keepProj = atlas_cap - groups[0].idx.size();
+            if (keepProj < cands.size() && groups[0].score >= cands[keepProj].score * 0.5f)
+                cands.resize(keepProj);
+        }
+        for (const GroupCand& g : groups)
+        {
+            if (cands.size() + g.idx.size() <= atlas_cap)
+            {
+                for (int32_t ei : g.idx)
+                    cands.push_back({0u, g.score, ei});
+            }
+        }
+    }
+    else
+    {
+        auto candKey = [&](const Cand& c) -> uint64_t { return wf.lights[c.light].key; };
+        // Ties (equal brightness x size) break on the light key, never on list position.
+        std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return candKey(a) < candKey(b); });
+        if (cands.size() > max_n) cands.resize(max_n);
+    }
     auto candKey = [&](const Cand& c) -> uint64_t { return c.ext >= 0 ? s_view_reqs[(size_t)c.ext].key : wf.lights[c.light].key; };
-    // Ties (equal brightness x size) break on the light key, never on list position.
-    std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return candKey(a) < candKey(b); });
-    if (cands.size() > max_n) cands.resize(max_n);
 
     if (rt)
     {
@@ -27910,10 +28042,12 @@ void LLCleanRendererVK::selectProjShadows(const LLVKWorldFrame& wf)
         }
         ProjSlot& ps = mProjSlots[slot_of[k]];
         // Tile size by apparent size: 1/1, 1/2, 1/4 of a cell.
+        // Cap point-light cube faces at half-cell (<= 512 px) to keep 6-face fill fast.
         const float dx = v_ctr[0] - wf.cam_pos[0], dy = v_ctr[1] - wf.cam_pos[1],
                     dz = v_ctr[2] - wf.cam_pos[2];
         const float cov = v_rad / std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 0.5f);
-        const uint32_t res = cov > 1.f ? cell : (cov > 0.3f ? cell / 2u : std::max(cell / 4u, 128u));
+        uint32_t res = cov > 1.f ? cell : (cov > 0.3f ? cell / 2u : std::max(cell / 4u, 128u));
+        if (ext && R->group_key != 0) res = std::min(res, std::max(cell / 2u, 256u));
         ps.cov = cov;   // (#564: the dynamic-tile budget's influence weight)
         if (res != ps.res)
         {
@@ -37692,9 +37826,16 @@ void LLCleanRendererVK::fillAtmosK(VKSSRInfo& si)
 void LLCleanRendererVK::fillSkyFx(VKSSRInfo& si, uint32_t height)
 {
     si.sky_fx2[0] = 1.f;
+    si.sky_fx2[1] = 0.f;
+    si.sky_fx2[2] = 0.f;
+    si.sky_fx2[3] = 0.f;
 #if defined(LL_HAS_CLEAN_PIPELINE)
     static LLCachedControl<S32> star_count(gSavedSettings, "RenderStarCount", 155000);
+    static LLCachedControl<U32> s_ssr_q(gSavedSettings, "RenderVKSSRQuality", 1U);
+    static LLCachedControl<bool> s_water_opt(gSavedSettings, "RenderVKWaterOpticalFX", true);
     si.sky_fx2[0] = llclamp((F32)(S32)star_count / 155000.f, 0.f, 700000.f / 155000.f);
+    si.sky_fx2[1] = (F32)std::min<U32>(s_ssr_q, 2u);
+    si.sky_fx2[2] = s_water_opt ? 1.f : 0.f;
 
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
     if (!psky) return;
@@ -39047,7 +39188,11 @@ bool LLCleanRendererVK::ensureAoGbufSets()
 {
     if (!mAoPipeG || !mDsetAoGA[0] || !mDsetAoGB[0] || !mAoA.image || !mGbuf[1].view || !mSSRInfoSSBO.buffer)
         return false;
-    if (mAoGbufView == mGbuf[1].view && mAoGbufDepthView == mDepth.view && mAoGbufGen == mTargetGen) return true;
+    if (mAoGbufView == mGbuf[1].view && mAoGbufDepthView == mDepth.view && mAoGbufGen == mTargetGen)
+    {
+        if (mCortaoPacked.image) updateCortaoSets();
+        return true;
+    }
     if (mAoGbufView) vkDeviceWaitIdle(mCtx->device());   // (first write: never bound yet)
     // (#1608: G1's 2D_ARRAY view -- every G-buffer image has one; a stereo frame's AO reads its view's layer)
     if (!mGbuf[1].arrayView) return false;
@@ -39075,6 +39220,7 @@ bool LLCleanRendererVK::ensureAoGbufSets()
         }
         vkUpdateDescriptorSets(mCtx->device(), 4, wr, 0, nullptr);
     }
+    if (mCortaoPacked.image) updateCortaoSets();
     return true;
 }
 
@@ -39127,14 +39273,222 @@ void LLCleanRendererVK::destroyAoDepthMips()
 // path. R32F: linear view depth at 16-bit float would quantize to
 // ~0.25 m at 300 m+, banding the horizon test on distant ground (the artifact class #648
 // is about). ~1.33 x 4 B per AO pixel (5 levels).
+void LLCleanRendererVK::destroyCortaoPacked()
+{
+    if (!mCortaoPacked.image) return;
+    VkDevice dev = mCtx->device();
+    vkDeviceWaitIdle(dev);
+    for (VkImageView& v : mCortaoMipView) if (v) { vkDestroyImageView(dev, v, nullptr); v = VK_NULL_HANDLE; }
+    mCtx->destroyImage(mCortaoPacked);
+    mCortaoPacked = GpuImage{};
+    mCortaoW = mCortaoH = mCortaoLevels = 0;
+    mCortaoBoundDepth = mCortaoBoundNorm = mCortaoBoundG1 = mCortaoBoundAoA = mCortaoBoundAoB = mCortaoBoundMeta = VK_NULL_HANDLE;
+    mCortaoBoundGen = 0;
+    mCortaoPreRan = false;
+}
+
+bool LLCleanRendererVK::updateCortaoSets()
+{
+    if (!mCortaoPacked.image || !mCortaoPacked.arrayView || !mCortaoLut.view || !mCortaoPackedSampler
+        || !mDsetCortaoPre || !mDsetCortaoMain || !mDsetCortaoMainB || !mDsetCortaoMainG || !mDsetCortaoMainBG
+        || !mDepth.arrayView || !mAoA.arrayView || !mAoB.arrayView || !mAoMeta.arrayView || !mSSRInfoSSBO.buffer)
+        return false;
+    VkImageView normV = mAoNormal.arrayView ? mAoNormal.arrayView : mDepth.arrayView;
+    VkImageView g1V = (mGbuf[1].image && mGbuf[1].arrayView) ? mGbuf[1].arrayView : normV;
+    if (mCortaoBoundDepth == mDepth.arrayView && mCortaoBoundNorm == normV && mCortaoBoundG1 == g1V
+        && mCortaoBoundAoA == mAoA.arrayView && mCortaoBoundAoB == mAoB.arrayView
+        && mCortaoBoundMeta == mAoMeta.arrayView && mCortaoBoundGen == mTargetGen)
+        return true;
+    VkDevice dev = mCtx->device();
+    if (mCortaoBoundDepth) vkDeviceWaitIdle(dev);
+
+    VkDescriptorImageInfo di{mDepthSampler, mDepth.arrayView, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo pi{mCortaoPackedSampler, mCortaoPacked.arrayView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo dstA{VK_NULL_HANDLE, mAoA.arrayView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo dstB{VK_NULL_HANDLE, mAoB.arrayView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo metai{VK_NULL_HANDLE, mAoMeta.arrayView, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo luti{mDepthSampler, mCortaoLut.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo ssrBi{mSSRInfoSSBO.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo mipI[kCortaoMips];
+    for (uint32_t l = 0; l < kCortaoMips; ++l)
+        mipI[l] = {VK_NULL_HANDLE, mCortaoMipView[std::min(l, mCortaoLevels - 1)], VK_IMAGE_LAYOUT_GENERAL};
+
+    auto writeMain = [&](VkDescriptorSet mainSet, const VkDescriptorImageInfo& ni, const VkDescriptorImageInfo& dsti)
+    {
+        VkWriteDescriptorSet wm[7]{};
+        wm[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr};
+        wm[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pi, nullptr, nullptr};
+        wm[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dsti, nullptr, nullptr};
+        wm[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ni, nullptr, nullptr};
+        wm[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &metai, nullptr, nullptr};
+        wm[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &luti, nullptr, nullptr};
+        wm[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mainSet, 9, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ssrBi, nullptr};
+        vkUpdateDescriptorSets(dev, 7, wm, 0, nullptr);
+    };
+    auto writeFamily = [&](VkDescriptorSet preSet, VkDescriptorSet mainA, VkDescriptorSet mainB, VkImageView nv)
+    {
+        VkDescriptorImageInfo ni{mDepthSampler, nv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wp[4]{};
+        wp[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr};
+        wp[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ni, nullptr, nullptr};
+        wp[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preSet, 2, 0, kCortaoMips, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, mipI, nullptr, nullptr};
+        wp[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, preSet, 9, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ssrBi, nullptr};
+        vkUpdateDescriptorSets(dev, 4, wp, 0, nullptr);
+        writeMain(mainA, ni, dstA);
+        writeMain(mainB, ni, dstB);
+    };
+    writeFamily(mDsetCortaoPre, mDsetCortaoMain, mDsetCortaoMainB, normV);
+    writeFamily(mDsetCortaoPreG, mDsetCortaoMainG, mDsetCortaoMainBG, g1V);
+    mCortaoBoundDepth = mDepth.arrayView;
+    mCortaoBoundNorm = normV;
+    mCortaoBoundG1 = g1V;
+    mCortaoBoundAoA = mAoA.arrayView;
+    mCortaoBoundAoB = mAoB.arrayView;
+    mCortaoBoundMeta = mAoMeta.arrayView;
+    mCortaoBoundGen = mTargetGen;
+    return true;
+}
+
+void LLCleanRendererVK::ensureCortaoResources(VkCommandBuffer cmd, uint32_t w, uint32_t h)
+{
+    VkMemScope memcat(VKMEM_TARGET);
+    if (!mCortaoPrePipe || !mCortaoMain16Pipe || !mCortaoLut.image || !mDsetCortaoPre || !mAoA.image || !mDepth.image || !w || !h)
+        return;
+    if (mCortaoPacked.image && mCortaoW == w && mCortaoH == h)
+    {
+        updateCortaoSets();
+        return;
+    }
+    destroyCortaoPacked();
+    uint32_t levels = 1;
+    while (levels < kCortaoMips && (std::max(w, h) >> levels) > 0) ++levels;
+    mCortaoPacked = mCtx->createScreenImage(w, h, mViewCount, VK_FORMAT_R32_UINT,
+                                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            VK_IMAGE_ASPECT_COLOR_BIT, levels);
+    if (mCortaoPacked.image && !mCtx->addArrayView(mCortaoPacked, VK_IMAGE_ASPECT_COLOR_BIT, levels))
+        mCtx->destroyImage(mCortaoPacked);
+    if (!mCortaoPacked.image) { mCortaoPacked = GpuImage{}; return; }
+    mCtx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mCortaoPacked.image, "cortaoPackedMips");
+    for (uint32_t l = 0; l < levels; ++l)
+        mCortaoMipView[l] = mCtx->createView(mCortaoPacked.image, VK_FORMAT_R32_UINT, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                             VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 0, mViewCount);
+    mCortaoW = w; mCortaoH = h; mCortaoLevels = levels;
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.image = mCortaoPacked.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, VK_REMAINING_ARRAY_LAYERS};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1; dep.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    updateCortaoSets();
+    LL_INFOS("Vulkan") << "CORTAO packed pyramid " << w << "x" << h << " (" << levels << " levels, R32U)" << LL_ENDL;
+}
+
+void LLCleanRendererVK::recordCortaoPrepass(VkCommandBuffer cmd, uint32_t width, uint32_t height)
+{
+    mCortaoPreRan = false;
+    if (!mCortaoPacked.image || mCortaoW != width || mCortaoH != height || !mCortaoLevels) return;
+    if (!updateCortaoSets()) return;
+    struct CortaoPrePush { float inv_proj[16]; float screen[4]; uint32_t cfg[4]; } p{};
+    static_assert(sizeof(CortaoPrePush) == 96, "CortaoPrePush must match clean_cortao_prepass.comp");
+    VK_PUSH_BUDGET_CHECK(p);
+    std::memcpy(p.inv_proj, mCurInvProj, sizeof(p.inv_proj));
+    p.screen[0] = (float)width; p.screen[1] = (float)height;
+    p.screen[2] = 1.f / (float)width; p.screen[3] = 1.f / (float)height;
+    const bool moving = mTaaJitterOn || mAoTemporalNow;
+    p.cfg[0] = mCortaoLevels;
+    p.cfg[1] = moving ? (mAoFrame + (mOffscreen ? snapSample() : 0u)) : 0u;
+    VkPipeline pipe = mAoFromGbuf ? mCortaoPrePipeG : mCortaoPrePipe;
+    VkDescriptorSet ds = mAoFromGbuf ? mDsetCortaoPreG : mDsetCortaoPre;
+    if (!pipe || !ds) return;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mCortaoPreLayout, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(cmd, mCortaoPreLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    {
+        GpuPassScope gpuPass(*this, cmd, "g_ao_depthmip");
+        vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, mViewCount);
+    }
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1; dep.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    gpuSubMark(cmd, "g_ao_depthmip");
+    mCortaoPreRan = true;
+}
+
+void LLCleanRendererVK::aoStageCortao(VkCommandBuffer cmd, uint32_t width, uint32_t height)
+{
+    if (!mCortaoPreRan || !updateCortaoSets()) return;
+    F32 radius = 0.5f, strength = 1.f, bounce = 0.f;
+    U32 qtier = 0;
+#if defined(LL_HAS_CLEAN_PIPELINE)
+    static LLCachedControl<F32> s_rad(gSavedSettings, "RenderVKGTAORadius", 0.5f);
+    static LLCachedControl<F32> s_str(gSavedSettings, "RenderVKAOStrength", 1.f);
+    static LLCachedControl<F32> s_mb(gSavedSettings, "RenderVKGTAOMultiBounce", 0.f);
+    static LLCachedControl<U32> s_gt_q(gSavedSettings, "RenderVKGTAOQuality", 0U);
+    radius = llclamp((F32)s_rad, 0.05f, 16.f);
+    strength = llclamp((F32)s_str, 0.1f, 8.f);
+    bounce = llclamp((F32)s_mb, 0.f, 0.95f);
+    qtier = std::min<U32>(s_gt_q, 2u);
+#endif
+    const bool use8 = (qtier >= 1u);
+    VkPipeline pipe = mAoFromGbuf ? (use8 ? mCortaoMain8PipeG : mCortaoMain16PipeG)
+                                  : (use8 ? mCortaoMain8Pipe  : mCortaoMain16Pipe);
+    // Match aoStage() (#843): when the temporal accumulator runs, stage 0 writes mAoB so stage 3 reads B -> A.
+    const bool useB = mAoTemporalNow;
+    VkDescriptorSet ds = mAoFromGbuf ? (useB ? mDsetCortaoMainBG : mDsetCortaoMainG)
+                                     : (useB ? mDsetCortaoMainB  : mDsetCortaoMain);
+    if (!pipe || !ds) return;
+    struct CortaoMainPush { float inv_proj[16]; float screen[4]; float params[4]; uint32_t cfg[4]; } p{};
+    static_assert(sizeof(CortaoMainPush) == 112, "CortaoMainPush must match clean_cortao_main.comp");
+    VK_PUSH_BUDGET_CHECK(p);
+    std::memcpy(p.inv_proj, mCurInvProj, sizeof(p.inv_proj));
+    p.screen[0] = (float)width; p.screen[1] = (float)height;
+    p.screen[2] = 1.f / (float)width; p.screen[3] = 1.f / (float)height;
+    p.params[0] = radius;
+    p.params[1] = strength;
+    p.params[2] = bounce;
+    p.params[3] = 0.20f;
+    const bool moving = mTaaJitterOn || mAoTemporalNow;
+    p.cfg[0] = moving ? (mAoFrame + (mOffscreen ? snapSample() : 0u)) : 0u;
+    p.cfg[1] = mAoHalf ? 1u : 0u;
+    const uint32_t gx = mAoHalf ? ((width + 1) / 2 + 7) / 8 : (width + 7) / 8;
+    const uint32_t gy = mAoHalf ? ((height + 1) / 2 + 7) / 8 : (height + 7) / 8;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mCortaoMainLayout, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(cmd, mCortaoMainLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+    {
+        GpuPassScope gpuPass(*this, cmd, aoKernelMark());
+        vkCmdDispatch(cmd, gx, gy, mViewCount);
+    }
+    if (!mOffscreen) ++mAoFrame;   // advance CORTAO temporal noise rotation frame
+}
+
 void LLCleanRendererVK::ensureAoDepthMips(VkCommandBuffer cmd, uint32_t w, uint32_t h)
 {
     VkMemScope memcat(VKMEM_TARGET);   // #407
     bool want = false;
+    U32 ao_method = 1;
 #if defined(LL_HAS_CLEAN_PIPELINE)
     static LLCachedControl<bool> s_ao(gSavedSettings, "RenderDeferredSSAO", true);
+    static LLCachedControl<U32>  s_method(gSavedSettings, "RenderVKAOMethod", 1U);
     want = s_ao;
+    ao_method = s_method;
 #endif
+    if (want && ao_method == 3u && mCortaoPrePipe && mCortaoMain16Pipe && mCortaoLut.image && mAoA.image && mDepth.image && w && h)
+    {
+        if (mAoZ.image) { destroyAoDepthMips(); writeAoViewZBinding(); }
+        ensureCortaoResources(cmd, w, h);
+        return;
+    }
+    if (mCortaoPacked.image) destroyCortaoPacked();
     want = want && mAoZPipe && mDslAoZ && mAoPipe && mAoA.image && mDsetAoA[0] && mDepth.image && w && h;
     if (!want)
     {
@@ -39238,6 +39592,19 @@ float LLCleanRendererVK::aoEffectRadius(uint32_t height) const
 void LLCleanRendererVK::recordAoDepthMips(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 {
     mAoMipsNow = false;
+    mCortaoPreRan = false;
+    {
+        U32 ao_method = 1;
+#if defined(LL_HAS_CLEAN_PIPELINE)
+        static LLCachedControl<U32> s_method(gSavedSettings, "RenderVKAOMethod", 1U);
+        ao_method = s_method;
+#endif
+        if (ao_method == 3u && mCortaoPacked.image && mCortaoW == width && mCortaoH == height)
+        {
+            recordCortaoPrepass(cmd, width, height);
+            return;
+        }
+    }
     if (!mAoZ.image || !mAoZPipe || !mDsetAoZ || mAoZW != width || mAoZH != height
         || mAoViewZBound != mAoZ.arrayView || !mAoZLevels)
         return;
@@ -39394,8 +39761,8 @@ const char* LLCleanRendererVK::aoKernelMark() const
 {
     // (RenderVKAOHalfRes: g_ssao_half / g_gtao_half.)
     // (#86 RTAO: g_rtao / g_rtao_half -- the rays, plus the GTAO contact pass when on.)
-    if (mAoHalf) return mAoMethod == 0 ? "g_ssao_half" : (mAoMethod == 2 ? "g_rtao_half" : "g_gtao_half");
-    return mAoMethod == 0 ? "g_ssao" : (mAoMethod == 2 ? "g_rtao" : "g_gtao");
+    if (mAoHalf) return mAoMethod == 0 ? "g_ssao_half" : (mAoMethod == 2 ? "g_rtao_half" : (mAoMethod == 3 ? "g_cortao_half" : "g_gtao_half"));
+    return mAoMethod == 0 ? "g_ssao" : (mAoMethod == 2 ? "g_rtao" : (mAoMethod == 3 ? "g_cortao" : "g_gtao"));
 }
 
 // One AO dispatch (phase 2 interleaves them with the RT mask): stage 0 = SSAO / GTAO -> A,
@@ -39451,7 +39818,7 @@ void LLCleanRendererVK::aoStage(VkCommandBuffer cmd, uint32_t width, uint32_t he
         // (no RT GPU / RT off / TLAS not built this frame / RT stand-down). The history resets
         // on the switch (mAoHistMethod), as on any method change.
         const bool rt = method == 2u && rtaoReady();
-        mAoMethod = rt ? 2 : (method >= 1u ? 1 : 0);
+        mAoMethod = rt ? 2 : ((method == 3u && mCortaoPreRan) ? 3 : (method >= 1u ? 1 : 0));
         if (method == 2u && !mOffscreen && mRtaoLogged != (rt ? 1u : 0u))
         {
             mRtaoLogged = rt ? 1u : 0u;
@@ -39465,6 +39832,11 @@ void LLCleanRendererVK::aoStage(VkCommandBuffer cmd, uint32_t width, uint32_t he
     if (stage == 0 && mAoMethod == 2 && !rtContact)
     {
         aoStageRt(cmd, width, height);   // (+ the GTAO contact pass, which re-enters below)
+        return;
+    }
+    if (stage == 0 && mAoMethod == 3 && !rtContact)
+    {
+        aoStageCortao(cmd, width, height);
         return;
     }
 #if defined(LL_HAS_CLEAN_PIPELINE)
@@ -39661,7 +40033,7 @@ void LLCleanRendererVK::aoStage(VkCommandBuffer cmd, uint32_t width, uint32_t he
             p.params[0] *= bs;
         }
         p.params[1] = dist_factor;
-        p.params[2] = mAoMipsNow ? 1.f : 0.f;   // #648: depth-derived plane test, exact tap positions
+        p.params[2] = (mAoMipsNow || mCortaoPreRan) ? 1.f : 0.f;   // #648: depth-derived plane test, smooth vertex normal
         // #648 round 5: RenderVKAOBlur 0 = pass-through (A/B); RenderVKAOBlurTol > 0 = an
         // absolute plane tolerance (m) instead of LL's 0.7%-of-depth one (which merged
         // shell-grass layers past a fixed distance). 0 = LL's relative tolerance.
@@ -39892,7 +40264,7 @@ void LLCleanRendererVK::recordAO(VkCommandBuffer cmd, uint32_t width, uint32_t h
     // #828: closes the window opened by the previous mark (on the async queue a_begin, the
     // segment's first command) over the entry barrier above, so g_ao_depthmip is the MIP
     // build alone -- the 2.05 ms measured on a GTX 1080 / 4K async segment included it.
-    if (mAoZ.image) gpuSubMark(cmd, "g_ao_entry");
+    if (mAoZ.image || mCortaoPacked.image) gpuSubMark(cmd, "g_ao_entry");
     recordAoDepthMips(cmd, width, height);   // #648 (marks g_ao_depthmip; latches mAoMipsNow)
     aoTemporalBegin(width, height);          // #843 (latches mAoTemporalNow)
     aoStage(cmd, width, height, 0);
@@ -41566,10 +41938,10 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
     db0[1].descriptorCount=1; db0[1].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
     db0[2].binding=2; db0[2].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;   // avatar joints
     db0[2].descriptorCount=1; db0[2].stageFlags=VK_SHADER_STAGE_VERTEX_BIT;
-    for (int i = 3; i < 7; ++i)   // local lights: lights, cluster counts/indices, info (FS)
+    for (int i = 3; i < 7; ++i)   // local lights: lights, cluster counts/indices, info (VS + FS + CS)
     {
         db0[i].binding=i; db0[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        db0[i].descriptorCount=1; db0[i].stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;
+        db0[i].descriptorCount=1; db0[i].stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     // PER-FRAME CONSTANTS AS UNIFORM BUFFERS (#814): 6 (light info) and 9 (frame info) are
     // read with dynamically uniform addresses only; as UBOs NVIDIA feeds them to the ALU as
@@ -44021,6 +44393,129 @@ bool LLCleanRendererVK::init(VkDeviceContext& ctx, VkFormat colorFormat)
             VkShaderModule sm = moduleFromSpv(dev, kWorldAoDepthSpdSpv, kWorldAoDepthSpdSpv_bytes);
             createComputePipelineInto(dev, sm, mAoZLayout, 0, viewCountSpec(mViewCount), &mAoZSpdPipe, "mAoZSpdPipe");
             destroyShaderModuleDeferred(dev, sm, nullptr);
+
+            // ARCH-18 CORTAO (RenderVKAOMethod = 3): CLAMP_TO_BORDER int-0 sampler + embedded 18 KB 3D LUT + pipelines.
+            {
+                VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                sci.magFilter = VK_FILTER_NEAREST; sci.minFilter = VK_FILTER_NEAREST;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                sci.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+                sci.maxLod = 16.f;
+                if (vkCreateSampler(dev, &sci, nullptr, &mCortaoPackedSampler) == VK_SUCCESS)
+                {
+                    GpuBuffer staging;
+                    {
+                        VkMemScope memcat(VKMEM_TARGET);
+                        VkDeviceContext::SoftAllocScope soft(mCtx);
+                        mCortaoLut = mCtx->createImage3D(kCortaoLutW, kCortaoLutH, kCortaoLutD, VK_FORMAT_R16_UINT,
+                                                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                        if (mCortaoLut.image)
+                            staging = mCtx->createBuffer(sizeof(kCortaoOccluderLut), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    }
+                    if (mCortaoLut.image && staging.mapped)
+                    {
+                        std::memcpy(staging.mapped, kCortaoOccluderLut, sizeof(kCortaoOccluderLut));
+                        mCtx->submitImmediate([&](VkCommandBuffer c)
+                        {
+                            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                            b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                            b.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                            b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                            b.image = mCortaoLut.image;
+                            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                            VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                            d.imageMemoryBarrierCount = 1; d.pImageMemoryBarriers = &b;
+                            vkCmdPipelineBarrier2(c, &d);
+                            VkBufferImageCopy bc{};
+                            bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            bc.imageExtent = {kCortaoLutW, kCortaoLutH, kCortaoLutD};
+                            vkCmdCopyBufferToImage(c, staging.buffer, mCortaoLut.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+                            b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                            b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                            b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            vkCmdPipelineBarrier2(c, &d);
+                        });
+                        mCtx->destroyBuffer(staging);
+                        mCtx->setObjectName(VK_OBJECT_TYPE_IMAGE, (uint64_t)mCortaoLut.image, "cortaoOccluderLut");
+
+                        VkDescriptorSetLayoutBinding pb[4]{};
+                        pb[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        pb[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        pb[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kCortaoMips, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        pb[3] = {9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        VkDescriptorSetLayoutCreateInfo pl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                        pl.bindingCount = 4; pl.pBindings = pb;
+                        VK_CHECK(vkdCreateSetLayout(dev, &pl, &mDslCortaoPre, "mDslCortaoPre"));
+
+                        VkDescriptorSetLayoutBinding mb[7]{};
+                        mb[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        mb[6] = {9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        VkDescriptorSetLayoutCreateInfo ml{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                        ml.bindingCount = 7; ml.pBindings = mb;
+                        VK_CHECK(vkdCreateSetLayout(dev, &ml, &mDslCortaoMain, "mDslCortaoMain"));
+
+                        VK_CHECK(mCortaoPool.create(dev, "cortao", {{mDslCortaoPre, 2}, {mDslCortaoMain, 4}}));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoPre, &mDsetCortaoPre));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoPre, &mDsetCortaoPreG));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoMain, &mDsetCortaoMain));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoMain, &mDsetCortaoMainB));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoMain, &mDsetCortaoMainG));
+                        VK_CHECK(mCortaoPool.allocate(mDslCortaoMain, &mDsetCortaoMainBG));
+
+                        VkPushConstantRange ppc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 96};
+                        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                        pli.setLayoutCount = 1; pli.pSetLayouts = &mDslCortaoPre;
+                        pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &ppc;
+                        VK_CHECK(vkdCreatePipelineLayout(dev, &pli, &mCortaoPreLayout, "mCortaoPreLayout"));
+
+                        VkPushConstantRange mpc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 112};
+                        VkPipelineLayoutCreateInfo mli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                        mli.setLayoutCount = 1; mli.pSetLayouts = &mDslCortaoMain;
+                        mli.pushConstantRangeCount = 1; mli.pPushConstantRanges = &mpc;
+                        VK_CHECK(vkdCreatePipelineLayout(dev, &mli, &mCortaoMainLayout, "mCortaoMainLayout"));
+
+                        VkShaderModule pm = moduleFromSpv(dev, kWorldCortaoPreSpv, kWorldCortaoPreSpv_bytes);
+                        createComputePipelineInto(dev, pm, mCortaoPreLayout, 0, viewCountSpec(mViewCount), &mCortaoPrePipe, "mCortaoPrePipe");
+                        createComputePipelineInto(dev, pm, mCortaoPreLayout, 0, aoGbufSpec(mViewCount), &mCortaoPrePipeG, "mCortaoPrePipeG");
+                        destroyShaderModuleDeferred(dev, pm, nullptr);
+
+                        const uint32_t* spv8 = mAoFormat == VK_FORMAT_R8_UNORM ? kWorldCortao8R8Spv
+                                             : mAoFormat == VK_FORMAT_R16_SFLOAT ? kWorldCortao8R16Spv : kWorldCortao8R32Spv;
+                        const size_t bytes8 = mAoFormat == VK_FORMAT_R8_UNORM ? kWorldCortao8R8Spv_bytes
+                                            : mAoFormat == VK_FORMAT_R16_SFLOAT ? kWorldCortao8R16Spv_bytes : kWorldCortao8R32Spv_bytes;
+                        VkShaderModule m8 = moduleFromSpv(dev, spv8, bytes8);
+                        createComputePipelineInto(dev, m8, mCortaoMainLayout, 0, viewCountSpec(mViewCount), &mCortaoMain8Pipe, "mCortaoMain8Pipe");
+                        createComputePipelineInto(dev, m8, mCortaoMainLayout, 0, aoGbufSpec(mViewCount), &mCortaoMain8PipeG, "mCortaoMain8PipeG");
+                        destroyShaderModuleDeferred(dev, m8, nullptr);
+
+                        const uint32_t* spv16 = mAoFormat == VK_FORMAT_R8_UNORM ? kWorldCortao16R8Spv
+                                              : mAoFormat == VK_FORMAT_R16_SFLOAT ? kWorldCortao16R16Spv : kWorldCortao16R32Spv;
+                        const size_t bytes16 = mAoFormat == VK_FORMAT_R8_UNORM ? kWorldCortao16R8Spv_bytes
+                                             : mAoFormat == VK_FORMAT_R16_SFLOAT ? kWorldCortao16R16Spv_bytes : kWorldCortao16R32Spv_bytes;
+                        VkShaderModule m16 = moduleFromSpv(dev, spv16, bytes16);
+                        createComputePipelineInto(dev, m16, mCortaoMainLayout, 0, viewCountSpec(mViewCount), &mCortaoMain16Pipe, "mCortaoMain16Pipe");
+                        createComputePipelineInto(dev, m16, mCortaoMainLayout, 0, aoGbufSpec(mViewCount), &mCortaoMain16PipeG, "mCortaoMain16PipeG");
+                        destroyShaderModuleDeferred(dev, m16, nullptr);
+                    }
+                    else
+                    {
+                        if (staging.buffer) mCtx->destroyBuffer(staging);
+                        if (mCortaoLut.image) { mCtx->destroyImage(mCortaoLut); mCortaoLut = GpuImage{}; }
+                    }
+                }
+            }
         }
         else
         {
@@ -45916,6 +46411,17 @@ void LLCleanRendererVK::shutdown()
     if (mAoZLayout) vkDestroyPipelineLayout(dev, mAoZLayout, nullptr);
     if (mDslAoZ) vkdDestroySetLayout(dev, mDslAoZ);
     mAoZPipe = VK_NULL_HANDLE; mAoZSpdPipe = VK_NULL_HANDLE; mAoZLayout = VK_NULL_HANDLE; mDslAoZ = VK_NULL_HANDLE;
+    destroyCortaoPacked();
+    if (mCortaoLut.image) { mCtx->destroyImage(mCortaoLut); mCortaoLut = GpuImage{}; }
+    if (mCortaoPackedSampler) { vkDestroySampler(dev, mCortaoPackedSampler, nullptr); mCortaoPackedSampler = VK_NULL_HANDLE; }
+    for (VkPipeline* p : {&mCortaoPrePipe, &mCortaoPrePipeG, &mCortaoMain8Pipe, &mCortaoMain8PipeG, &mCortaoMain16Pipe, &mCortaoMain16PipeG})
+        if (*p) { vkDestroyPipeline(dev, *p, nullptr); *p = VK_NULL_HANDLE; }
+    if (mCortaoPreLayout) { vkDestroyPipelineLayout(dev, mCortaoPreLayout, nullptr); mCortaoPreLayout = VK_NULL_HANDLE; }
+    if (mCortaoMainLayout) { vkDestroyPipelineLayout(dev, mCortaoMainLayout, nullptr); mCortaoMainLayout = VK_NULL_HANDLE; }
+    mCortaoPool.destroy();
+    mDsetCortaoPre = mDsetCortaoPreG = mDsetCortaoMain = mDsetCortaoMainB = mDsetCortaoMainG = mDsetCortaoMainBG = VK_NULL_HANDLE;
+    if (mDslCortaoPre) { vkdDestroySetLayout(dev, mDslCortaoPre); mDslCortaoPre = VK_NULL_HANDLE; }
+    if (mDslCortaoMain) { vkdDestroySetLayout(dev, mDslCortaoMain); mDslCortaoMain = VK_NULL_HANDLE; }
     if (mRtaoPipe) vkDestroyPipeline(dev, mRtaoPipe, nullptr);     // #86 RTAO
     if (mRtaoPipeG) vkDestroyPipeline(dev, mRtaoPipeG, nullptr);
     if (mRtaoLayout) vkDestroyPipelineLayout(dev, mRtaoLayout, nullptr);
@@ -52703,10 +53209,15 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
                     // (the front layer needs stage C's set: b7-b12 follow the deferred set's own; no set, no front
                     //  layer -- every layer from the volume)
                     mBlendSplit->syncDeferSet(mDsetDefer, mDeferSetGen, mClkOn);
-                    mBsFrontNow = (frontMode != 0u) && !stereoActive() && mBlendSplit->xluSet() != VK_NULL_HANDLE
-                               && deferAuxBasePipe() != VK_NULL_HANDLE;
-                    mBsFrontReflOnly = mBsFrontNow && frontMode == 2u;
                     if (mLitRt && mRT && mDrawLayoutRt && mBlendSplit->rtBuilt()) mBsRtSet = mRT->consumerSet();
+                    // On RT-shadowed frames Stage C (AuxBase/AuxLocal DEFER_FLAG_XLU) relies on Pass 14 uRtFwdX
+                    // for sun and local light shadows; if RT forward lighting is unavailable this frame (e.g. RT
+                    // reflections off, stand-down, or resize transition), route through BsVolumeRt instead of
+                    // running Stage C unshadowed.
+                    const bool frontShadowsOk = !mLitRt || (mRtFwdNow && blendFrontLightOn()) || mBsRtSet == VK_NULL_HANDLE;
+                    mBsFrontNow = (frontMode != 0u) && !stereoActive() && mBlendSplit->xluSet() != VK_NULL_HANDLE
+                               && deferAuxBasePipe() != VK_NULL_HANDLE && frontShadowsOk;
+                    mBsFrontReflOnly = mBsFrontNow && frontMode == 2u;
                 }
             }
             else if ((mBlendSplit->volumeBytes() || mBlendSplit->frontBytes()) && ++mBsIdle > 600u)
@@ -55279,7 +55790,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
 #if defined(LL_HAS_CLEAN_PIPELINE)
     if (wxLateWanted())
     {
-        const bool ready = mWeather->lateReady(uiLayerFormat(), mDepthFormat, mDslGrade);   // (also the warm-up)
+        const bool ready = mWeather->lateReady(uiLayerFormat(), mDepthFormat, mDslGrade, mDslDraw0);   // (also the warm-up)
         if (mWeather->precipNow() && (ready || !mWeather->lateFailed()))
         {
             wxPrecipInScene = false;
@@ -55289,8 +55800,8 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
 #endif
     if (mWeather && mWeatherNow && mWeather->precipNow() && !snapAvatarLayerNow())   // (#1328: not in a transparent avatar layer)
     {
-        if (wxPrecipInScene) mWeather->recordDraw(cmd, true, this);
-        else mWeather->recordDraw(cmd, false, this);   // (#1517: splashes / streams only)
+        if (wxPrecipInScene) mWeather->recordDraw(cmd, true, mDsetDraw0, this);
+        else mWeather->recordDraw(cmd, false, mDsetDraw0, this);   // (#1517: splashes / streams only)
         gpuSubMark(cmd, "g_weather");
     }
     if (godRaysLate)
@@ -55898,7 +56409,7 @@ GpuPassScope preStaticScope(*this, cmd, "g_pre_static");
         mWxLateTp[29] = mTaaJitterOn ? mTaaJitter[3] : 0.f;
         static_assert(sizeof(mWxLateTp) == LLCleanWeatherVK::kLatePushFloats * sizeof(float),
                       "the late precipitation's push block");
-        mWeather->recordDrawLate(cmd, mExposureImg.view, colorView, mDsetGrade, mWxLateTp, this);
+        mWeather->recordDrawLate(cmd, mExposureImg.view, colorView, mDsetGrade, mDsetDraw0, mWxLateTp, this);
         endRenderingViews(cmd);
         // The world back to its attachment layout for what follows (the capture copies, the encode).
         VkImageMemoryBarrier2 wa{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};

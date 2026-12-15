@@ -499,6 +499,59 @@
     },
     {
       "file": "floater_preferences_graphics_advanced.xml",
+      "name": "PointLightShadows",
+      "kind": "combo_box",
+      "label": "Point light shadows (raster)",
+      "label_source": "preceding text (association candidate)",
+      "path": "Advanced Graphics / adv_tab_container / Lighting & atmosphere / adv_tab_lighting_scroll_panel",
+      "binding": "RenderVKPointShadowMaps",
+      "scope": "global",
+      "restart_hint": false,
+      "options": [
+        "Off",
+        "Cube maps"
+      ],
+      "area": "Graphics",
+      "group": "Lights and shadows",
+      "ancestors": [
+        "adv_tab_container",
+        "adv_tab_lighting",
+        "adv_tab_lighting_scroll",
+        "adv_tab_lighting_scroll_panel"
+      ],
+      "instance_name": "PointLightShadows",
+      "occurrence": 0,
+      "tooltip": "Bright nearby point lights cast cube shadows in raster mode using spare tiles in the projector shadow atlas.",
+      "restart": "",
+      "minimum": "",
+      "maximum": "",
+      "increment": "",
+      "password": false,
+      "xui_hidden": false,
+      "choices": [
+        {
+          "label": "Off",
+          "value": "0",
+          "enabled": true
+        },
+        {
+          "label": "Cube maps",
+          "value": "1",
+          "enabled": true
+        }
+      ],
+      "owner": "prefs_graphics_advanced",
+      "feature": "projector-shadows",
+      "action_owner": "",
+      "numeric": false,
+      "tab": "Rendering",
+      "tip_low": "",
+      "tip_high": "",
+      "tip_cost": "Raster mode only; ray tracing handles point shadows automatically.",
+      "tip_own": true
+    },
+    {
+      "file": "floater_preferences_graphics_advanced.xml",
       "name": "GlobalIllumination",
       "kind": "combo_box",
       "label": "Global illumination",
@@ -998,7 +1051,8 @@
       "options": [
         "SSAO",
         "GTAO (ground truth)",
-        "Ray traced (RTAO)"
+        "Ray traced (RTAO)",
+        "CORTAO (circular ray-traced)"
       ],
       "area": "Graphics",
       "group": "Lights and shadows",
@@ -1010,7 +1064,7 @@
       ],
       "instance_name": "AOMethod",
       "occurrence": 0,
-      "tooltip": "How the soft corner shadows are worked out. GTAO is more accurate than SSAO; ray traced also sees things off screen.",
+      "tooltip": "How soft corner shadows are computed. GTAO and CORTAO are accurate screen-space methods (CORTAO uses fewer fetches); ray traced also sees off screen.",
       "restart": "",
       "minimum": "",
       "maximum": "",
@@ -1031,6 +1085,11 @@
         {
           "label": "Ray traced (RTAO)",
           "value": "2",
+          "enabled": true
+        },
+        {
+          "label": "CORTAO (circular ray-traced)",
+          "value": "3",
           "enabled": true
         }
       ],
@@ -1451,6 +1510,65 @@
       "tab": "Rendering",
       "tip_low": "",
       "tip_high": "",
+      "tip_cost": "",
+      "tip_own": true
+    },
+    {
+      "file": "floater_preferences_graphics_advanced.xml",
+      "name": "WeatherRainFX",
+      "kind": "combo_box",
+      "label": "Rain effects",
+      "label_source": "preceding text (association candidate)",
+      "path": "Advanced Graphics / adv_tab_container / Lighting & atmosphere / adv_tab_lighting_scroll_panel",
+      "binding": "RenderVKWeatherRainFX",
+      "scope": "global",
+      "restart_hint": false,
+      "options": [
+        "Fast",
+        "Lit streaks",
+        "Lit + refraction"
+      ],
+      "area": "Graphics",
+      "group": "Lights and transparency",
+      "ancestors": [
+        "adv_tab_container",
+        "adv_tab_lighting",
+        "adv_tab_lighting_scroll",
+        "adv_tab_lighting_scroll_panel"
+      ],
+      "instance_name": "WeatherRainFX",
+      "occurrence": 0,
+      "tooltip": "Shading detail of falling rain and splashes: flat streaks, lit oscillating drops with local-light scatter, or lit drops with near-camera refraction.",
+      "restart": "",
+      "minimum": "",
+      "maximum": "",
+      "increment": "",
+      "password": false,
+      "xui_hidden": false,
+      "choices": [
+        {
+          "label": "Fast",
+          "value": "0",
+          "enabled": true
+        },
+        {
+          "label": "Lit streaks",
+          "value": "1",
+          "enabled": true
+        },
+        {
+          "label": "Lit + refraction",
+          "value": "2",
+          "enabled": true
+        }
+      ],
+      "owner": "prefs_graphics_advanced",
+      "feature": "",
+      "action_owner": "",
+      "numeric": true,
+      "tab": "Rendering",
+      "tip_low": "Fast · flat streaks",
+      "tip_high": "Lit + refraction",
       "tip_cost": "",
       "tip_own": true
     },
@@ -3028,6 +3146,65 @@
       "tip_low": "",
       "tip_high": "",
       "tip_cost": "Costs GPU time.",
+      "tip_own": true
+    },
+    {
+      "file": "floater_preferences_graphics_advanced.xml",
+      "name": "SSRQuality",
+      "kind": "combo_box",
+      "label": "SSR roughness range",
+      "label_source": "preceding text (association candidate)",
+      "path": "Advanced Graphics / adv_tab_container / Reflections / adv_tab_reflections_scroll_panel",
+      "binding": "RenderVKSSRQuality",
+      "scope": "global",
+      "restart_hint": false,
+      "options": [
+        "Mirror only",
+        "Glossy",
+        "Extended glossy"
+      ],
+      "area": "Graphics",
+      "group": "Reflections",
+      "ancestors": [
+        "adv_tab_container",
+        "adv_tab_reflections",
+        "adv_tab_reflections_scroll",
+        "adv_tab_reflections_scroll_panel"
+      ],
+      "instance_name": "SSRQuality",
+      "occurrence": 0,
+      "tooltip": "How rough a surface can be and still get screen-space reflections: mirror only, glossy with cone blur, or extended glossy.",
+      "restart": "",
+      "minimum": "",
+      "maximum": "",
+      "increment": "",
+      "password": false,
+      "xui_hidden": false,
+      "choices": [
+        {
+          "label": "Mirror only",
+          "value": "0",
+          "enabled": true
+        },
+        {
+          "label": "Glossy",
+          "value": "1",
+          "enabled": true
+        },
+        {
+          "label": "Extended glossy",
+          "value": "2",
+          "enabled": true
+        }
+      ],
+      "owner": "prefs_graphics_advanced",
+      "feature": "",
+      "action_owner": "",
+      "numeric": true,
+      "tab": "Rendering",
+      "tip_low": "Mirror only · fastest",
+      "tip_high": "Extended glossy",
+      "tip_cost": "Costs more GPU time on glossy floors and walls.",
       "tip_own": true
     },
     {
@@ -55552,6 +55729,7 @@
       "parent": "RenderVKProjectorShadows",
       "children": [
         "RenderVKProjShadowMax",
+        "RenderVKPointShadowMaps",
         "RenderVKProjStochasticSamples",
         "RenderVKProjStochasticAdaptive",
         "RenderVKProjStochasticAdaptiveSamples"
@@ -57866,7 +58044,7 @@
     }
   ],
   "meta_placements": 340,
-  "source_placements": 977,
+  "source_placements": 980,
   "supplemental_placements": 4,
   "baseline_placements": 954,
   "baseline_keys": 652

@@ -2518,7 +2518,8 @@ bool LLAppViewer::doFrame()
             // background rate, and RenderFPSLimit must not cap it below the display. Desktop:
             // active() is false.
             const bool xr_running = LLXrSession::active() && LLXrSession::instance().sessionRunning();
-            const bool in_background = !LLApp::isExiting() && !xr_running && viewerInBackground();
+            const bool bench_running = SLBench::runActive();
+            const bool in_background = !LLApp::isExiting() && !xr_running && !bench_running && viewerInBackground();
 
             // Frame rate cap: pace frames to a deadline that advances by one frame budget.
             // Only the unused part of the budget is slept, so a frame that is already slower
@@ -9429,7 +9430,7 @@ void slBackgroundPauseUpdate()
     in.popouts = LLFloaterPopout::hasWork();
     in.media = LLViewerMedia::instanceExists() && LLViewerMedia::getInstance()->isAnyTimeMediaPlaying();
     in.capture = SLVideoRecorder::busy() || (SLVideoStudio::active() && SLVideoStudio::playing())
-        || LLRegionMapCapture::isRunning() || SLBench::replayDrivesWorld();
+        || LLRegionMapCapture::isRunning() || SLBench::runActive();
     in.deviceLost = vkDeviceIsLost();
     // The world settles first: login, kSettleSecs after it, and every shader batch landed.
     {

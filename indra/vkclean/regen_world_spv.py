@@ -259,6 +259,14 @@ SHADERS = [
     ("clean_rtao.comp", "comp", "kWorldRtaoR8Spv",  ["-DAO_FORMAT=r8",   "-DRT_SET=2"]),
     ("clean_rtao.comp", "comp", "kWorldRtaoR16Spv", ["-DAO_FORMAT=r16f", "-DRT_SET=2"]),
     ("clean_rtao.comp", "comp", "kWorldRtaoR32Spv", ["-DAO_FORMAT=r32f", "-DRT_SET=2"]),
+    # CORTAO (ARCH-18, RenderVKAOMethod = 3): prepass + 8/16-sample main pass variants
+    ("clean_cortao_prepass.comp", "comp", "kWorldCortaoPreSpv",      []),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao8R8Spv",      ["-DAO_FORMAT=r8",   "-DCORTAO_SAMPLES=8"]),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao8R16Spv",     ["-DAO_FORMAT=r16f", "-DCORTAO_SAMPLES=8"]),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao8R32Spv",     ["-DAO_FORMAT=r32f", "-DCORTAO_SAMPLES=8"]),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao16R8Spv",     ["-DAO_FORMAT=r8",   "-DCORTAO_SAMPLES=16"]),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao16R16Spv",    ["-DAO_FORMAT=r16f", "-DCORTAO_SAMPLES=16"]),
+    ("clean_cortao_main.comp",    "comp", "kWorldCortao16R32Spv",    ["-DAO_FORMAT=r32f", "-DCORTAO_SAMPLES=16"]),
     # #648: the AO linear view-depth MIP chain (XeGTAO prefilter).
     ("clean_ao_depth.comp", "comp", "kWorldAoDepthSpv"),
     # #828 (RenderVKAODepthSPD): the same chain, 64 x 64 tile per workgroup (SPD-style).

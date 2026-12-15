@@ -505,6 +505,24 @@
       <key>Value</key>
       <boolean>true</boolean>
     </map>
+    <key>RenderVKPointShadowMapMax</key>
+    <map>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>2</integer>
+    </map>
+    <key>RenderVKPointShadowMaps</key>
+    <map>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
     <key>RenderVKProjShadowMax</key>
     <map>
       <key>Persist</key>
@@ -512,7 +530,7 @@
       <key>Type</key>
       <string>U32</string>
       <key>Value</key>
-      <integer>6</integer>
+      <integer>16</integer>
     </map>
     <key>RenderVKProjStochasticAdaptive</key>
     <map>
@@ -612,6 +630,15 @@
       <string>Boolean</string>
       <key>Value</key>
       <boolean>true</boolean>
+    </map>
+    <key>RenderVKSSRQuality</key>
+    <map>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>1</integer>
     </map>
     <key>RenderVKSpecularOcclusion</key>
     <map>
@@ -729,6 +756,24 @@
       <string>U32</string>
       <key>Value</key>
       <integer>0</integer>
+    </map>
+    <key>RenderVKWaterOpticalFX</key>
+    <map>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <boolean>true</boolean>
+    </map>
+    <key>RenderVKWeatherRainFX</key>
+    <map>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>U32</string>
+      <key>Value</key>
+      <integer>2</integer>
     </map>
     <key>RenderVKWeatherVramTier</key>
     <map>

@@ -3810,7 +3810,7 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
     const vec2 f = u - vec2(b);
     vec4 c = vec4(0.0);
     float w = 0.0;
-    for (int k = 0; k < 4; ++k)
+    [[dont_unroll]] for (int k = 0; k < 4; ++k)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
@@ -3823,7 +3823,9 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
         w += wk;
     }
     if (w > 0.0) { lv = clamp(c / w, vec4(0.0), vec4(1.0)); return true; }
-    for (int k = 0; k < 16; ++k)
+    vec4 bestR = vec4(0.0);
+    float bestDz = 0.15 * vz + 0.25;
+    [[dont_unroll]] for (int k = 0; k < 16; ++k)
     {
         const ivec2 o = ivec2(k & 3, k >> 2) - 1;
         if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
@@ -3831,13 +3833,22 @@ bool deferXluLightIn(vec3 P, out vec4 lv)
         const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 10 * hsz.y), int(DEFER_LAYER)), 0);
         if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
         const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
-        if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
-        c += r;
-        w += 1.0;
+        if (!(z > 0.0)) continue;
+        const float dz = abs(vz - z);
+        if (dz <= 0.02 * vz + 0.05)
+        {
+            c += r;
+            w += 1.0;
+        }
+        else if (dz < bestDz)
+        {
+            bestDz = dz;
+            bestR = r;
+        }
     }
-    if (!(w > 0.0)) return false;
-    lv = clamp(c / w, vec4(0.0), vec4(1.0));
-    return true;
+    if (w > 0.0) { lv = clamp(c / w, vec4(0.0), vec4(1.0)); return true; }
+    if (bestR.a > 0.0) { lv = clamp(bestR, vec4(0.0), vec4(1.0)); return true; }
+    return false;
 }
 // Per-channel RGB local-light visibility ratio written to row 15 by pass 14 resolve (prevents blocked colored
 // lights from leaking through a monochrome luminance ratio when mixed with visible lights).
@@ -3853,7 +3864,7 @@ bool deferXluLocalVis(vec3 P, out vec3 visRgb)
     const vec2 f = u - vec2(b);
     vec3 c = vec3(0.0);
     float w = 0.0;
-    for (int k = 0; k < 4; ++k)
+    [[dont_unroll]] for (int k = 0; k < 4; ++k)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
@@ -3866,7 +3877,10 @@ bool deferXluLocalVis(vec3 P, out vec3 visRgb)
         w += wk;
     }
     if (w > 0.0) { visRgb = clamp(c / w, vec3(0.0), vec3(14.0)); return true; }
-    for (int k = 0; k < 16; ++k)
+    vec3 bestR = vec3(0.0);
+    bool bestOk = false;
+    float bestDz = 0.15 * vz + 0.25;
+    [[dont_unroll]] for (int k = 0; k < 16; ++k)
     {
         const ivec2 o = ivec2(k & 3, k >> 2) - 1;
         if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
@@ -3874,13 +3888,23 @@ bool deferXluLocalVis(vec3 P, out vec3 visRgb)
         const vec4 r = texelFetch(uRtFwdX, ivec3(t + ivec2(0, 15 * hsz.y), int(DEFER_LAYER)), 0);
         if (!(r.a > 0.0) || any(isnan(r)) || any(isinf(r))) continue;
         const float z = abs(texelFetch(uRtFwdX, ivec3(t, int(DEFER_LAYER)), 0).a);
-        if (!(z > 0.0) || abs(vz - z) > 0.02 * vz + 0.05) continue;
-        c += r.rgb;
-        w += 1.0;
+        if (!(z > 0.0)) continue;
+        const float dz = abs(vz - z);
+        if (dz <= 0.02 * vz + 0.05)
+        {
+            c += r.rgb;
+            w += 1.0;
+        }
+        else if (dz < bestDz)
+        {
+            bestDz = dz;
+            bestR = r.rgb;
+            bestOk = true;
+        }
     }
-    if (!(w > 0.0)) return false;
-    visRgb = clamp(c / w, vec3(0.0), vec3(14.0));
-    return true;
+    if (w > 0.0) { visRgb = clamp(c / w, vec3(0.0), vec3(14.0)); return true; }
+    if (bestOk) { visRgb = clamp(bestR, vec3(0.0), vec3(14.0)); return true; }
+    return false;
 }
 #endif
 #if DEFER_AUX_BASE
@@ -3944,7 +3968,7 @@ bool deferXluGiIn(vec3 P, out vec3 E, out float wf)
     const vec2 f = u - vec2(b);
     vec4 c = vec4(0.0);
     float w = 0.0;
-    for (int k = 0; k < 4; ++k)
+    [[dont_unroll]] for (int k = 0; k < 4; ++k)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const ivec2 t = clamp(b + o, ivec2(0), hsz - 1);
@@ -3958,7 +3982,7 @@ bool deferXluGiIn(vec3 P, out vec3 E, out float wf)
     }
     if (!(w > 0.0))
     {
-        for (int k = 0; k < 16; ++k)
+        [[dont_unroll]] for (int k = 0; k < 16; ++k)
         {
             const ivec2 o = ivec2(k & 3, k >> 2) - 1;
             if (o.x >= 0 && o.x <= 1 && o.y >= 0 && o.y <= 1) continue;
@@ -7201,6 +7225,18 @@ void giOutcomeCount(uint oc)
 // (#1036) In three parts -- the miss (giShadeMiss), the hit's material (giHitMaterial) and its lighting
 // (giHitLight) -- so the shade split runs them in separate kernels (the material handed over as the
 // RT LIT RECORD); giShadeHit is the three in a row (the fused kernel, SHADE, the re-shade).
+// Chromatic adaptation for diffuse sky GI: raw Rayleigh/ozone zenith sky has extreme
+// blue/cyan saturation (turning shaded outdoor skin and white clothing electric blue/cyan,
+// unlike non-GI amblit which desaturates sky ambient). Preserve luminance and warm sunset
+// hues while compressing excess cold blue/cyan chroma toward neutral sky luminance.
+vec3 giAdaptSky(vec3 sky)
+{
+    const float y = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    if (y <= 1e-6) return sky;
+    const float cold = clamp((max(sky.b, sky.g) - sky.r) / max(y, 1e-4), 0.0, 1.0);
+    const float sat = mix(0.68, 0.28, cold);
+    return mix(vec3(y), sky, sat);
+}
 vec3 giShadeMiss(vec3 d, vec3 P, out vec3 xs, out vec3 ns)
 {
     xs = P + d * GI_FAR;
@@ -7213,7 +7249,8 @@ vec3 giShadeMiss(vec3 d, vec3 P, out vec3 xs, out vec3 ns)
         vec3 pr, pr2, pirr;
         if (sampleProbesEx(P, d, d, 0.5 * phdr.info.y, 0.0, sky, true, false, false, pr, pr2, pirr)) sky = pr;
     }
-    return (any(isnan(sky)) || any(isinf(sky))) ? vec3(0.0) : max(sky, vec3(0.0));
+    sky = (any(isnan(sky)) || any(isinf(sky))) ? vec3(0.0) : max(sky, vec3(0.0));
+    return giAdaptSky(sky);
 }
 #if defined(CLEAN_GI_RESOLVE)
 // ---- (GI-4) THE RADIANCE CACHE'S RESOLVE (kWorldDeferGiResolveSpv; after the GI trace): one slot
@@ -17775,6 +17812,13 @@ void DEFER_MAIN()
             {
                 local *= lv.g;
                 glare *= lv.g * lv.g;
+            }
+            else if ((linfo.fwd.w & 2u) != 0u)
+            {
+                // RT front-light tracing is active (linfo.fwd.w bit 1) but this pixel missed uRtFwdX
+                // even after the 4x4 fallback: avoid leaking 100% unshadowed lights through walls/head.
+                local = vec3(0.0);
+                glare = 0.0;
             }
         }
     }

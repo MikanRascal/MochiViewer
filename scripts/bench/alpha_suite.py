@@ -42,10 +42,24 @@ scripts/bench/sl_capture_core.py and cycles through shipping render profiles
                     glass wall + lit hallway, rough metallic wall, shadowed GI alcove, curved
                     normal-mapped bust, and 18 partially occluded point/projector lights;
                     measures whole-frame PSNR dB and temporal variance across RT denoiser frames).
+ 10. avatar_on_light (Rigged avatar standing on a large 3x3 m floor point light + rigged avatar in
+                    a spotlight beam; verifies Raster point-light cube shadows and spot parity).
+ 11. gfx_upgrade    (Isolated GTAO vs CORTAO AO bay + Glossy SSR roughness ramp 0.24 / 0.42 across
+                    4 clean segments: gtao_ssr0, cortao_ssr0, cortao_ssr1, cortao_ssr2).
+ 12. water_optical  (Sloped sandy shoreline + shallow checkered seabed + pier pilings + backlit
+                    waves at z=20 m; compares RenderVKWaterOpticalFX 0 vs 1).
+ 13. rain_fx        (Twilight courtyard with warm/cyan local lights, spotlight cone, wet floor,
+                    and sheltered porch overhang; live precipitation comparing RenderVKWeatherRainFX
+                    0, 1, and 2).
+
+Scene group aliases:
+  all  = single-launch 11-bay Z-stacked mega-capture (edge..proj_fixture + avatar_on_light +
+         gfx_upgrade + water_optical + rain_fx), toggling settings live via --bench-path "set"
+  gfx  = standalone 4-bay graphics upgrade subset (avatar_on_light,gfx_upgrade,water_optical,rain_fx)
 
 Usage:
   python scripts/bench/alpha_suite.py make --out <OUT_DIR>
-  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes all|edge,light_part,hair_head,crowd,fill,shadow_contact,proj_fixture,rig_crowd,rt_noise] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
+  python scripts/bench/alpha_suite.py run --viewer <EXE> --out <OUT_DIR> [--scenes all|gfx|edge,...] [--profiles raster,high_rt,ultra] [--extra-perf-loops 0]
   python scripts/bench/alpha_suite.py compare <OUT_DIR_A> <OUT_DIR_B>
 
 OUT_DIR must lie outside the git checkout.
@@ -78,6 +92,8 @@ PROFILE_XMLS = {
 
 PROFILE_KEYS = (
     "RenderShadowDetail", "RenderVKSunShadows", "RenderVKProjectorShadows",
+    "RenderVKProjShadowMax", "RenderVKPointShadowMaps", "RenderVKPointShadowMapMax",
+    "RenderVKWeatherRainFX", "RenderVKSSRQuality", "RenderVKWaterOpticalFX",
     "RenderVKShadowResolution", "SlipstreamRenderShadowFilterQuality",
     "RenderVKTranslucentShadows", "RenderDeferredSSAO", "RenderScreenSpaceReflections",
     "RenderVKSkinSSS", "RenderVKRTShadowMaskScale", "RenderVKGI",
@@ -146,9 +162,13 @@ ALPHA_PASS_KEYS = [
 
 CORE_PASS_KEYS = [
     "c_skin_pal", "c_preskin", "g_pre_rigged", "g_pre_static",
-    "c_shadows", "c_cull", "c_vis_shade",
+    "c_shadows", "c_projshadow", "c_cull", "c_vis_shade",
     "c_rig_copy@async", "c_blas_refit@async",
-    "q_defer_light@async", "c_defer_shadow_cls@async", "c_defer_local@async", "c_defer_base@async",
+    "g_ao_depthmip@async", "g_gtao_half@async", "g_cortao_half@async",
+    "g_ao_temporal@async", "g_ao_blur@async",
+    "q_defer_light@async", "c_defer_shadow_cls@async", "c_defer_local@async",
+    "c_defer_base@async", "c_defer_refl@async",
+    "c_water_cull", "g_p2_water", "c_weather_occl", "g_weather_gbuf",
 ]
 
 
@@ -1723,6 +1743,420 @@ def build_proj_fixture_scene(origin=None, enclosed=True):
     return scene, path, meta
 
 
+def build_avatar_on_light_scene(origin=None):
+    """Scene 10: Rigged avatar standing on a large floor point light + rigged avatar in spotlight (Raster vs RT)."""
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 6.2, oy, oz + 2.2]
+    target = [ox + 3.8, oy, oz + 2.0]
+    fov = 1.05
+
+    materials = [
+        {"name": "al_wall", "base_color": [0.72, 0.72, 0.74, 1.0], "roughness": 0.86, "alpha_mode": "OPAQUE"},
+        {"name": "al_dark", "base_color": [0.16, 0.16, 0.18, 1.0], "roughness": 0.75, "alpha_mode": "OPAQUE"},
+        {"name": "al_body", "base_color": [0.76, 0.62, 0.54, 1.0], "roughness": 0.68, "alpha_mode": "OPAQUE"},
+        {"name": "al_prop", "base_color": [0.24, 0.42, 0.68, 1.0], "roughness": 0.45, "alpha_mode": "OPAQUE"},
+    ]
+    meshes = {
+        "cube_wall": [make_cube_face(0)],
+        "cube_dark": [make_cube_face(1)],
+        "av_body": [make_grid_quad(2, 2, 4, True, 0.72, 1.70)],
+        "av_prop": [make_grid_quad(3, 2, 2, False, 0.42, 0.55)],
+    }
+
+    objects = [
+        {"name": "BackWall", "mesh": "cube_wall", "matrix": box_matrix([ox + 3.8, oy - 6.0, oz], [ox + 4.2, oy + 6.0, oz + 5.2])},
+        {"name": "Floor", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz - 0.2], [ox + 4.2, oy + 6.0, oz])},
+        {"name": "BoothDivider", "mesh": "cube_dark", "matrix": box_matrix([ox - 1.5, oy - 0.05, oz], [ox + 3.8, oy + 0.05, oz + 5.2])},
+        {"name": "Roof", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz + 5.2], [ox + 4.2, oy + 6.0, oz + 5.6])},
+        {"name": "SideL", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy + 5.6, oz], [ox + 4.2, oy + 6.0, oz + 5.6])},
+        {"name": "SideR", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz], [ox + 4.2, oy - 5.6, oz + 5.6])},
+        {"name": "FrontWall", "mesh": "cube_dark", "matrix": box_matrix([ox - 8.5, oy - 6.0, oz], [ox - 8.1, oy + 6.0, oz + 5.6])},
+    ]
+
+    armatures, skins = [], []
+    rot_f = facing_cam_rot()
+
+    # Left booth (+Y): rigged avatar standing right on top of a large 3x3 m floor point light prim
+    armatures.append(make_armature("arm_point", translate(ox + 0.65, oy + 2.6, oz + 0.92) @ rot_f))
+    skins.append(make_skin("skin_point", 0))
+    objects.append({"name": "av_point_body", "mesh": "av_body", "skin": 0, "matrix": np.eye(4), "double_sided": True})
+    objects.append({"name": "av_point_prop", "mesh": "av_prop", "matrix": translate(0.0, 0.15, 0.25),
+                    "worn_armature": 0, "worn_bone": 0, "double_sided": True})
+
+    # Right booth (-Y): rigged avatar standing directly inside a spotlight beam
+    armatures.append(make_armature("arm_spot", translate(ox + 1.25, oy - 2.6, oz + 0.95) @ rot_f))
+    skins.append(make_skin("skin_spot", 1))
+    objects.append({"name": "av_spot_body", "mesh": "av_body", "skin": 1, "matrix": np.eye(4), "double_sided": True})
+    objects.append({"name": "av_spot_prop", "mesh": "av_prop", "matrix": translate(0.0, 0.15, 0.25),
+                    "worn_armature": 1, "worn_bone": 0, "double_sided": True})
+
+    spot_pos = [ox - 0.8, oy - 2.6, oz + 1.6]
+    spot_tgt = [ox + 3.8, oy - 2.6, oz + 1.6]
+    lights = [
+        {"name": "LargeFloorPoint", "type": "point",
+         "matrix": translate(ox + 0.0, oy + 2.6, oz + 0.30) @ scale(3.0, 3.0, 0.25),
+         "color": [1.0, 0.94, 0.84], "intensity": 1.0, "radius": 15.0, "falloff": 0.30},
+        {"name": "AvatarSpot", "type": "spot",
+         "matrix": spot_matrix(spot_pos, spot_tgt, sx=0.35, sy=0.35, sz=0.25),
+         "color": [0.92, 0.96, 1.0], "intensity": 1.0, "radius": 16.0, "falloff": 0.25,
+         "fov": 1.7, "focus": 0.0, "ambiance": 0.0},
+    ]
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "alpha_avatar_on_light",
+        "seconds": 1.2,
+        "track_hz": 30.0,
+        "textures": [],
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "skins": skins,
+        "armatures": armatures,
+        "lights": lights,
+        "sun": SKY_ENV_DIM,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "point_on"},
+            {"t": 0.05, "pos": eye, "rot": rot_q, "fov": fov, "segment": "point_on",
+             "set": {"RenderVKPointShadowMaps": 1}},
+            {"t": 0.45, "pos": eye, "rot": rot_q, "fov": fov, "segment": "point_on", "still": 6},
+            {"t": 0.50, "pos": eye, "rot": rot_q, "fov": fov, "segment": "point_off",
+             "set": {"RenderVKPointShadowMaps": 0}},
+            {"t": 0.90, "pos": eye, "rot": rot_q, "fov": fov, "segment": "point_off", "still": 6},
+        ],
+    }
+    meta = {
+        "eye": eye, "target": target, "fov": fov,
+        "point_shadow": [
+            [ox + 3.8, oy + 3.1, oz + 3.6], [ox + 3.8, oy + 2.1, oz + 3.6],
+            [ox + 3.8, oy + 2.1, oz + 2.4], [ox + 3.8, oy + 3.1, oz + 2.4],
+        ],
+        "point_lit_ref": [
+            [ox + 3.8, oy + 5.1, oz + 3.6], [ox + 3.8, oy + 4.3, oz + 3.6],
+            [ox + 3.8, oy + 4.3, oz + 2.4], [ox + 3.8, oy + 5.1, oz + 2.4],
+        ],
+        "spot_shadow": [
+            [ox + 3.8, oy - 2.2, oz + 2.5], [ox + 3.8, oy - 3.0, oz + 2.5],
+            [ox + 3.8, oy - 3.0, oz + 1.4], [ox + 3.8, oy - 2.2, oz + 1.4],
+        ],
+        "spot_lit_ref": [
+            [ox + 3.8, oy - 4.1, oz + 2.5], [ox + 3.8, oy - 4.9, oz + 2.5],
+            [ox + 3.8, oy - 4.9, oz + 1.4], [ox + 3.8, oy - 4.1, oz + 1.4],
+        ],
+    }
+    return scene, path, meta
+
+
+def build_gfx_upgrade_scene(origin=None):
+    """Scene 11: CORTAO vs GTAO corner/thin-occluder bay + Glossy SSR roughness ramp (Raster + RT)."""
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 5.5, oy, oz + 1.8]
+    target = [ox + 2.5, oy, oz + 1.1]
+    fov = 1.05
+
+    materials = [
+        {"name": "gu_wall",   "base_color": [0.76, 0.76, 0.78, 1.0], "roughness": 0.90, "alpha_mode": "OPAQUE"},
+        {"name": "gu_floor1", "base_color": [0.22, 0.24, 0.28, 1.0], "roughness": 0.24, "metallic": 0.15, "alpha_mode": "OPAQUE"},
+        {"name": "gu_floor2", "base_color": [0.28, 0.26, 0.24, 1.0], "roughness": 0.42, "metallic": 0.10, "alpha_mode": "OPAQUE"},
+        {"name": "gu_pillar", "base_color": [0.85, 0.22, 0.18, 1.0], "roughness": 0.45, "emissive": [0.35, 0.08, 0.05], "alpha_mode": "OPAQUE"},
+        {"name": "gu_thin",   "base_color": [0.32, 0.34, 0.38, 1.0], "roughness": 0.78, "alpha_mode": "OPAQUE"},
+    ]
+    meshes = {
+        "cube_wall":   [make_cube_face(0)],
+        "cube_floor1": [make_cube_face(1)],
+        "cube_floor2": [make_cube_face(2)],
+        "cube_pillar": [make_cube_face(3)],
+        "cube_thin":   [make_cube_face(4)],
+    }
+
+    objects = [
+        {"name": "GlossyFloorL", "mesh": "cube_floor1", "matrix": box_matrix([ox - 7.0, oy, oz - 0.2], [ox + 4.0, oy + 5.5, oz])},
+        {"name": "GlossyFloorR", "mesh": "cube_floor2", "matrix": box_matrix([ox - 7.0, oy - 5.5, oz - 0.2], [ox + 4.0, oy, oz])},
+        {"name": "BackWall", "mesh": "cube_wall", "matrix": box_matrix([ox + 3.6, oy - 5.5, oz], [ox + 4.0, oy + 5.5, oz + 4.8])},
+        {"name": "SideWallL", "mesh": "cube_wall", "matrix": box_matrix([ox - 7.0, oy + 5.1, oz], [ox + 4.0, oy + 5.5, oz + 4.8])},
+        {"name": "SideWallR", "mesh": "cube_wall", "matrix": box_matrix([ox - 7.0, oy - 5.5, oz], [ox + 4.0, oy - 5.1, oz + 4.8])},
+        {"name": "RedPillarL", "mesh": "cube_pillar", "matrix": box_matrix([ox + 1.2, oy + 1.4, oz], [ox + 1.9, oy + 2.3, oz + 2.8])},
+        {"name": "RedPillarR", "mesh": "cube_pillar", "matrix": box_matrix([ox + 1.2, oy - 2.3, oz], [ox + 1.9, oy - 1.4, oz + 2.8])},
+        {"name": "ThinBar", "mesh": "cube_thin", "matrix": box_matrix([ox + 3.20, oy - 1.2, oz + 1.4], [ox + 3.26, oy + 1.2, oz + 1.65])},
+        {"name": "CreaseBox", "mesh": "cube_wall", "matrix": box_matrix([ox + 2.4, oy - 0.6, oz], [ox + 3.6, oy + 0.6, oz + 1.0])},
+    ]
+    lights = [
+        {"name": "SoftKey", "type": "point",
+         "matrix": translate(ox - 2.5, oy + 0.5, oz + 3.8) @ scale(0.3, 0.3, 0.3),
+         "color": [1.0, 0.96, 0.90], "intensity": 0.90, "radius": 18.0, "falloff": 0.35},
+    ]
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "alpha_gfx_upgrade",
+        "seconds": 3.0,
+        "track_hz": 30.0,
+        "textures": [],
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": lights,
+        "sun": SKY_ENV_FRONT,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "gtao_ssr0"},
+            {"t": 0.05, "pos": eye, "rot": rot_q, "fov": fov, "segment": "gtao_ssr0",
+             "set": {"RenderVKAOMethod": 1, "RenderVKSSRQuality": 0}},
+            {"t": 0.55, "pos": eye, "rot": rot_q, "fov": fov, "segment": "gtao_ssr0", "still": 6},
+            {"t": 0.60, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr0",
+             "set": {"RenderVKAOMethod": 3, "RenderVKSSRQuality": 0}},
+            {"t": 1.15, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr0", "still": 6},
+            {"t": 1.20, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr1",
+             "set": {"RenderVKAOMethod": 3, "RenderVKSSRQuality": 1}},
+            {"t": 1.75, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr1", "still": 6},
+            {"t": 1.80, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr2",
+             "set": {"RenderVKAOMethod": 3, "RenderVKSSRQuality": 2}},
+            {"t": 2.35, "pos": eye, "rot": rot_q, "fov": fov, "segment": "cortao_ssr2", "still": 6},
+        ],
+    }
+    meta = {
+        "eye": eye, "target": target, "fov": fov,
+        "glossy_refl_l": [
+            [ox + 0.6, oy + 2.2, oz + 0.01], [ox + 0.6, oy + 1.4, oz + 0.01],
+            [ox - 0.8, oy + 1.4, oz + 0.01], [ox - 0.8, oy + 2.2, oz + 0.01],
+        ],
+        "glossy_refl_r": [
+            [ox + 0.6, oy - 1.4, oz + 0.01], [ox + 0.6, oy - 2.2, oz + 0.01],
+            [ox - 0.8, oy - 2.2, oz + 0.01], [ox - 0.8, oy - 1.4, oz + 0.01],
+        ],
+        "ao_crease": [
+            [ox + 3.59, oy + 0.4, oz + 1.22], [ox + 3.59, oy - 0.4, oz + 1.22],
+            [ox + 3.59, oy - 0.4, oz + 1.02], [ox + 3.59, oy + 0.4, oz + 1.02],
+        ],
+        "ao_open_ref": [
+            [ox + 3.59, oy + 0.4, oz + 3.40], [ox + 3.59, oy - 0.4, oz + 3.40],
+            [ox + 3.59, oy - 0.4, oz + 2.60], [ox + 3.59, oy + 0.4, oz + 2.60],
+        ],
+    }
+    return scene, path, meta
+
+
+def build_water_optical_scene(origin=None, mega_sun=False):
+    """Scene 12: Backlit wavy shoreline + shallow checkered reef + pier pilings (Water Optical FX 0 vs 1)."""
+    ox, oy, oz = (128.0, 128.0, 20.0) if origin is None else tuple(np.asarray(origin, dtype=float))
+    # When embedded inside the mega-scene (SKY_ENV_FRONT sun at -X/-Y/+Z), face -X toward the sun so waves are backlit.
+    sgn = -1.0 if mega_sun else 1.0
+    eye = [ox - 8.5 * sgn, oy, oz + 2.1]
+    target = [ox + 10.0 * sgn, oy, oz - 0.1]
+    fov = 0.98
+
+    textures = [
+        tex_checker("reef_check", (235, 70, 50), (240, 236, 215), size=128, cells=8),
+    ]
+    materials = [
+        {"name": "wo_sand",  "base_color": [0.78, 0.72, 0.58, 1.0], "roughness": 0.88, "alpha_mode": "OPAQUE"},
+        {"name": "wo_reef",  "base_color": [1.0, 1.0, 1.0, 1.0], "roughness": 0.72, "alpha_mode": "OPAQUE",
+         "textures": {"base": "reef_check"}},
+        {"name": "wo_wood",  "base_color": [0.42, 0.30, 0.20, 1.0], "roughness": 0.78, "alpha_mode": "OPAQUE"},
+        {"name": "wo_water", "base_color": [0.10, 0.32, 0.38, 0.75], "roughness": 0.12, "alpha_mode": "BLEND"},
+    ]
+    meshes = {
+        "cube_sand":  [make_cube_face(0)],
+        "cube_reef":  [make_cube_face(1)],
+        "cube_wood":  [make_cube_face(2)],
+        "water_quad": [make_grid_quad(3, 8, 8, False, 64.0, 64.0)],
+    }
+
+    def xspan(a, b):
+        x0, x1 = ox + a * sgn, ox + b * sgn
+        return (min(x0, x1), max(x0, x1))
+
+    rx0, rx1 = xspan(-2.0, 14.0)
+    dx0, dx1 = xspan(14.0, 54.0)
+    px0, px1 = xspan(1.5, 2.1)
+    objects = [
+        # Shallow bright checkered reef floor under water (z = 19.0..19.55 m) for chromatic dispersion
+        {"name": "ShallowReef", "mesh": "cube_reef",
+         "matrix": box_matrix([rx0, oy - 10.0, oz - 1.1], [rx1, oy + 10.0, oz - 0.45])},
+        # Deeper seabed further out (z = 16.5 m) so wave crests get deep fade + backlit SSS
+        {"name": "DeepBed", "mesh": "cube_sand",
+         "matrix": box_matrix([dx0, oy - 32.0, oz - 4.0], [dx1, oy + 32.0, oz - 3.2])},
+        # Sloped dry-to-wet sandy shoreline bank on the near side
+        {"name": "ShoreBank", "mesh": "cube_sand",
+         "matrix": translate(ox - 5.2 * sgn, oy, oz + 0.05) @ rot_y(0.18 * sgn) @ scale(6.5, 16.0, 0.5)},
+        # Pier pilings straddling waterline
+        {"name": "PilingL", "mesh": "cube_wood",
+         "matrix": box_matrix([px0, oy + 2.8, oz - 1.2], [px1, oy + 3.4, oz + 1.6])},
+        {"name": "PilingR", "mesh": "cube_wood",
+         "matrix": box_matrix([px0, oy - 3.4, oz - 1.2], [px1, oy - 2.8, oz + 1.6])},
+        # Flat SL water surface at z = 20.0 m (also pairs with RenderVKSeaState procedural waves)
+        {"name": "WaterPlane", "mesh": "water_quad", "water": True,
+         "matrix": translate(ox + 18.0 * sgn, oy, oz) @ rot_x(math.pi * 0.5) @ rot_z(math.pi * 0.5)},
+    ]
+
+    # Low backlit sun ahead of camera so wave crests strongly forward-scatter light
+    sun_backlit = {
+        "direction": [0.92 * sgn, 0.06, 0.28],
+        "color": [1.0, 0.90, 0.74],
+        "ambient": [0.22, 0.28, 0.36],
+        "sky_horizon": [0.85, 0.72, 0.56],
+        "sky_zenith": [0.18, 0.36, 0.68],
+    }
+    water_env = {
+        "height": oz,
+        "wave_dir": [0.022, 0.015, -0.016, 0.024],
+        "normal_scale": [1.2, 1.2, 1.0, 0.0],
+        "fresnel": [0.35, 0.35, 0.12, 0.07],
+        "spec_color": [0.95, 0.90, 0.80],
+        "fog_color": [0.06, 0.34, 0.38],
+        "fog_density": 0.14,
+        "fog_ks": 1.0,
+        "water_fog": [0.06, 0.34, 0.38, 0.14],
+    }
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "alpha_water_optical",
+        "seconds": 1.6,
+        "track_hz": 30.0,
+        "textures": textures,
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": [],
+        "sun": sun_backlit,
+        "water": water_env,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "water_opt_off"},
+            {"t": 0.05, "pos": eye, "rot": rot_q, "fov": fov, "segment": "water_opt_off",
+             "set": {"RenderVKWaterOpticalFX": 0, "RenderTransparentWater": 1}},
+            {"t": 0.55, "pos": eye, "rot": rot_q, "fov": fov, "segment": "water_opt_off", "still": 6},
+            {"t": 0.60, "pos": eye, "rot": rot_q, "fov": fov, "segment": "water_opt_on",
+             "set": {"RenderVKWaterOpticalFX": 1, "RenderTransparentWater": 1}},
+            {"t": 1.15, "pos": eye, "rot": rot_q, "fov": fov, "segment": "water_opt_on", "still": 6},
+        ],
+    }
+    meta = {
+        "eye": eye, "target": target, "fov": fov,
+        "shallow_water_roi": [
+            [ox + 5.5 * sgn, oy + 2.5, oz + 0.02], [ox + 5.5 * sgn, oy - 2.5, oz + 0.02],
+            [ox + 1.0 * sgn, oy - 2.5, oz + 0.02], [ox + 1.0 * sgn, oy + 2.5, oz + 0.02],
+        ],
+        "backlit_wave_roi": [
+            [ox + 22.0 * sgn, oy + 4.0, oz + 0.02], [ox + 22.0 * sgn, oy - 4.0, oz + 0.02],
+            [ox + 12.0 * sgn, oy - 4.0, oz + 0.02], [ox + 12.0 * sgn, oy + 4.0, oz + 0.02],
+        ],
+    }
+    return scene, path, meta
+
+
+def build_rain_fx_scene(origin=None):
+    """Scene 13: Twilight courtyard with warm/cyan lamps + spotlight + porch overhang (Rain FX 0/1/2)."""
+    ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
+    eye = [ox - 6.5, oy, oz + 1.7]
+    target = [ox + 5.0, oy, oz + 1.6]
+    fov = 1.02
+
+    materials = [
+        {"name": "rf_wall", "base_color": [0.16, 0.18, 0.22, 1.0], "roughness": 0.82, "alpha_mode": "OPAQUE"},
+        {"name": "rf_floor", "base_color": [0.12, 0.13, 0.15, 1.0], "roughness": 0.35, "alpha_mode": "OPAQUE"},
+        {"name": "rf_lamp", "base_color": [1.0, 0.85, 0.55, 1.0], "roughness": 0.3,
+         "emissive": [2.2, 1.6, 0.8], "alpha_mode": "OPAQUE"},
+        {"name": "rf_neon", "base_color": [0.25, 0.85, 1.0, 1.0], "roughness": 0.3,
+         "emissive": [0.5, 1.8, 2.4], "alpha_mode": "OPAQUE"},
+    ]
+    meshes = {
+        "cube_wall":  [make_cube_face(0)],
+        "cube_floor": [make_cube_face(1)],
+        "cube_lamp":  [make_cube_face(2)],
+        "cube_neon":  [make_cube_face(3)],
+    }
+
+    objects = [
+        {"name": "CourtyardFloor", "mesh": "cube_floor",
+         "matrix": box_matrix([ox - 10.0, oy - 12.0, oz - 0.3], [ox + 12.0, oy + 12.0, oz])},
+        {"name": "BackDarkWall", "mesh": "cube_wall",
+         "matrix": box_matrix([ox + 8.5, oy - 10.0, oz], [ox + 9.2, oy + 10.0, oz + 6.5])},
+        # Sheltered porch roof on the right side (-Y) so rain occlusion stays exercised
+        {"name": "PorchRoof", "mesh": "cube_wall",
+         "matrix": box_matrix([ox - 1.0, oy - 8.0, oz + 3.2], [ox + 8.5, oy - 1.5, oz + 3.55])},
+        # Lamp post + neon sign pillars
+        {"name": "WarmLampHead", "mesh": "cube_lamp", "no_shadow": True,
+         "matrix": box_matrix([ox + 1.0, oy + 2.2, oz + 3.1], [ox + 1.6, oy + 2.8, oz + 3.6])},
+        {"name": "CyanNeonBox", "mesh": "cube_neon", "no_shadow": True,
+         "matrix": box_matrix([ox + 2.5, oy - 0.8, oz + 2.4], [ox + 3.0, oy + 0.4, oz + 3.0])},
+    ]
+
+    lights = [
+        {"name": "WarmStreetLamp", "type": "point",
+         "matrix": translate(ox + 1.3, oy + 2.5, oz + 3.0) @ scale(0.4, 0.4, 0.4),
+         "color": [1.0, 0.78, 0.42], "intensity": 1.0, "radius": 18.0, "falloff": 0.30},
+        {"name": "CyanCourtyardSpot", "type": "spot",
+         "matrix": spot_matrix([ox + 2.6, oy - 0.2, oz + 2.9], [ox - 1.5, oy + 0.8, oz], sx=0.35, sy=0.35, sz=0.25),
+         "color": [0.35, 0.88, 1.0], "intensity": 1.0, "radius": 18.0, "falloff": 0.25,
+         "fov": 1.5, "focus": 0.0, "ambiance": 0.0},
+    ]
+
+    wx_base = {
+        "BenchFreezeStills": 0,
+        "WeatherMasterEnabled": 1,
+        "WeatherEnabled": 1,
+        "WeatherType": 0,
+        "WeatherIntensity": 1.0,
+        "WeatherRainFall": 1.0,
+        "WeatherTransitionSeconds": 0.0,
+        "WeatherWindSpeed": 5.0,
+        "WeatherFromEnvironment": 0,
+    }
+
+    rot_q = look_quat(eye, target)
+    scene = {
+        "name": "alpha_rain_fx",
+        "seconds": 3.0,
+        "track_hz": 30.0,
+        "textures": [],
+        "materials": materials,
+        "meshes": meshes,
+        "objects": objects,
+        "lights": lights,
+        "sun": SKY_ENV_DIM,
+        "camera": {"keys": [{"t": 0.0, "pos": eye, "rot": rot_q, "fov": fov}]},
+    }
+    path = {
+        "format": "slipstream-bench-path",
+        "version": 1,
+        "keys": [
+            {"t": 0.00, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx0"},
+            {"t": 0.05, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx0",
+             "set": dict(wx_base, RenderVKWeatherRainFX=0)},
+            {"t": 0.80, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx0", "still": 6},
+            {"t": 0.85, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx1",
+             "set": dict(wx_base, RenderVKWeatherRainFX=1)},
+            {"t": 1.60, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx1", "still": 6},
+            {"t": 1.65, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx2",
+             "set": dict(wx_base, RenderVKWeatherRainFX=2)},
+            {"t": 2.40, "pos": eye, "rot": rot_q, "fov": fov, "segment": "rain_fx2", "still": 6},
+        ],
+    }
+    meta = {
+        "eye": eye, "target": target, "fov": fov,
+        "lit_courtyard": [
+            [ox + 4.0, oy + 4.5, oz + 3.4], [ox + 4.0, oy - 1.0, oz + 3.4],
+            [ox + 4.0, oy - 1.0, oz + 0.3], [ox + 4.0, oy + 4.5, oz + 0.3],
+        ],
+    }
+    return scene, path, meta
+
+
 def build_rig_crowd_scene(origin=None):
     """Scene 7: High-complexity animated SL rigged-avatar crowd (48 multi-bone avatars, hidden alpha cuts, local lights)."""
     ox, oy, oz = ORIGIN if origin is None else np.asarray(origin, dtype=float)
@@ -1993,27 +2427,37 @@ def build_rt_noise_scene(origin=None):
 
 
 def build_mega_scene():
-    """Single-launch skybox mega-capture stacking 7 isolated bays 650 m apart vertically (Z = 50..3950 m).
+    """Single-launch skybox mega-capture stacking all 11 isolated bays vertically in one viewer run.
 
-    Keep rig_crowd standalone (--scenes rig_crowd) so animated replay armatures do not inflate
-    skinning/prepass timings in unrelated static bays.
+    Bays 1-7 run first at unmodified profile defaults (Z = 200..4100 m), followed by live-toggled
+    upgrade bays (avatar_on_light, gfx_upgrade, water_optical at Z = 20 m, and rain_fx last at
+    Z = 6050 m) so one launch per profile validates every rendering subsystem with zero cross-bay
+    state leakage. Keep rig_crowd standalone (--scenes rig_crowd) so animated armatures do not
+    inflate skinning/prepass timings in static bays.
     """
     bays = [
-        ("edge",           lambda: build_edge_scene([128.0, 128.0, 50.0])),
-        ("light_part",     lambda: build_light_part_scene([128.0, 128.0, 700.0], enclosed=True)),
-        ("hair_head",      lambda: build_hair_head_scene([128.0, 128.0, 1350.0], enclosed=True)),
-        ("crowd",          lambda: build_crowd_scene([128.0, 128.0, 2000.0])),
-        ("fill",           lambda: build_fill_scene([128.0, 128.0, 2650.0])),
-        ("shadow_contact", lambda: build_shadow_contact_scene([128.0, 128.0, 3300.0])),
-        ("proj_fixture",   lambda: build_proj_fixture_scene([128.0, 128.0, 3950.0], enclosed=True)),
+        ("edge",            lambda: build_edge_scene([128.0, 128.0, 200.0])),
+        ("light_part",      lambda: build_light_part_scene([128.0, 128.0, 850.0], enclosed=True)),
+        ("hair_head",       lambda: build_hair_head_scene([128.0, 128.0, 1500.0], enclosed=True)),
+        ("crowd",           lambda: build_crowd_scene([128.0, 128.0, 2150.0])),
+        ("fill",            lambda: build_fill_scene([128.0, 128.0, 2800.0])),
+        ("shadow_contact",  lambda: build_shadow_contact_scene([128.0, 128.0, 3450.0])),
+        ("proj_fixture",    lambda: build_proj_fixture_scene([128.0, 128.0, 4100.0], enclosed=True)),
+        ("avatar_on_light", lambda: build_avatar_on_light_scene([128.0, 128.0, 4750.0])),
+        ("gfx_upgrade",     lambda: build_gfx_upgrade_scene([128.0, 128.0, 5400.0])),
+        ("water_optical",   lambda: build_water_optical_scene([128.0, 128.0, 20.0], mega_sun=True)),
+        ("rain_fx",         lambda: build_rain_fx_scene([128.0, 128.0, 6050.0])),
     ]
     textures, tex_seen = [], set()
     materials, meshes, objects, skins, armatures, lights, particles = [], {}, [], [], [], [], []
     all_keys = []
     mega_meta = {"bays": {}}
+    mega_water = None
     t_cursor = 0.0
     for bname, fn in bays:
         sc, pth, meta = fn()
+        if sc.get("water") and mega_water is None:
+            mega_water = sc["water"]
         mega_meta["bays"][bname] = meta
         mat_off = len(materials)
         arm_off = len(armatures)
@@ -2078,7 +2522,8 @@ def build_mega_scene():
             # Insert bay-entry settle key (resets mode overrides to defaults before starting bay)
             base_reset = {"RenderVKCrowdAvatarAlpha": 0, "RenderVKMBOITHalfRes": 0,
                           "RenderVKAlphaMBOIT": 3, "RenderVKBlendSplitFront": 2,
-                          "RenderVKReSTIRFixtureSize": 1.5}
+                          "RenderVKReSTIRFixtureSize": 1.5,
+                          "WeatherEnabled": 0, "BenchFreezeStills": 1}
             if "set" in k0:
                 base_reset.update(k0["set"])
             all_keys.append({
@@ -2107,6 +2552,7 @@ def build_mega_scene():
         "lights": lights,
         "particles": particles,
         "sun": SKY_ENV_FRONT,
+        "water": mega_water,
         "camera": {"keys": [{"t": 0.0, "pos": all_keys[0]["pos"], "rot": all_keys[0]["rot"], "fov": all_keys[0]["fov"]}]},
     }
     path = {"format": "slipstream-bench-path", "version": 1, "keys": all_keys}
@@ -2122,9 +2568,26 @@ BUILDERS = {
     "fill": build_fill_scene,
     "shadow_contact": build_shadow_contact_scene,
     "proj_fixture": build_proj_fixture_scene,
+    "avatar_on_light": build_avatar_on_light_scene,
+    "gfx_upgrade": build_gfx_upgrade_scene,
+    "water_optical": build_water_optical_scene,
+    "rain_fx": build_rain_fx_scene,
     "rig_crowd": build_rig_crowd_scene,
     "rt_noise": build_rt_noise_scene,
 }
+
+SCENE_GROUPS = {
+    "gfx": ["avatar_on_light", "gfx_upgrade", "water_optical", "rain_fx"],
+}
+
+
+def expand_scenes(raw_list):
+    out = []
+    for s in raw_list:
+        for item in SCENE_GROUPS.get(s, [s]):
+            if item not in out:
+                out.append(item)
+    return out
 
 
 def stipple_score(rgb_crop):
@@ -2303,7 +2766,7 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                 meta = json.load(f)
 
             still_rep = os.path.join(out_dir, f"still_{prof}_{sc}.json")
-            extra_flags = ["--set", "BenchFreezeStills", "0"] if sc == "rt_noise" else []
+            extra_flags = ["--set", "BenchFreezeStills", "0"] if sc in ("rt_noise", "rain_fx") else []
             rc = launch_viewer(viewer, [
                 "--bench", cap_dir, "--bench-path", path_file, "--bench-loops", "1", "--bench-report", still_rep,
             ] + prof_flags + extra_flags, home_dir)
@@ -2521,6 +2984,113 @@ def cmd_run(viewer, out_dir, scenes, profiles, loops):
                                 }
                                 record_assert(f"{prof}/rt_noise/psnr_finite", psnr > 15.0,
                                               f"psnr={psnr} dB, tvar={tvar}, max_var={mvar}")
+                    elif bay_name == "avatar_on_light" and "point_on" in bsegs:
+                        im_on = read_png_rgb(bsegs["point_on"])
+                        h, w, _ = im_on.shape
+
+                        def al_luma(img, key):
+                            r = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"], bay_meta[key], w, h)
+                            if not r:
+                                return None
+                            x0, y0, x1, y1 = r
+                            return round(float(np.mean(img[y0:y1, x0:x1])), 2)
+
+                        p_sh = al_luma(im_on, "point_shadow")
+                        p_ref = al_luma(im_on, "point_lit_ref")
+                        s_sh = al_luma(im_on, "spot_shadow")
+                        s_ref = al_luma(im_on, "spot_lit_ref")
+                        bchk["point_on"] = {
+                            "point_shadow": p_sh, "point_lit_ref": p_ref,
+                            "spot_shadow": s_sh, "spot_lit_ref": s_ref,
+                        }
+                        if p_sh is not None and p_ref is not None:
+                            p_drop = round(p_ref - p_sh, 2)
+                            record_assert(f"{prof}/avatar_on_light/point_avatar_shadow_present", p_drop >= 15.0,
+                                          f"lit_ref={p_ref} shadow={p_sh} drop={p_drop}")
+                        if s_sh is not None and s_ref is not None:
+                            s_drop = round(s_ref - s_sh, 2)
+                            record_assert(f"{prof}/avatar_on_light/spot_avatar_shadow_present", s_drop >= 15.0,
+                                          f"lit_ref={s_ref} shadow={s_sh} drop={s_drop}")
+                        if prof == "raster" and "point_off" in bsegs:
+                            im_off = read_png_rgb(bsegs["point_off"])
+                            p_sh_off = al_luma(im_off, "point_shadow")
+                            bchk["point_off_shadow"] = p_sh_off
+                            if p_sh is not None and p_sh_off is not None:
+                                gain = round(p_sh_off - p_sh, 2)
+                                record_assert(f"{prof}/avatar_on_light/raster_point_cube_active", gain >= 15.0,
+                                              f"point_off={p_sh_off} point_on={p_sh} delta={gain}")
+                    elif bay_name == "gfx_upgrade" and all(k in bsegs for k in ("gtao_ssr0", "cortao_ssr0", "cortao_ssr1", "cortao_ssr2")):
+                        im_g0 = read_png_rgb(bsegs["gtao_ssr0"])
+                        im_c0 = read_png_rgb(bsegs["cortao_ssr0"])
+                        im_c1 = read_png_rgb(bsegs["cortao_ssr1"])
+                        im_c2 = read_png_rgb(bsegs["cortao_ssr2"])
+                        h, w, _ = im_g0.shape
+                        d_ao = diff_arrays(im_g0, im_c0)
+                        d_s1 = diff_arrays(im_c0, im_c1)
+                        d_s2 = diff_arrays(im_c1, im_c2)
+                        bchk["gtao_vs_cortao_pure"] = d_ao
+                        bchk["ssr0_vs_ssr1_pure"] = d_s1
+                        bchk["ssr1_vs_ssr2_pure"] = d_s2
+                        mean_c = float(np.mean(im_c0))
+                        bchk["cortao_mean_luma"] = round(mean_c, 2)
+                        record_assert(f"{prof}/gfx_upgrade/cortao_valid_output", 40.0 <= mean_c <= 220.0,
+                                      f"cortao_luma={mean_c:.1f}, gtao_vs_cortao_mean={d_ao['mean']}")
+                        r_cr = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"], bay_meta["ao_crease"], w, h)
+                        r_op = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"], bay_meta["ao_open_ref"], w, h)
+                        if r_cr and r_op:
+                            l_cr = float(np.mean(im_c0[r_cr[1]:r_cr[3], r_cr[0]:r_cr[2]]))
+                            l_op = float(np.mean(im_c0[r_op[1]:r_op[3], r_op[0]:r_op[2]]))
+                            bchk["cortao_crease_luma"] = round(l_cr, 2)
+                            bchk["cortao_open_luma"] = round(l_op, 2)
+                            record_assert(f"{prof}/gfx_upgrade/cortao_crease_occluded", (l_op - l_cr) >= 8.0,
+                                          f"open={l_op:.1f} crease={l_cr:.1f} drop={l_op - l_cr:.1f}")
+                        if prof == "raster":
+                            r_gl = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"],
+                                                bay_meta["glossy_refl_l"], w, h)
+                            if r_gl:
+                                x0, y0, x1, y1 = r_gl
+                                r0 = float(np.mean(im_c0[y0:y1, x0:x1, 0].astype(np.float32) - im_c0[y0:y1, x0:x1, 2].astype(np.float32)))
+                                r1 = float(np.mean(im_c1[y0:y1, x0:x1, 0].astype(np.float32) - im_c1[y0:y1, x0:x1, 2].astype(np.float32)))
+                                bchk["glossy_ssr0_red_minus_blue"] = round(r0, 2)
+                                bchk["glossy_ssr1_red_minus_blue"] = round(r1, 2)
+                                record_assert(f"{prof}/gfx_upgrade/glossy_ssr1_reflects_pillar", (r1 - r0) >= 3.0,
+                                              f"ssr0={r0:.2f} ssr1={r1:.2f} gain={r1 - r0:+.2f}")
+                            r_gr = project_rect(bay_meta["eye"], bay_meta["target"], bay_meta["fov"],
+                                                bay_meta["glossy_refl_r"], w, h)
+                            if r_gr:
+                                x0, y0, x1, y1 = r_gr
+                                rr1 = float(np.mean(im_c1[y0:y1, x0:x1, 0].astype(np.float32) - im_c1[y0:y1, x0:x1, 2].astype(np.float32)))
+                                rr2 = float(np.mean(im_c2[y0:y1, x0:x1, 0].astype(np.float32) - im_c2[y0:y1, x0:x1, 2].astype(np.float32)))
+                                bchk["rough_ssr1_red_minus_blue"] = round(rr1, 2)
+                                bchk["rough_ssr2_red_minus_blue"] = round(rr2, 2)
+                                record_assert(f"{prof}/gfx_upgrade/glossy_ssr2_reflects_rough_floor", (rr2 - rr1) >= 2.0,
+                                              f"ssr1={rr1:.2f} ssr2={rr2:.2f} gain={rr2 - rr1:+.2f}")
+                    elif bay_name == "water_optical" and all(k in bsegs for k in ("water_opt_off", "water_opt_on")):
+                        iw0 = read_png_rgb(bsegs["water_opt_off"])
+                        iw1 = read_png_rgb(bsegs["water_opt_on"])
+                        h, w, _ = iw0.shape
+                        dw = diff_arrays(iw0, iw1)
+                        bchk["water_opt_off_vs_on"] = dw
+                        mean_w = float(np.mean(iw1))
+                        bchk["water_mean_luma"] = round(mean_w, 2)
+                        record_assert(f"{prof}/water_optical/water_rendered", 25.0 <= mean_w <= 235.0,
+                                      f"mean_luma={mean_w:.1f}, off_vs_on_mean={dw['mean']} max={dw['max']}")
+                        record_assert(f"{prof}/water_optical/water_optical_active", dw["max"] >= 4,
+                                      f"off_vs_on mean={dw['mean']} p99={dw['p99']} max={dw['max']}")
+                    elif bay_name == "rain_fx" and all(k in bsegs for k in ("rain_fx0", "rain_fx1", "rain_fx2")):
+                        ir0 = read_png_rgb(bsegs["rain_fx0"])
+                        ir1 = read_png_rgb(bsegs["rain_fx1"])
+                        ir2 = read_png_rgb(bsegs["rain_fx2"])
+                        d01 = diff_arrays(ir0, ir1)
+                        d12 = diff_arrays(ir1, ir2)
+                        bchk["rain_fx0_vs_1"] = d01
+                        bchk["rain_fx1_vs_2"] = d12
+                        mean_r = float(np.mean(ir2))
+                        bchk["rain_fx2_mean_luma"] = round(mean_r, 2)
+                        record_assert(f"{prof}/rain_fx/rain_fx_valid_output", 12.0 <= mean_r <= 235.0,
+                                      f"mean_luma={mean_r:.1f}, d01={d01['mean']} d12={d12['mean']}")
+                        record_assert(f"{prof}/rain_fx/rain_fx_modes_active", d01["max"] >= 3 or d12["max"] >= 3,
+                                      f"fx0->fx1 max={d01['max']}, fx1->fx2 max={d12['max']}")
 
             if loops > 0 and sc in ("crowd", "fill", "light_part"):
                 if sc == "crowd":
@@ -2597,9 +3167,9 @@ def main():
     p_cp.add_argument("dir_b")
     args = ap.parse_args()
     if args.cmd == "make":
-        cmd_make(args.out, [s for s in args.scenes.split(",") if s])
+        cmd_make(args.out, expand_scenes([s for s in args.scenes.split(",") if s]))
     elif args.cmd == "run":
-        cmd_run(args.viewer, args.out, [s for s in args.scenes.split(",") if s],
+        cmd_run(args.viewer, args.out, expand_scenes([s for s in args.scenes.split(",") if s]),
                 [p for p in args.profiles.split(",") if p], args.loops)
     elif args.cmd == "compare":
         cmd_compare(args.dir_a, args.dir_b)

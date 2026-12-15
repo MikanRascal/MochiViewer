@@ -501,7 +501,10 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          ASSETS=(dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/*_linux_x86_64.zip dist/*.files.json.gz dist/*.mzdiff dist/update-manifest.json)
+          ASSETS=(dist/*_win64_Setup.exe dist/*_win64.zip dist/*_linux_x86_64.tar.xz dist/*_linux_x86_64.zip dist/*.files.json.gz dist/*.mzdiff)
+          if [ -f dist/update-manifest.json ]; then
+            ASSETS+=(dist/update-manifest.json)
+          fi
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "No release assets found in dist/" >&2
             exit 1
@@ -536,7 +539,10 @@ jobs:
           fi
 
           # Publish rolling Stable / Matcha lane feeds to the dedicated update-feeds prerelease tag.
-          FEEDS=(dist/update-stable.json dist/update-matcha.json)
+          FEEDS=()
+          for f in dist/update-stable.json dist/update-matcha.json; do
+            if [ -f "$f" ]; then FEEDS+=("$f"); fi
+          done
           if [ "${#FEEDS[@]}" -gt 0 ]; then
             if gh release view update-feeds >/dev/null 2>&1; then
               gh release upload update-feeds "${FEEDS[@]}" --clobber

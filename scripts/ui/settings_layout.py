@@ -10,7 +10,7 @@ FEATURES=[]
 def feature(key,label,parent,children='',*,area='Graphics & Display',group='',requires='',invert=False):
     FEATURES.append(dict(key=key,label=label,parent=parent,children=children.split(),area=area,group=group,requires=requires,invert=invert))
 feature('sun-shadows','Shadows','RenderShadowDetail','RenderVKSunShadows RenderVKShadowResolution RenderVKRTShadowMaskScale RenderVKRTShadowSoftness RenderVKTranslucentShadows',group='Lights & shadows')
-feature('projector-shadows','Projector shadows','RenderVKProjectorShadows','RenderVKProjShadowMax RenderVKProjStochasticSamples RenderVKProjStochasticAdaptive RenderVKProjStochasticAdaptiveSamples',group='Lights & shadows',requires='RenderShadowDetail>1')
+feature('projector-shadows','Projector shadows','RenderVKProjectorShadows','RenderVKProjShadowMax RenderVKPointShadowMaps RenderVKProjStochasticSamples RenderVKProjStochasticAdaptive RenderVKProjStochasticAdaptiveSamples',group='Lights & shadows',requires='RenderShadowDetail>1')
 feature('gi','Global illumination','RenderVKGI','RenderVKGIScale RenderVKGITraceEvery',group='Lighting')
 feature('ao','Ambient occlusion','RenderDeferredSSAO','RenderVKAOMethod RenderVKAOStandard RenderVKAOStrength RenderVKGTAOQuality RenderVKSpecularOcclusion',group='Lighting')
 feature('sky','Physical sky','RenderVKPhysicalSky','RenderVKPhysicalNight RenderVKSkyAltitudeOffset',group='Atmosphere')
@@ -176,6 +176,7 @@ COSTS=[
  ('RenderVKRTReflections','c_defer_rtrefl_trace|g_defer_rtrefl_trace','Reflection tracing only; other reflection stages excluded'),
  ('RenderVKLightGrid','c_light_grid|g_light_grid','Light grid construction; shared lighting scope'),
  ('RenderScreenSpaceReflections','p_prelude_ssr','Screen-space reflection work'),
+ ('RenderVKSSRQuality','c_defer_refl','Screen-space glossy reflection cone filter'),
  ('RenderMirrors','g_mirror','Mirror scope if exported by current renderer'),
  ('RenderVKUpscaler','p_dlsssr|p_dlssrr|p_fsr','One active upscaler scope; copy and sharpening excluded'),
  ('RenderVKDlssRayReconstruction','p_dlssrr','DLSS ray reconstruction scope only'),
@@ -193,6 +194,8 @@ COSTS=[
  ('RenderMaxPartCount','g_particles|c_particles','One particle scope; alternate phases are not summed'),
  ('RenderVKParticleShadows','g_part_shadow','Particle shadow scope'),
  ('RenderVKWeatherVramTier','g_weather','Weather raster only'),
+ ('RenderVKWeatherRainFX','g_weather','Rain streak shading and near-field refraction'),
+ ('RenderVKPointShadowMaps','c_projshadow','Point-light cube shadow maps'),
  ('RenderVKSkinSSS','c_defer_sss|g_defer_sss','Skin subsurface vertical filter only; horizontal pass excluded'),
  ('RenderVKClusterLOD','q_cluster_up','Cluster update envelope alone'),
  ('RenderFarClip','q_frontend|g_gbuf_static','Frontend envelope or static-geometry scope; not marginal draw-distance cost'),
@@ -200,7 +203,7 @@ COSTS=[
  ('RenderAnisotropicLevel','g_gbuf_static','Static-geometry shading scope; not isolated filtering cost'),
 ]
 THRESHOLDS=[(0.1,'blue'),(0.5,'green'),(2.0,'yellow'),(float('inf'),'red')]
-NUMERIC={'RenderVKGI','RenderVKGodRays','RenderVKFrameGen','RenderVKProjStochasticAdaptive','RenderQualityPerformance','RenderAnisotropicLevel','RenderMaxTextureResolution','RenderMaxVideoMemoryMB','RenderVKShadowResolution','RenderVKRTShadowMaskScale','RenderVKGIScale','RenderVKGITraceEvery','RenderVKProjStochasticSamples','RenderVKProjStochasticAdaptiveSamples','RenderVKDenoiseAtrous','RenderVKGTAOQuality','RenderVKVolumetricFogQuality','RenderVKVolCloudQuality','RenderVKParticleFogQuality','RenderVKWeatherVramTier','RenderReflectionProbeCount','RenderReflectionProbeResolution','RenderHeroProbeResolution','RenderHeroProbeUpdateRate','RenderVKTerrainSmoothDetail','RenderTerrainPBRDetail','RenderVKParticleLowRes','RenderFSAASamples','VoiceNoiseSuppressionLevel'}
+NUMERIC={'RenderVKGI','RenderVKGodRays','RenderVKFrameGen','RenderVKProjStochasticAdaptive','RenderQualityPerformance','RenderAnisotropicLevel','RenderMaxTextureResolution','RenderMaxVideoMemoryMB','RenderVKShadowResolution','RenderVKRTShadowMaskScale','RenderVKGIScale','RenderVKGITraceEvery','RenderVKProjStochasticSamples','RenderVKProjStochasticAdaptiveSamples','RenderVKDenoiseAtrous','RenderVKGTAOQuality','RenderVKVolumetricFogQuality','RenderVKVolCloudQuality','RenderVKParticleFogQuality','RenderVKWeatherVramTier','RenderVKWeatherRainFX','RenderVKSSRQuality','RenderReflectionProbeCount','RenderReflectionProbeResolution','RenderHeroProbeResolution','RenderHeroProbeUpdateRate','RenderVKTerrainSmoothDetail','RenderTerrainPBRDetail','RenderVKParticleLowRes','RenderFSAASamples','VoiceNoiseSuppressionLevel'}
 
 # Graphics tabs: one label per setting, in plain words, without the XUI's trailing colons
 # or internal-name fallbacks ("Render vk ..."). Keyed by setting.
@@ -230,6 +233,8 @@ GRAPHICS_LABELS={
  'RenderVKDisplayAutoPeak':'Automatic peak brightness',
  'RenderVKTranslucentShadows':'Translucent shadows','RenderVKAOMethod':'AO method','RenderVKGIScale':'GI resolution',
  'RenderVKProjStochasticSamples':'Rays per light','RenderVKFrameGenGenerator':'Frame generator',
+ 'RenderVKPointShadowMaps':'Point light shadows (raster)','RenderVKWeatherRainFX':'Rain effects',
+ 'RenderVKSSRQuality':'SSR roughness range',
  'RenderVSyncEnable':'Vertical sync','RenderQualityPerformance':'Quality','RenderVKRayTracing':'Hardware ray tracing (RT cores)','RenderFSAAType':'Antialiasing','RenderFSAASamples':'Antialiasing quality',
 }
 # The VR tab's rows came from one legacy panel section ("Display & frame rate"); sub-headings.

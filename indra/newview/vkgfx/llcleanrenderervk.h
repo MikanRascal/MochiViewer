@@ -3328,6 +3328,35 @@ private:
     uint64_t         mAoZGen = 0;
     VkImageView      mAoViewZBound = VK_NULL_HANDLE;   // what AO set binding 4 points at
     bool             mAoMipsNow = false;   // latched by recordAoDepthMips for this frame's stages
+    // ARCH-18 CORTAO (RenderVKAOMethod = 3): barrier-free 8-mip R32_UINT packed (linearDepth,
+    // 10-bit spheremap normal) pyramid + embedded 24x24x16 R16_UINT occluder LUT. Swaps with
+    // mAoZ when RenderVKAOMethod == 3 (0 MB net VRAM delta).
+    static constexpr uint32_t kCortaoMips = 8;
+    GpuImage         mCortaoPacked{};
+    VkImageView      mCortaoMipView[kCortaoMips] = {};
+    uint32_t         mCortaoW = 0, mCortaoH = 0, mCortaoLevels = 0;
+    GpuImage         mCortaoLut{};
+    VkSampler        mCortaoPackedSampler = VK_NULL_HANDLE;   // NEAREST + CLAMP_TO_BORDER int 0
+    VkDescriptorSetLayout mDslCortaoPre = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mDslCortaoMain = VK_NULL_HANDLE;
+    VkDescPool       mCortaoPool;
+    VkDescriptorSet  mDsetCortaoPre = VK_NULL_HANDLE, mDsetCortaoPreG = VK_NULL_HANDLE;
+    VkDescriptorSet  mDsetCortaoMain = VK_NULL_HANDLE, mDsetCortaoMainB = VK_NULL_HANDLE;
+    VkDescriptorSet  mDsetCortaoMainG = VK_NULL_HANDLE, mDsetCortaoMainBG = VK_NULL_HANDLE;
+    VkPipelineLayout mCortaoPreLayout = VK_NULL_HANDLE, mCortaoMainLayout = VK_NULL_HANDLE;
+    VkPipeline       mCortaoPrePipe = VK_NULL_HANDLE, mCortaoPrePipeG = VK_NULL_HANDLE;
+    VkPipeline       mCortaoMain8Pipe = VK_NULL_HANDLE, mCortaoMain8PipeG = VK_NULL_HANDLE;
+    VkPipeline       mCortaoMain16Pipe = VK_NULL_HANDLE, mCortaoMain16PipeG = VK_NULL_HANDLE;
+    VkImageView      mCortaoBoundDepth = VK_NULL_HANDLE, mCortaoBoundNorm = VK_NULL_HANDLE;
+    VkImageView      mCortaoBoundG1 = VK_NULL_HANDLE, mCortaoBoundAoA = VK_NULL_HANDLE;
+    VkImageView      mCortaoBoundAoB = VK_NULL_HANDLE, mCortaoBoundMeta = VK_NULL_HANDLE;
+    uint64_t         mCortaoBoundGen = 0;
+    bool             mCortaoPreRan = false;
+    void destroyCortaoPacked();
+    void ensureCortaoResources(VkCommandBuffer cmd, uint32_t w, uint32_t h);
+    bool updateCortaoSets();
+    void recordCortaoPrepass(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+    void aoStageCortao(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 
     // Hi-Z pyramid (R32F min-depth pyramid, level 0 = half the depth buffer) for two-phase occlusion
     // and cluster LOD occlusion. Created on first use and freed when two-phase occlusion goes off.
@@ -5376,6 +5405,7 @@ public:
     struct ShadowViewReq
     {
         uint64_t key = 0;        // unique per view, never 0 (e.g. hash of light key and face)
+        uint64_t group_key = 0;  // non-zero: atomic group (e.g. 6 faces of one point light cube; all or none)
         float    vp[16] = {};    // world -> VK clip, column-major, perspective, depth 0..1 (conventional)
         float    tan[2] = {};    // half-angle tangents x / y (1, 1 for a cube face)
         float    apex[3] = {};   // the eye (light position, agent space)

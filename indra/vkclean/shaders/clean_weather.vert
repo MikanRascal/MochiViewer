@@ -16,6 +16,14 @@
 // own distance (v_veil: the precipitation's in-scatter in front of it, clean_weather.frag).
 #define WEATHER_VS
 #include "clean_weather_common.glsl"
+#include "clean_lights_common.glsl"
+#ifdef WEATHER_LATE
+#define WX_DRAW0_SET 3
+#else
+#define WX_DRAW0_SET 1
+#endif
+layout(std430, set = WX_DRAW0_SET, binding = 3) readonly buffer WxLights { Light wx_lights[]; };
+layout(std140, set = WX_DRAW0_SET, binding = 6) uniform WxLInfo { LightInfo wx_linfo; };
 // (#1608 LAYERED STEREO: every projection is WX_VP -- the multiview draw's own eye (gl_ViewIndex), the particles
 //  relative to the head (wp.eye: one box, one simulation, one visible list for every view). One view: wp.view_proj.)
 
@@ -23,6 +31,8 @@ layout(location = 0) out vec2 v_uv;          // rain: x along (0 head .. 1 tail)
 layout(location = 1) flat out float v_alpha;
 layout(location = 2) flat out float v_snow;
 layout(location = 4) flat out float v_veil;   // #954: the veil's transmittance to the particle (1 = none)
+layout(location = 6) flat out vec3 v_light;   // per-drop/splash/stream sun + local-light forward-scattered radiance
+layout(location = 7) flat out vec4 v_fx;      // xy screen perp dir, z per-particle seed, w camera distance (m)
 #if !defined(WEATHER_STREAM) && !defined(WEATHER_SPLASH)
 // RenderVKWeatherOcclDebug (wp.veil2.y): the streak's colour by its roof test (clean_weather_sim.comp
 // writes the reason into the particle's w): magenta no roof over it in either map, green over the roof
@@ -60,6 +70,57 @@ layout(push_constant) uniform WeatherLateVsPush { layout(offset = 112) vec4 unji
 const vec2 kCorner[6] = vec2[6](vec2(0.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
                                 vec2(0.0, -1.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
 
+// Per-particle Mie/HG forward-scattered sun + clustered local-light radiance (RenderVKWeatherRainFX >= 1).
+// Evaluated once per visible drop/splash/stream in VS to keep fragment ALU minimal.
+vec3 wxScatterLight(vec3 worldPos, vec3 relToEye, bool snow)
+{
+    if (wp.box.w < 0.5) return vec3(0.0);
+    const float distEye = max(length(relToEye), 1e-3);
+    const vec3 viewDir = relToEye / distEye;   // eye -> particle
+    // Sun directional forward-scatter + subtle overhead catch.
+    vec3 sunDir = vec3(wp.wind.z, wp.shelter.z, wp.shelter.w);
+    const float sl = length(sunDir);
+    sunDir = sl > 1e-4 ? (sunDir / sl) : vec3(0.0, 0.0, 1.0);
+    const float cosS = dot(viewDir, sunDir);
+    const float gS = snow ? 0.35 : 0.72;
+    const float dS = max(1.0 + gS * gS - 2.0 * gS * cosS, 0.10);
+    const float phaseS = (snow ? 0.55 : 0.14) + (snow ? 0.35 : 0.86) * ((1.0 - gS * gS) / (dS * sqrt(dS))) * 0.24;
+    vec3 sum = wp.sun.rgb * (wp.sun.w * phaseS);
+    // Active local lights (sorted nearest/brightest first; bounded to 48 cheap sphere tests).
+    const uint nLights = min(uint(max(wx_linfo.cam_pos.w, 0.0) + 0.5), min(uint(wx_lights.length()), 48u));
+    const float gL = snow ? 0.30 : 0.68;
+    const float gL2 = gL * gL;
+    const float numL = 1.0 - gL2;
+    for (uint li = 0u; li < nLights; ++li)
+    {
+        const vec4 pr = wx_lights[li].pos_radius;
+        const float rad = pr.w;
+        if (!(rad > 0.0)) continue;
+        const vec3 toP = worldPos - pr.xyz;
+        const float d2 = dot(toP, toP);
+        if (d2 >= rad * rad) continue;
+        const float d = sqrt(max(d2, 1e-4));
+        float att = max(1.0 - d / rad, 0.0);
+        const vec4 cf = wx_lights[li].color_falloff;
+        att = (att * att) / (1.0 + max(cf.w, 0.0) * d2 * 0.16);
+        if (wx_lights[li].proj_origin.w > 0.5)
+        {
+            const vec4 tc = wx_lights[li].proj_mat * vec4(worldPos, 1.0);
+            if (tc.w <= 0.0) continue;
+            const vec2 uv = tc.xy / tc.w;
+            if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
+            const vec2 edge = min(uv, 1.0 - uv);
+            att *= smoothstep(0.0, 0.12, min(edge.x, edge.y));
+        }
+        const vec3 lDir = -toP / d;   // particle -> light
+        const float cosL = dot(viewDir, lDir);
+        const float denL = max(1.0 + gL2 - 2.0 * gL * cosL, 0.12);
+        const float phaseL = (snow ? 0.55 : 0.22) + (snow ? 0.35 : 0.78) * (numL / (denL * sqrt(denL))) * 0.26;
+        sum += max(cf.rgb, vec3(0.0)) * (att * phaseL);
+    }
+    return clamp(sum, vec3(0.0), vec3(12.0));
+}
+
 #if defined(WEATHER_STREAM)
 void main()
 {
@@ -70,6 +131,8 @@ void main()
     v_snow = 3.0 + fract(float(gl_InstanceIndex) * 0.61803399);
     v_len = 0.0;
     v_veil = 1.0;
+    v_light = vec3(0.0);
+    v_fx = vec4(1.0, 0.0, fract(float(gl_InstanceIndex) * 0.38196601), 100.0);
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     const float q = e0.w * wp.runoff.x;
     const float th = max(wp.runoff.z, 1e-3);
@@ -102,7 +165,10 @@ void main()
     c.xy += perp * (cr.y * hw) / halfScreen * c.w;
     v_alpha = min(wpx, 1.0) * 0.55 * smoothstep(th, th * 1.6, q);
     v_len = h;
-    v_veil = wxVeilT(0.5 * (a + b));
+    const vec3 midRel = 0.5 * (a + b);
+    v_veil = wxVeilT(midRel);
+    v_light = wxScatterLight(wp.eye.xyz + midRel, midRel, false);
+    v_fx = vec4(perp, fract(float(gl_InstanceIndex) * 0.38196601), length(midRel));
     gl_Position = c;
 }
 #elif defined(WEATHER_SPLASH)
@@ -116,6 +182,8 @@ void main()
     v_snow = 2.0 + fract(float(gl_InstanceIndex) * 0.61803399);
     v_age = clamp(age / max(wp.splash.z, 1e-3), 0.0, 1.0);
     v_veil = 1.0;
+    v_light = vec3(0.0);
+    v_fx = vec4(1.0, 0.0, fract(float(gl_InstanceIndex) * 0.38196601), 100.0);
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     if (!(sp.w > 0.0) || age < 0.0 || age > wp.splash.z) return;
     const vec3 a = sp.xyz - wp.eye.xyz;
@@ -139,6 +207,8 @@ void main()
     const float far = 1.0 - smoothstep(0.6, 1.0, length(a.xy) / max(wp.splash.w, 1.0));
     v_alpha = min(wpx / 1.5, 1.0) * kSplashOpacity * far;
     v_veil = wxVeilT(a);
+    v_light = wxScatterLight(sp.xyz, a, false);
+    v_fx = vec4(across, fract(float(gl_InstanceIndex) * 0.38196601), length(a));
     gl_Position = c;
 }
 #else
@@ -167,10 +237,14 @@ void main()
     const bool snow = !drip && wxIsSnow(i);
     const bool blow = !drip && wxIsDrift(i);
     const vec2 cr = kCorner[gl_VertexIndex % 6];
+    const float seed = wxRand(i & 0x7FFFFFFFu, 97u);
+    const float dist = length(a);
     v_snow = snow ? 1.0 : 0.0;
     v_uv = cr;
     v_alpha = 0.0;
     v_veil = wxVeilT(a);
+    v_light = vec3(0.0);
+    v_fx = vec4(1.0, 0.0, seed, dist);
     const vec4 ca = WX_VP * vec4(a, 1.0);
     if (ca.w < 0.05)
     {
@@ -184,12 +258,16 @@ void main()
     // Fade near the box walls (horizontal) and its top / bottom: the wrap is invisible.
     const float edge = max(max(abs(a.x), abs(a.y)) / wp.box.x, abs(a.z) / wp.box.y);
     const float fade = drip ? 1.0 : 1.0 - smoothstep(0.8, 1.0, edge);
+    v_light = wxScatterLight(wp.eye.xyz + a, a, snow);
 
     vec4 c = ca;
     if (!snow)
     {
-        // (a drip: its own velocity over twice the exposure -- slow drips still read as streaks)
-        const vec3 b = drip ? a - dripV * (2.0 * wp.shape.x) : a - wxVelocity(i, false, a + wp.eye.xyz) * wp.shape.x;
+        // Longer, crisp thin motion-blurred streaks when RenderVKWeatherRainFX >= 1.
+        // Clamp drawn pixel width to [1.35, 2.60] px so close drops never bloat into milky blobs
+        // while mid-distance streaks still rasterize continuously without subpixel drop-out.
+        const float expMul = wp.box.w > 0.5 ? 1.65 : 1.0;
+        const vec3 b = drip ? a - dripV * (2.0 * wp.shape.x) : a - wxVelocity(i, false, a + wp.eye.xyz) * (wp.shape.x * expMul);
         vec4 cb = WX_VP * vec4(b, 1.0);
         if (cb.w < 0.05) cb = ca;   // (tail behind the camera: a dot)
         const vec2 sa = ca.xy / ca.w * halfScreen;
@@ -198,14 +276,17 @@ void main()
         const float len = length(dv);
         const vec2 dir = len > 1e-3 ? dv / len : vec2(0.0, 1.0);
         const vec2 perp = vec2(-dir.y, dir.x);
-        // (#954: x the drop's diameter over 2 mm -- the base width's drop)
-        const float sizeF = drip ? 0.7 : clamp(wxDropDiam(i) * 0.5, 0.4, 3.0);
+        // (#954: x the drop's diameter over 2 mm)
+        const float sizeF = drip ? 0.65 : clamp(wxDropDiam(i) * 0.5, 0.40, 2.0);
         const float wpx = sizeF * wp.shape.y * pxPerM / ca.w;   // true width (px)
-        const float hw = 0.5 * max(wpx, 1.0);           // drawn half width
+        const float wDraw = wp.box.w > 0.5 ? clamp(wpx * 0.85, 1.35, 2.60) : max(wpx, 1.0);
+        const float hw = 0.5 * wDraw;   // drawn half width
         c = mix(ca, cb, cr.x);
         const vec2 off = perp * (cr.y * hw) + dir * ((cr.x * 2.0 - 1.0) * hw);
         c.xy += off / halfScreen * c.w;
-        v_alpha = min(wpx, 1.0) * wp.shape.w * fade * (drip ? 1.6 : 1.0);
+        const float cov = wp.box.w > 0.5 ? clamp(wpx * 1.05, 0.0, 1.0) : min(wpx, 1.0);
+        v_alpha = cov * wp.shape.w * fade * (drip ? 1.4 : 1.0);
+        v_fx = vec4(perp, seed, dist);
     }
     else
     {

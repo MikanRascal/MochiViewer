@@ -5,7 +5,7 @@
  can_close="true"
  can_minimize="false"
  can_resize="false"
- height="374"
+ height="398"
  layout="topleft"
  name="water_options"
  save_rect="true"
@@ -176,6 +176,17 @@
    name="water_caustics"
    tool_tip="Moving light patterns on submerged opaque surfaces. Follows the waves and water detail; fades in shade and deep water. Needs transparent water and sun/moon shadows. Off skips the caustic work."
    top_pad="8"
+   width="356" />
+  <check_box
+   control_name="RenderVKWaterOpticalFX"
+   follows="left|top"
+   height="16"
+   label="Wave scattering, shallow dispersion and wet shorelines"
+   layout="topleft"
+   left="12"
+   name="water_optical_fx"
+   tool_tip="Backlit wave-crest subsurface glow, subtle chromatic dispersion in shallow water refraction, and darkened glossy wet shoreline bands. Off skips all three effects."
+   top_pad="6"
    width="356" />
   <text
    follows="left|top"

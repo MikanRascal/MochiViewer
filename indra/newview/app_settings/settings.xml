@@ -15129,6 +15129,17 @@ newui:upload</string></map>
     <key>Value</key>
     <integer>1</integer>
   </map>
+  <key>RenderVKWaterOpticalFX</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan: optical water effects: backlit wave-crest subsurface scattering, subtle depth-scaled chromatic dispersion in shallow refraction, and a shoreline capillary wet band along water edges (gated by the water proximity field so dry inland rooms stay dry). Off skips all three effects. Live.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>Boolean</string>
+    <key>Value</key>
+    <integer>1</integer>
+  </map>
   <key>RenderVKWaterWaves</key>
   <map>
     <key>Comment</key>
@@ -17931,6 +17942,17 @@ newui:upload</string></map>
     <string>U32</string>
     <key>Value</key>
     <integer>1</integer>
+  </map>
+  <key>RenderVKWeatherRainFX</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan: falling rain visual shading tier. 0 = fast legacy streaks (lowest ALU/bandwidth). 1 = Garg-Nayar oscillating drop streaks with teardrop head, Fresnel rim, cool translucent tint, sun Mie forward scatter, local-light/projector scattering, and radial crown splashes. 2 = adds near-field optical background refraction through close raindrops (under 7.5 m). Live.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>U32</string>
+    <key>Value</key>
+    <integer>2</integer>
   </map>
   <key>RenderVKWeatherRadius</key>
   <map>
@@ -22095,9 +22117,9 @@ newui:upload</string></map>
   <key>RenderVKPointShadowMaps</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan (#439, point light shadows WITHOUT ray tracing): 1 = choose the most important point lights for cube shadow maps each frame (RenderVKPointShadowMapMax of them, brightness x apparent size, 512 / 256 / 128 px by size) and shadow them with cube shadow maps: each light's six 90-degree faces are rendered as tiles of the projector shadow atlas (the static cache, the moving-object overlay and the re-render budget come with it), competing with the shadow-mapped projectors for RenderVKProjShadowMax tiles by importance; a light is shadowed once all six faces hold a tile (until then, and when projector shadows are off, it stays unshadowed). Needs projector shadows on shadow maps (RenderVKProjectorShadows 1, or 2 without ray tracing); with ray tracing, point lights are shadowed by ReSTIR DI instead (RenderVKProjStochastic + RenderVKReSTIRLights 1). 0 = off. Live.</string>
+    <string>Vulkan (#439, point light shadows WITHOUT ray tracing): 1 = choose the most important point lights for cube shadow maps each frame (RenderVKPointShadowMapMax of them, brightness x apparent size, up to 512 px per face) and shadow them with cube shadow maps: each light's six 90-degree faces are admitted atomically as tiles of the projector shadow atlas (with static cache and moving-object overlay); a light is shadowed once all six faces hold a tile. Needs projector shadows on shadow maps (RenderVKProjectorShadows 1, or 2 without ray tracing); with ray tracing, point lights are shadowed by ReSTIR DI instead. 0 = off. Live.</string>
     <key>Persist</key>
-    <integer>0</integer>
+    <integer>1</integer>
     <key>Type</key>
     <string>U32</string>
     <key>Value</key>
@@ -23675,7 +23697,7 @@ newui:upload</string></map>
   <key>RenderVKAOMethod</key>
   <map>
     <key>Comment</key>
-    <string>Vulkan ambient occlusion method (RenderDeferredSSAO on): 0 = SSAO (LL aoUtil port), 1 = GTAO (ground-truth AO, Jimenez 2016; RenderVKGTAO* settings), 2 = RTAO (#86: ray-traced AO on RT GPUs -- short cosine-weighted rays against the scene, sees off-screen and hidden occluders; RenderVKRTAO* settings; falls back to GTAO on any frame that cannot trace: no RT GPU, RT off, RT standing down for memory). Live; the AO kernel's GPU time is sub-mark g_ssao / g_gtao / g_rtao (RenderVKAOHalfRes: g_ssao_half / g_gtao_half / g_rtao_half) in the 'GPU sub ms/frame' log (the depth MIP build before it: g_ao_depthmip).</string>
+    <string>Vulkan ambient occlusion method (RenderDeferredSSAO on): 0 = SSAO (LL aoUtil port), 1 = GTAO (ground-truth AO, Jimenez 2016; RenderVKGTAO* settings), 2 = RTAO (#86: ray-traced AO on RT GPUs; falls back to GTAO on any frame that cannot trace), 3 = CORTAO (circular-occluder 16-ray screen-space AO, Isheden 2026: barrier-free 8-mip packed depth+normal prepass and 8/16-sample LUT occlusion using 4-6x fewer depth fetches than GTAO). Live; sub-marks g_ssao / g_gtao / g_rtao / g_cortao (half-res: *_half).</string>
     <key>Persist</key>
     <integer>1</integer>
     <key>Type</key>
@@ -24614,6 +24636,17 @@ newui:upload</string></map>
     <string>Boolean</string>
     <key>Value</key>
     <integer>0</integer>
+  </map>
+  <key>RenderVKSSRQuality</key>
+  <map>
+    <key>Comment</key>
+    <string>Vulkan: Screen Space Reflections roughness range and cone filtering. 0 = Mirror only (roughness up to 0.10, lowest GPU cost; recommended when RT reflections are active). 1 = Glossy (roughness up to 0.35 with roughness-scaled depth-aware cone blur and adaptive step count). 2 = Extended glossy (roughness up to 0.55). Live.</string>
+    <key>Persist</key>
+    <integer>1</integer>
+    <key>Type</key>
+    <string>U32</string>
+    <key>Value</key>
+    <integer>1</integer>
   </map>
   <key>RenderScreenSpaceReflectionIterations</key>
   <map>

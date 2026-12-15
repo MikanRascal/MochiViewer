@@ -610,7 +610,8 @@ public:
     // Inside render pass 2b (HDR + glow + reactive + read-only depth; viewport / scissor set).
     // precip false (#1517, a frame that feeds frame generation): the splashes / run-off streams only
     // -- the falling particles are left to recordDrawLate this recording, or not drawn.
-    void recordDraw(VkCommandBuffer cmd, bool precip = true, LLCleanRendererVK* timerRenderer = nullptr);
+    void recordDraw(VkCommandBuffer cmd, bool precip = true, VkDescriptorSet dsetDraw0 = VK_NULL_HANDLE,
+                    LLCleanRendererVK* timerRenderer = nullptr);
     // #1517 FRAME GENERATION: on every frame that feeds the generator, the falling particles (rain,
     // snow, blowing snow, run-off drips: the one visible-list draw) are drawn after the post chain
     // into the display's UI layer (premultiplied sRGB-encoded colour + coverage), depth tested
@@ -628,10 +629,12 @@ public:
     // (28, with [26] = 1 when the world view is _SRGB) + the NDC jitter to remove ([28], [29]).
     // Binds its own sets.
     static constexpr uint32_t kLatePushFloats = 32;
-    bool lateReady(VkFormat layerFormat, VkFormat depthFormat, VkDescriptorSetLayout gradeDsl);
+    bool lateReady(VkFormat layerFormat, VkFormat depthFormat, VkDescriptorSetLayout gradeDsl,
+                   VkDescriptorSetLayout draw0Dsl = VK_NULL_HANDLE);
     bool lateFailed() const { return mLateFailed; }
     void recordDrawLate(VkCommandBuffer cmd, VkImageView exposure, VkImageView world, VkDescriptorSet gradeSet,
-                        const float push[kLatePushFloats], LLCleanRendererVK* timerRenderer = nullptr);
+                        VkDescriptorSet dsetDraw0, const float push[kLatePushFloats],
+                        LLCleanRendererVK* timerRenderer = nullptr);
     // #954 PRECIPITATION VEIL, the FOG-OFF fallback (clean_weather_veil.frag): the precipitation's
     // extinction over the opaque scene + sky, noise-free, only on surfaces open to the sky; one
     // fullscreen draw at the start of render pass 2 (the transparents veil themselves). With the
@@ -1039,7 +1042,8 @@ private:
     VkDescriptorSetLayout mDsl = VK_NULL_HANDLE;
     VkDescPool            mPool;
     VkDescriptorSet       mDset[2] = {};
-    VkPipelineLayout      mLayout = VK_NULL_HANDLE;   // {own}, no push constants
+    VkPipelineLayout      mLayout = VK_NULL_HANDLE;   // {own}, no push constants (sim / runoff spawn)
+    VkPipelineLayout      mDrawLayout = VK_NULL_HANDLE;   // {own, draw set 0}, no push constants (precip / splash / stream)
     VkPipeline            mSimPipe = VK_NULL_HANDLE, mDrawPipe = VK_NULL_HANDLE;
     PipelineJobSlot       mJob;
     // sim, draw, M2 snow cover, M2 snow instances, M2 splash draw, M3 avatars, M3 stamps,
@@ -1064,7 +1068,8 @@ private:
     // the slot's previous recording is fence-waited, as its parameter UBO); the pipeline is built
     // in the background on first use, for one UI layer / depth format pair.
     VkDescriptorSetLayout mLateDsl = VK_NULL_HANDLE;
-    VkDescriptorSetLayout mLateGradeDsl = VK_NULL_HANDLE;   // (the one mLateLayout was made with)
+    VkDescriptorSetLayout mLateGradeDsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mLateDraw0Dsl = VK_NULL_HANDLE;   // (the one mLateLayout was made with)
     VkDescPool            mLatePool;
     VkDescriptorSet       mLateDset[2] = {};
     VkImageView           mLateBound[2] = {};        // exposure view written into each slot's set

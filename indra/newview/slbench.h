@@ -41,6 +41,7 @@ namespace SLBench
     // ---- launch (llappviewer.cpp, after the settings and the command line) ----
     void initFromLaunch();
     bool replayRequested();     // --bench given: startup parks before login (llstartup.cpp)
+    bool runActive();           // true while a benchmark replay or path run is active (bypass bg FPS cap)
     bool coldPipelines();       // --bench-cold: this session keeps no disk pipeline cache
     bool captureActive();       // true while a live scene capture is snapshotting or recording
 

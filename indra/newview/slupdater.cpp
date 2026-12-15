@@ -932,7 +932,7 @@ namespace SLUpdater
         if (!artifactKey()) return false;
         const std::string root = install_root();
         const std::string parent = root + "/..";
-        return access(root.c_str(), W_OK | X_OK) == 0 && access(parent.c_str(), W_OK | X_OK) == 0
+        return dir_writable(root) && dir_writable(parent)
             && !LLFile::isfile(root + "/.packaged-by");
 #elif LL_WINDOWS
         if (!SLUpdateChecker::isPatchableWindowsInstall()) return false;

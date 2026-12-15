@@ -782,9 +782,11 @@ void main()
             rt_fix_on = (pass == 1u) && localIsPoint && fixMax > 0.0;
             rt_fix_P = localFixP;
             rt_fix_max = fixMax;
-            g_bs_mover_filter = (pass == 2u) ? 1u : 3u;
+            // Use solid-core mover blend filtering (mode 3) for sky occlusion too so cold GI cells
+            // near avatars do not shoot through opaque heads or solid hair cores into open sky.
+            g_bs_mover_filter = 3u;
             if (pass < 2u) rtFacingCullSet(ssr.foliage_rt);
-            const uint rmask = (pass == 2u) ? RT_MASK_WORLD_BLOCK : RT_MASK_SHADOW;
+            const uint rmask = RT_MASK_SHADOW;
             const float hitVis = rtVisTrace(P, rdir, rtmax, rmask, RT_WALK_GREY).x;
             if (pass < 2u) rtFoliageEnd();
             rt_fix_on = false;
@@ -809,10 +811,18 @@ void main()
         {
             if (occSky > 0.5)
             {
-                // Match opaque giShadeMiss while capping directional probe radiance by diffuse probe
-                // irradiance Eu so a single zenith ray cannot spike brighter than hemisphere ambient.
+                // Match opaque giShadeMiss chromatic adaptation while capping directional probe radiance
+                // by diffuse probe irradiance Eu so a single zenith ray cannot spike or tint alpha hair cyan.
                 vec3 skyE = haveSkyProbe ? min(max(skyProbeRad, vec3(0.0)) * giScale, Eu * min(giScale, 1.0))
                                          : max(cmOn() ? physkyRolloff(cmMissSky(P, skyDir)) : skyColor(skyDir), vec3(0.0)) * giScale;
+                {
+                    const float sy = dot(skyE, vec3(0.2126, 0.7152, 0.0722));
+                    if (sy > 1e-6)
+                    {
+                        const float cold = clamp((max(skyE.b, skyE.g) - skyE.r) / max(sy, 1e-4), 0.0, 1.0);
+                        skyE = mix(vec3(sy), skyE, mix(0.68, 0.28, cold));
+                    }
+                }
                 missU = skyE;
                 missD = skyE * 0.2;
             }

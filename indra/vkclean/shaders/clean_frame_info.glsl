@@ -71,7 +71,10 @@ layout(std140, set = 0, binding = CLEAN_FRAME_INFO_BINDING) uniform SSRBuf {
                             // .w: opaque water (RenderTransparentWater off)
     // Lightbox sky effects (clean_sky.frag / atmosStarField): sky_fx = aurora
     // intensity (0 = off), aurora time (s), meteor count, radians per screen pixel;
-    // sky_fx2.x = star density (RenderStarCount over the upstream default total).
+    // sky_fx2.x = star density (RenderStarCount over the upstream default total),
+    // sky_fx2.y = SSR quality tier (RenderVKSSRQuality: 0 mirror <= 0.10, 1 glossy <= 0.35, 2 extended <= 0.55),
+    // sky_fx2.z = water optical FX (RenderVKWaterOpticalFX: wave-crest SSS, shallow dispersion, shoreline wet band),
+    // sky_fx2.w = AO bent normals active (reserved for CORTAO Phase 2).
     vec4 sky_fx;
     vec4 sky_fx2;
     // Per meteor i: [3i] head dir.xyz (world, unit), width scale; [3i+1] tail dir.xyz;
@@ -463,6 +466,9 @@ bool specProjTraced()    { return kSpecProj < 0 || kSpecProj >= 2; }    // a rec
 bool specTransOn()       { return kSpecTrans != 0 && ssr.render_opts.z > 0.5; }
 bool specProjTransOn()   { return kSpecTrans != 0 && ssr.render_opts.w > 0.5; }
 bool specSSROn()         { return kSpecSSR != 0 && ssr.params1.y > 0.5; }
+int  specSSRQuality()    { return int(ssr.sky_fx2.y + 0.5); }
+float specSSRMaxRough()  { const int q = specSSRQuality(); return q >= 2 ? 0.55 : (q == 1 ? 0.35 : 0.10); }
+bool specWaterOpticalOn(){ return ssr.sky_fx2.z > 0.5; }
 bool specMirrorOn()      { return kSpecMirror != 0 && ssr.mirror_params.x > 0.5; }
 bool specCelOn()         { return kSpecCel != 0; }
 uint specProbeTopN()     { return kSpecTopN >= 0 ? uint(kSpecTopN) : min(uint(ssr.lit_dbg.y + 0.5), 4u); }

@@ -111,13 +111,16 @@ float waterFxFoam(vec3 P, float depthV, float steep, vec4 rip, vec2 duvdx, vec2 
     const float lf = wfxNoise(P.xy * 0.021);
     const float d = max(depthV, 0.0);
 
-    const float W = mix(0.25, 2.2, rough);
+    const float W = mix(0.08, 0.55, rough);
     // (the swash clock: one surge per breaker at the shore, the waves' own swashPeriod)
     const float x0 = fract(seaSwashPhase() + lf * 1.7);
     const float surge = x0 < 0.22 ? smoothstep(0.0, 0.22, x0) : 1.0 - smoothstep(0.22, 1.0, x0);
     const float We = W * (0.45 + 0.85 * surge) * mix(1.0, 0.2, clamp(steep, 0.0, 1.0));
-    float cov = exp(-d / max(We * 0.45, 0.03)) * (0.75 + 0.5 * lf);
-    cov = max(cov, exp(-d * 16.0));                       // the lapping line
+    // Break up shallow shoreline foam with low-frequency noise so gentle beaches show translucent
+    // lacy froth instead of a solid opaque white ribbon across the shallow shelf.
+    const float shoreBreak = smoothstep(0.18, 0.88, lf);
+    float cov = exp(-d / max(We * 0.35, 0.02)) * (0.18 + 0.52 * shoreBreak);
+    cov = max(cov, exp(-d * 38.0) * (0.26 + 0.42 * lf));  // broken lapping waterline
     if (waterFxSurfOn())
     {
         cov = max(cov, waterFxBreakMask(P, d));
@@ -137,9 +140,12 @@ float waterFxFoam(vec3 P, float depthV, float steep, vec4 rip, vec2 duvdx, vec2 
                                     : p1 * 0.8 + lf * 0.2;
     // pattern texels per pixel (256-texel tile)
     const float fw = max(length(duvdx), length(duvdy)) * 0.61 * 256.0;
-    const float c = clamp(cov, 0.0, 1.25);
-    const float lace = smoothstep(1.0 - c, 1.0 - c + 0.16, p);
-    return clamp(mix(lace, min(c, 1.0) * 0.8, clamp(fw - 1.0, 0.0, 1.0)), 0.0, 1.0);
+    // Cap coverage below 1.0 so the lacy cellular pattern always retains transparent water gaps,
+    // and keep distant anti-aliased foam translucent instead of collapsing to a flat white stripe.
+    const float c = clamp(cov, 0.0, 0.82);
+    const float lace = smoothstep(1.0 - c, 1.0 - c + 0.20, p) * 0.78;
+    const float farMean = min(c, 1.0) * (0.14 + 0.22 * lf);
+    return clamp(mix(lace, farMean, clamp(fw - 1.0, 0.0, 1.0)), 0.0, 0.85);
 #else
     return 0.0;
 #endif

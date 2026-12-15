@@ -602,7 +602,7 @@ bool projFixtureSkip(uint id, vec3 wmin, vec3 wmax)
 {
     if ((pc.u_flags & PROJ_FIXTURE_CULL) == 0u) return false;
     const uint fl = instances[id].flags;
-    if ((fl & (1u | 32u | 2048u)) != 0u) return false;
+    if ((fl & (1u | 32u | 512u | 2048u)) != 0u) return false;
     const float fixMax = uintBitsToFloat(pc.u_rig_off_cap);
     if (!(fixMax > 0.0)) return false;
     const vec3 ctr = vec3(uintBitsToFloat(pc.u_cache_base),

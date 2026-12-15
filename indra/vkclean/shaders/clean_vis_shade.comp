@@ -4,6 +4,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 // vkclean - 64-bit Visibility Buffer compute material shading + motion + Hanika terminator pass.
 //
 // Reads mVisBuf (R32G32_UINT) and mDepth (D32_SFLOAT) after pass 1a + g_gbuf_terrain, evaluates
@@ -137,6 +139,44 @@ float visTexelReq(vec2 gx, vec2 gy, float aniso)
 #include "clean_normal_tex.glsl"
 #include "clean_surface_lit.glsl"
 #include "clean_gbuffer.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VisWaterMistField { uint cell[]; };
+
+void visApplyShorelineWet(inout SurfaceLit s, vec3 P)
+{
+    const float hApprox = P.z - ssr.water[3].w;
+    if (hApprox <= -0.5 || hApprox >= 0.9 || !specWaterOpticalOn() || ssr.ao_params2.w >= 0.5
+        || (ssr.mist_field.x | ssr.mist_field.y) == 0u || ssr.mist_field.z < 2u
+        || s.Ng.z <= 0.05 || (s.model != SURF_PBR && s.model != SURF_LEGACY))
+        return;
+    const uint n = ssr.mist_field.z;
+    const vec2 g = (P.xy - ssr.water_mist[0].xy) * ssr.water_mist[0].z - 0.5;
+    const float side = float(n);
+    const vec2 e = min(g + 0.5, side - 0.5 - g) / (0.05 * side);
+    const float edge = clamp(min(e.x, e.y), 0.0, 1.0);
+    if (!(edge > 0.0)) return;
+    const uvec2 idx = uvec2(clamp(floor(g + 0.5), vec2(0.0), vec2(side - 1.0)));
+    VisWaterMistField F = VisWaterMistField(ssr.mist_field.xy);
+    const vec2 wf = unpackHalf2x16(F.cell[idx.y * n + idx.x]);
+    if (abs(wf.y) >= 1.8) return;
+    const float hW = P.z - wf.x;
+    if (hW <= -0.04 || hW >= 0.30) return;
+    const float band = exp(-max(hW, 0.0) * 10.5)
+                     * (1.0 - smoothstep(0.8, 1.8, abs(wf.y))) * edge;
+    if (band <= 1e-3) return;
+    if (s.model == SURF_PBR)
+    {
+        const float porous = 1.0 - s.metal;
+        s.albedo *= mix(1.0, 0.68, band * porous);
+        s.rough = mix(s.rough, min(s.rough, 0.32), band * 0.55);
+    }
+    else
+    {
+        s.albedo *= mix(1.0, 0.70, band);
+        s.gloss = mix(s.gloss, max(s.gloss, 0.58), band * 0.45);
+        s.spec = max(s.spec, vec3(0.035 * band));
+    }
+}
 #include "clean_spec_aa.h"
 
 // Shared memory for silhouette-safe 2x2 quad SpecAA (1024 B total).
@@ -820,6 +860,7 @@ void main()
                             : visSrgbToLinear(spec_in);
                     s.env = ((m.flags & 16u) != 0u) ? m.emissive_factor.a * spec_tex.a : 0.0;
                 }
+                visApplyShorelineWet(s, wP);
 
                 // Motion vector + previous shading normal (reusing savedTn, zero extra texture fetches).
                 const vec3 prevWP = prevWPos[0] * b.x + prevWPos[1] * b.y + prevWPos[2] * b.z;

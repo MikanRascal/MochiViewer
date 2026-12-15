@@ -69,11 +69,20 @@ vec3 aoOctDecode(vec2 e)
 // a few cm apart stay apart) + 0.05 % of the view depth + a 1-degree slope over the taps'
 // along-surface distance; x a mild normal similarity. No tap on this surface -> the closest
 // one (clean_upsample_common.glsl, the RT mask's rule).
-float aoSample(vec3 P, vec3 Ng)
+// Shared AO reader (opaque surfaces + proximity-gated alpha-blend layers). When nearOnly is true
+// (Stage C front layer and Stage D volume), requires mode >= 2 (uAO[1] plane metadata) and blends
+// toward 1.0 past 14 cm from the opaque surface so hair bangs/decals match opaque GTAO/CORTAO
+// while floating glass stays unoccluded.
+float aoSampleCore(vec3 P, vec3 Ng, bool nearOnly)
 {
-    if (!aoActive()) return 1.0;
+    if (nearOnly)
+    {
+        if (probeCapture() || mirrorPass() || !specAOOn() || litDbg(LDBG_NO_AO)) return 1.0;
+    }
+    else if (!aoActive()) return 1.0;
     const uint mode = kSpecAOUp >= 0 ? uint(kSpecAOUp) : uint(ssr.ao_up.x + 0.5);   // (#818: constant 19)
-    if (mode == 0u) return texelFetch(uAO[0], ivec3(ivec2(CLEAN_FRAG_XY), int(CLEAN_VIEW)), 0).r;
+    if (mode == 0u) return nearOnly ? 1.0 : texelFetch(uAO[0], ivec3(ivec2(CLEAN_FRAG_XY), int(CLEAN_VIEW)), 0).r;
+    if (nearOnly && mode < 2u) return 1.0;
     const ivec2 hsz = textureSize(uAO[0], 0).xy;
     const ivec2 hmax = hsz - 1;
     const vec2 f = CLEAN_FRAG_XY * 0.5 - 0.5;   // block q's centre is render px 2q + 1
@@ -81,7 +90,7 @@ float aoSample(vec3 P, vec3 Ng)
     const vec2 fr = f - vec2(b);
     vec4 bw, a;
     ivec2 tp[4];
-    [[unroll]] for (int k = 0; k < 4; ++k)
+    [[dont_unroll]] for (int k = 0; k < 4; ++k)
     {
         const ivec2 o = ivec2(k & 1, k >> 1);
         tp[k] = clamp(b + o, ivec2(0), hmax);
@@ -98,17 +107,33 @@ float aoSample(vec3 P, vec3 Ng)
     const float cosv = max(abs(dot(Ng, normalize(rel))), 0.05);
     const float tol = max(ssr.ao_up.y, 1e-3) + 5e-4 * vz + 0.0175 * 2.0 * foot / cosv;
     vec4 e, nw;
-    [[unroll]] for (int k = 0; k < 4; ++k)
+    float minDist = 1e30;
+    [[dont_unroll]] for (int k = 0; k < 4; ++k)
     {
         const vec2 m = texelFetch(uAO[1], ivec3(tp[k], int(CLEAN_VIEW)), 0).xy;
         if (m.y < 0.0) { e[k] = 1e30; nw[k] = 0.0; continue; }   // sky representative
         const uint qn = uint(m.y);
         const vec3 n = aoOctDecode(vec2(float(qn >> 12), float(qn & 4095u)) * (2.0 / 4095.0) - 1.0);
-        e[k] = abs(dot(n, rel) - m.x) / tol;
+        const float pd = abs(dot(n, rel) - m.x);
+        if (nearOnly && dot(n, Ng) > -0.25) minDist = min(minDist, pd);
+        e[k] = pd / tol;
         const float nd = max(dot(n, Ng), 0.0);
         nw[k] = 0.25 + 0.75 * nd * nd;
     }
-    return dot(upsampleWeights4(bw, e, nw), a);
+    const float aoVal = dot(upsampleWeights4(bw, e, nw), a);
+    if (nearOnly) return mix(1.0, aoVal, smoothstep(0.14, 0.02, minDist));
+    return aoVal;
+}
+
+float aoSampleNear(vec3 P, vec3 Ng) { return aoSampleCore(P, Ng, true); }
+
+float aoSample(vec3 P, vec3 Ng)
+{
+#ifdef CLEAN_SURFACE_XLU
+    return aoSampleCore(P, Ng, g_xlu);
+#else
+    return aoSampleCore(P, Ng, false);
+#endif
 }
 vec3 adjustIrradiance(vec3 irr, float ambocc)
 {
@@ -575,6 +600,10 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
         CLK_MARK(MIRROR);
         return r;
     }
+    // Shared SSR / RT-mark / planar-mirror tail (ONE ssrTap call site for both PBR and legacy).
+    float ssrGloss = 0.0;
+    bool ssrWant = false;
+    vec3 specEnv = vec3(0.0), sharpEnv = vec3(0.0);
     if (pbr)
     {
         const float rough = s.rough;
@@ -591,7 +620,7 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
             }
         }
         else if (needRad)
-            radiance = iblSkyRadiance(N, R, rough, amblit,P);
+            radiance = iblSkyRadiance(N, R, rough, amblit, P);
 #if defined(CLEAN_REFL_RT_IN) || defined(CLEAN_REFL_RT_FWD)
         vec4 pbrRt = vec4(0.0);
         if (wSpec)
@@ -619,42 +648,21 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
 #elif defined(CLEAN_REFL_ENV_FWD)
         if (wSpec) radiance = CLEAN_REFL_ENV_FWD(s, P, R, radiance);   // (a blend layer's own environment occlusion)
 #endif
-#ifdef CLEAN_REFL_RT_MARK
-        const vec3 envRad = radiance;
-        float ssrA = 0.0;
-#endif
-        // SSR (LL doProbeSample): glossy surfaces blend the traced reflection over the
-        // environment radiance; transparent ones trace as mirror, weighted by gloss.
-        if (!probeCapture() && !mirrorPass() && specSSROn() && wSpec && (1.0 - rough) >= 0.9
-            && !(ssr.mirror_params.w > 1.5 && tapMirrorWeight(P, 1.0 - rough) >= 1.0) && !litDbg(LDBG_NO_SSR))
-        {
-            const bool transparent = (v_flags & 2u) != 0u;
-            vec4 sr = ssrTap(P, N, transparent ? 1.0 : (1.0 - rough));
-            if (transparent) sr.a *= (1.0 - rough);
-            radiance = mix(radiance, sr.rgb, sr.a);
-#ifdef CLEAN_REFL_RT_MARK
-            ssrA = sr.a;
-#endif
-        }
-#ifdef CLEAN_REFL_RT_MARK
-        {
-            const float k = (1.0 - clamp(ssrA, 0.0, 1.0)) * (1.0 - tapMirrorBaseWeight(P, 1.0 - rough));
-            g_rtm_spec = vec4(envRad * k, k);
-        }
-#endif
-        CLK_MARK(SSR);   // (after the branch: lanes that skip the march charge its wait to it)
-        // Planar mirror (LL tapHeroProbe after SSR).
-        r.spec = tapMirror(radiance, P, 1.0 - rough);
-        CLK_MARK(MIRROR);
-        return r;
+        specEnv = radiance;
+        ssrGloss = 1.0 - rough;
+        // Never apply rough/glossy SSR (rough > 0.10) onto avatar skin (s.skin).
+        const float ssrMaxR = s.skin ? 0.10 : specSSRMaxRough();
+        ssrWant = !probeCapture() && !mirrorPass() && specSSROn() && wSpec && rough <= ssrMaxR
+               && !(ssr.mirror_params.w > 1.5 && tapMirrorWeight(P, ssrGloss) >= 1.0) && !litDbg(LDBG_NO_SSR);
     }
-    // Legacy (reflectionProbeF sampleReflectionProbesLegacy): ambient from the probes (sky
-    // ambient in classic mode), glossenv blurred by glossiness, legacyenv a SHARP (lod 0)
-    // mirror sample, SSR blended into both.
-    const float gloss = s.gloss;
-    vec3 irradiance = amblit;
-    vec3 glossenv = vec3(0.0), legacyenv = vec3(0.0);
+    else
     {
+        // Legacy (reflectionProbeF sampleReflectionProbesLegacy): ambient from the probes (sky
+        // ambient in classic mode), glossenv blurred by glossiness, legacyenv a SHARP (lod 0)
+        // mirror sample, SSR blended into both.
+        const float gloss = s.gloss;
+        vec3 irradiance = amblit;
+        vec3 glossenv = vec3(0.0), legacyenv = vec3(0.0);
         // ONE probe walk (above) for everything this face uses: the irradiance (not in
         // classic mode, which keeps the sky ambient), the glossy radiance (gloss > 0) and
         // the sharp lod-0 legacy env (env intensity > 0, radiance 2). Matte legacy faces --
@@ -694,44 +702,59 @@ SurfaceRefl surfaceReflectionsW(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool 
         if (gloss > 0.0) glossenv = CLEAN_REFL_ENV_FWD(s, P, R, glossenv);   // (one ray for both: blendHitEnv)
         if (envIntensity > 0.0) legacyenv = CLEAN_REFL_ENV_FWD(s, P, R, legacyenv);
 #endif
-#ifdef CLEAN_REFL_RT_MARK
-        const vec3 envGloss = glossenv, envSharp = legacyenv;
-        float ssrA = 0.0;
-#endif
+        r.irr = irradiance;
+        specEnv = glossenv;
+        sharpEnv = legacyenv;
+        ssrGloss = gloss;
         // A TRANSPARENT face's tap is weighted by gloss alone: with gloss 0 (shiny legacy
         // faces: env intensity, no specular) the full mirror march was traced per
         // fragment and multiplied by zero -- skip it (identical result).
-        if (!probeCapture() && !mirrorPass() && specSSROn() && ((gloss > 0.0 && wSpec) || (envIntensity > 0.0 && wEnv))
-            && !(ssr.mirror_params.w > 1.5 && tapMirrorWeight(P, gloss) >= 1.0)
-            && !litDbg(LDBG_NO_SSR) && !((v_flags & 2u) != 0u && gloss <= 0.0))
-        {
-            const bool transparent = (v_flags & 2u) != 0u;
-            vec4 sr = ssrTap(P, N, transparent ? 1.0 : gloss);
-            if (transparent) sr.a *= gloss;
-            glossenv  = mix(glossenv,  sr.rgb, sr.a);
-            legacyenv = mix(legacyenv, sr.rgb, sr.a);
+        ssrWant = !probeCapture() && !mirrorPass() && specSSROn() && ((gloss > 0.0 && wSpec) || (envIntensity > 0.0 && wEnv))
+               && (!s.skin || gloss >= 0.90)
+               && !(ssr.mirror_params.w > 1.5 && tapMirrorWeight(P, gloss) >= 1.0)
+               && !litDbg(LDBG_NO_SSR) && !((v_flags & 2u) != 0u && gloss <= 0.0);
+    }
 #ifdef CLEAN_REFL_RT_MARK
-            ssrA = sr.a;
+    const vec3 envSpec0 = specEnv, envSharp0 = sharpEnv;
+    float ssrA = 0.0;
 #endif
-        }
+    if (ssrWant)
+    {
+        const bool transparent = (v_flags & 2u) != 0u;
+        vec4 sr = ssrTap(P, N, transparent ? 1.0 : ssrGloss);
+        if (transparent) sr.a *= ssrGloss;
+        specEnv = mix(specEnv, sr.rgb, sr.a);
+        if (!pbr) sharpEnv = mix(sharpEnv, sr.rgb, sr.a);
 #ifdef CLEAN_REFL_RT_MARK
+        ssrA = sr.a;
+#endif
+    }
+#ifdef CLEAN_REFL_RT_MARK
+    {
+        const float ka = 1.0 - clamp(ssrA, 0.0, 1.0);
+        if (pbr)
+        {
+            const float k = ka * (1.0 - tapMirrorBaseWeight(P, ssrGloss));
+            g_rtm_spec = vec4(envSpec0 * k, k);
+        }
+        else
         {
             // (glossenv is clamped to 10 below: the RT pass re-clamps the spliced word the same way)
-            const float ka = 1.0 - clamp(ssrA, 0.0, 1.0);
-            const float kg = gloss > 0.0 ? ka * (1.0 - tapMirrorBaseWeight(P, gloss)) : 0.0;
+            const float kg = ssrGloss > 0.0 ? ka * (1.0 - tapMirrorBaseWeight(P, ssrGloss)) : 0.0;
             const float ke = envIntensity > 0.0 ? ka * (1.0 - tapMirrorBaseWeight(P, 1.0)) : 0.0;
-            g_rtm_spec = vec4(envGloss * kg, kg);
-            g_rtm_env  = vec4(envSharp * ke, ke);
+            g_rtm_spec = vec4(envSpec0 * kg, kg);
+            g_rtm_env  = vec4(envSharp0 * ke, ke);
         }
-#endif
-        CLK_MARK(SSR);
-        // Planar mirror (LL sampleReflectionProbesLegacy: tapHeroProbe on both).
-        glossenv  = tapMirror(glossenv, P, gloss);
-        legacyenv = tapMirror(legacyenv, P, 1.0);
-        glossenv = clamp(glossenv, vec3(0.0), vec3(10.0));
-        CLK_MARK(MIRROR);
     }
-    r.irr = irradiance; r.spec = glossenv; r.env = legacyenv;
+#endif
+    CLK_MARK(SSR);   // (after the branch: lanes that skip the march charge its wait to it)
+    r.spec = tapMirror(specEnv, P, ssrGloss);
+    if (!pbr)
+    {
+        r.env  = tapMirror(sharpEnv, P, 1.0);
+        r.spec = clamp(r.spec, vec3(0.0), vec3(10.0));
+    }
+    CLK_MARK(MIRROR);
     return r;
 }
 SurfaceRefl surfaceReflections(SurfaceLit s, vec3 P, vec3 V, vec3 amblit, bool dbg9)

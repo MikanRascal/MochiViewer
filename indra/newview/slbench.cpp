@@ -110,6 +110,7 @@ namespace
         Series frame_ms, gpu_ms;
         std::map<std::string, Series> passes;
         U32 unfocused = 0;
+        U32 focus_lost = 0;
     };
 
     struct StillAcc
@@ -642,6 +643,7 @@ namespace
             for (const auto& kv : g.passes) passes[kv.first] = stats(kv.second);
             o["passes"] = std::move(passes);
             o["unfocused_frames"] = g.unfocused;
+            if (g.focus_lost > 0) o["focus_lost_frames"] = g.focus_lost;
             segs.push_back(std::move(o));
         }
         rep["segments"] = std::move(segs);
@@ -653,6 +655,7 @@ namespace
             for (const auto& kv : r.overall.passes) passes[kv.first] = stats(kv.second);
             o["passes"] = std::move(passes);
             o["unfocused_frames"] = r.overall.unfocused;
+            if (r.overall.focus_lost > 0) o["focus_lost_frames"] = r.overall.focus_lost;
             rep["overall"] = std::move(o);
         }
         {
@@ -925,6 +928,13 @@ bool replayRequested()
     return s_req;
 }
 
+bool runActive()
+{
+    const State& s = st();
+    return replayRequested() || replayDrivesWorld()
+        || (s.run.state != RunState::Off && s.run.state != RunState::Done);
+}
+
 bool coldPipelines()
 {
     return gSavedSettings.getBOOL("BenchColdPipelines");
@@ -1155,7 +1165,14 @@ void frameEnd()
             SegStats& g = r.segs[seg];
             g.frame_ms.add(frame_ms);
             r.overall.frame_ms.add(frame_ms);
-            if (!gFocusMgr.getAppHasFocus()) { ++g.unfocused; ++r.overall.unfocused; }
+            // Active benchmark runs bypass BackgroundFPSLimit / BackgroundYieldTime / BackgroundPauseRendering,
+            // so a desktop popup stealing keyboard focus does not throttle a visible window. Only flag
+            // unfocused_frames when the window is actually hidden, minimized, or inactive.
+            const bool win_blocked = !gViewerWindow || !gViewerWindow->getActive()
+                || !gViewerWindow->getWindow() || !gViewerWindow->getWindow()->getVisible()
+                || gViewerWindow->getWindow()->getMinimized();
+            if (win_blocked) { ++g.unfocused; ++r.overall.unfocused; }
+            if (!gFocusMgr.getAppHasFocus()) { ++g.focus_lost; ++r.overall.focus_lost; }
             if ((gFrameCount % 30) == 0)
                 r.vram_peak = std::max<U64>(r.vram_peak, LLVulkanContext::instance().vramSummary().usage);
 

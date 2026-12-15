@@ -578,18 +578,42 @@ void weatherWet(inout SurfaceLit s, vec3 P, float sky, float wet0, float face, f
 // ripples only). No puddles, no standing film: a body sheds what a floor holds.
 void weatherWetAvatar(inout SurfaceLit s, vec3 P, float wet, float rainHere)
 {
-    if (s.model == SURF_PBR)
+    const bool blendAv = (WEATHER_INST_FLAGS & 2u) != 0u;
+    if (s.skin || blendAv)
+    {
+        // Wet avatar skin and translucent alpha hair/attachments must keep a soft damp sheen:
+        // forcing low roughness (0.15) or metallic spec/env (0.25/0.20) turns wet skin into
+        // sharp sky-reflecting plastic blobs and adds un-premultiplied white specular rims
+        // onto feathered alpha hair bangs.
+        if (s.model == SURF_PBR)
+        {
+            const float porous = 1.0 - s.metal;
+            s.albedo *= mix(1.0, blendAv ? 0.80 : 0.84, wet * porous);
+            s.rough = mix(s.rough, min(s.rough, 0.34), wet * (blendAv ? 0.35 : 0.55));
+        }
+        else
+        {
+            s.albedo *= mix(1.0, blendAv ? 0.82 : 0.86, wet);
+            s.gloss = mix(s.gloss, max(s.gloss, 0.62), wet * (blendAv ? 0.30 : 0.55));
+            if (!blendAv)
+            {
+                s.spec = max(s.spec, vec3(0.055 * wet));
+                s.env = max(s.env, 0.03 * wet);
+            }
+        }
+    }
+    else if (s.model == SURF_PBR)
     {
         const float porous = 1.0 - s.metal;
-        s.albedo *= mix(1.0, 0.6, wet * porous);
-        s.rough = mix(s.rough, min(s.rough, 0.15), wet * 0.8);
+        s.albedo *= mix(1.0, 0.65, wet * porous);
+        s.rough = mix(s.rough, min(s.rough, 0.22), wet * 0.7);
     }
     else
     {
-        s.albedo *= mix(1.0, 0.65, wet);
-        s.gloss = mix(s.gloss, max(s.gloss, 0.82), wet * 0.8);
-        s.spec = max(s.spec, vec3(0.25 * wet));
-        s.env = max(s.env, 0.2 * wet);
+        s.albedo *= mix(1.0, 0.68, wet);
+        s.gloss = mix(s.gloss, max(s.gloss, 0.76), wet * 0.7);
+        s.spec = max(s.spec, vec3(0.08 * wet));
+        s.env = max(s.env, 0.06 * wet);
     }
     // rain ripples on a flat, open top (an umbrella's canopy, a hat's crown) while it rains on it;
     // #1005: faded in over the tilt, not cut -- a curved top (shoulders, a brim) has no hard ripple edge

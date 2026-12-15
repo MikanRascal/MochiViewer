@@ -2754,6 +2754,21 @@ void LLCleanRendererVK::pointShadowMapSelect(const LLVKWorldFrame& wf)
             const float lum = 0.2126f * g.color_falloff[0] + 0.7152f * g.color_falloff[1] + 0.0722f * g.color_falloff[2];
             const float size = g.pos_radius[3] / dist;
             float score = lum * std::min(size, 8.f);
+            // Boost point lights enclosing nearby avatars so avatars standing on/next to a lamp cast shadows.
+            const size_t nAv = std::min<size_t>(mAvBoxes.size(), 32u);
+            const float r2 = g.pos_radius[3] * g.pos_radius[3];
+            for (size_t ai = 0; ai < nAv; ++ai)
+            {
+                const auto& ab = mAvBoxes[ai];
+                const float ax = 0.5f * (ab[0] + ab[3]) - g.pos_radius[0];
+                const float ay = 0.5f * (ab[1] + ab[4]) - g.pos_radius[1];
+                const float az = 0.5f * (ab[2] + ab[5]) - g.pos_radius[2];
+                if (ax * ax + ay * ay + az * az < r2)
+                {
+                    score *= (ai == 0u ? 3.5f : 2.5f);
+                    break;
+                }
+            }
             if (std::binary_search(mPsmKeys.begin(), mPsmKeys.end(), wf.lights[i].key)) score *= 1.5f;
             if (!std::isfinite(score) || !(score > 0.f)) continue;
             const uint32_t res = size > 1.f ? 512u : (size > 0.25f ? 256u : 128u);
@@ -2790,26 +2805,24 @@ void LLCleanRendererVK::pointShadowMapSelect(const LLVKWorldFrame& wf)
             }
             if (all) { mLightsCPU[s.light].tex[2] = word; ++mPsmMapped; }
         }
-        // (a light needs all six faces: queue only as many cubes as the atlas's tiles can hold -- RenderVKProjShadowMax,
-        //  at most the atlas's cells -- the highest-scored first; a face's score steps down by a hair per face so one
-        //  light's six faces sort together and the tiles complete whole cubes instead of interleaving lights)
-        U32 tileMax = 16;
-#if defined(LL_HAS_CLEAN_PIPELINE)
-        static LLCachedControl<U32> s_tiles(gSavedSettings, "RenderVKProjShadowMax", 16U);
-        tileMax = s_tiles;
-#endif
-        const uint32_t tiles = std::min<uint32_t>(tileMax, mProjCapacity != 0u ? mProjCapacity : 16u);
-        mPsmCubes = std::min<uint32_t>((uint32_t)mPsmSel.size(), tiles / 6u);
+        // (a light needs all six faces: queue as many cubes as the already-allocated atlas can hold;
+        //  selectProjShadows admits each 6-face group atomically so partial cubes never waste tiles.)
+        const uint32_t cap = mProjCapacity != 0u ? std::min<uint32_t>(mProjCapacity, kMaxProjShadows) : 16u;
+        mPsmCubes = std::min<uint32_t>((uint32_t)mPsmSel.size(), cap / 6u);
         for (uint32_t ci = 0; ci < mPsmCubes; ++ci)
         {
             const PsmSel& s = mPsmSel[ci];
             const VKLightGPU& g = mLightsCPU[s.light];
-            const float near_d = std::max(std::min(g.proj_axis[0], 0.5f * g.pos_radius[3]), 0.05f);
+            // Clamp near_d to <= 0.55 m: standard SL 0.5 m lamp fixtures (own_prim_r ~0.43-0.50 m) keep
+            // exact RT SH_SPHERE parity so multi-prim lamp housings never cast magnified rectangular
+            // shadow boxes, while oversized 3-4 m floor/stage light prims still avoid clipping avatars.
+            const float near_d = std::clamp(g.proj_axis[0], 0.05f, std::min(0.55f, 0.5f * g.pos_radius[3]));
             const float far_d = std::max(g.pos_radius[3], near_d + 0.1f);
             for (uint32_t f = 0; f < 6u; ++f)
             {
                 ShadowViewReq r;
                 r.key = psmFaceKey(s.key, f);
+                r.group_key = s.key;
                 psmFaceViewProj(g.pos_radius, f, near_d, far_d, r.vp);
                 r.tan[0] = r.tan[1] = 1.f;
                 r.apex[0] = g.pos_radius[0]; r.apex[1] = g.pos_radius[1]; r.apex[2] = g.pos_radius[2];
